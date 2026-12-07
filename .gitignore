@@ -1,0 +1,17 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# SDD Ephemeral Workspace
+/.superpowers/
+
+# Runtime & Debug Captures
+*.log
+*.bin
+*.csv
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
