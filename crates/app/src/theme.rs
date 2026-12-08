@@ -1,8 +1,9 @@
 //! Industrial dark theme tokens, Windows system CJK font probing, and FontAtlas garble guard.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -68,10 +69,49 @@ pub const WINDOWS_CJK_FONT_CANDIDATES: &[FontCandidate] = &[
     },
 ];
 
-/// Probes `candidates` in order and loads the first readable, non-empty, size-bounded font file.
+/// Structured failure reason when probing a single candidate font file.
+#[derive(Debug)]
+enum FontLoadError {
+    NotFound,
+    NotRegularFile,
+    Empty,
+    ExceedsLimit { len: u64, max: u64 },
+    InvalidFontHeader(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for FontLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("font file not found"),
+            Self::NotRegularFile => f.write_str("path is not a regular file"),
+            Self::Empty => f.write_str("font file is empty (0 bytes)"),
+            Self::ExceedsLimit { len, max } => {
+                write!(f, "font file size {len} bytes exceeds limit of {max} bytes")
+            }
+            Self::InvalidFontHeader(reason) => {
+                write!(f, "invalid SFNT/TTC font header: {reason}")
+            }
+            Self::Io(err) => write!(f, "I/O error reading font file: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for FontLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// Probes `candidates` in order and loads the first readable, non-empty, size-bounded,
+/// header-valid SFNT/TTC font file.
 ///
-/// Missing files, directories, permission errors, empty files, and files exceeding
-/// [`MAX_FONT_FILE_BYTES`] are skipped gracefully without panicking.
+/// Missing files are silently skipped as normal probe misses; directories, permission errors,
+/// empty/oversized files, corrupt headers, and out-of-bounds TTC face indices log diagnostic
+/// warnings to stderr and continue probing the remaining candidates without panicking.
 pub fn load_first_available_cjk_font(candidates: &[FontCandidate]) -> Option<FontData> {
     load_first_available_cjk_font_with_limit(candidates, MAX_FONT_FILE_BYTES)
 }
@@ -80,41 +120,127 @@ fn load_first_available_cjk_font_with_limit(
     candidates: &[FontCandidate],
     max_bytes: u64,
 ) -> Option<FontData> {
-    for candidate in candidates {
-        if let Some(font_data) =
-            try_load_font_file(Path::new(candidate.path), candidate.index, max_bytes)
-        {
-            return Some(font_data);
+    load_first_available_from_iter(
+        candidates.iter().map(|c| (Path::new(c.path), c.index)),
+        max_bytes,
+    )
+}
+
+fn load_first_available_from_iter<'a, I>(candidates: I, max_bytes: u64) -> Option<FontData>
+where
+    I: IntoIterator<Item = (&'a Path, u32)>,
+{
+    for (path, index) in candidates {
+        match try_load_font_file(path, index, max_bytes) {
+            Ok(font_data) => return Some(font_data),
+            Err(FontLoadError::NotFound) => continue,
+            Err(err) => {
+                eprintln!(
+                    "[baudcraft-app][theme] Skipping CJK font candidate '{}' (face index {}): {}",
+                    path.display(),
+                    index,
+                    err
+                );
+            }
         }
     }
     None
 }
 
-fn try_load_font_file(path: &Path, index: u32, max_bytes: u64) -> Option<FontData> {
-    let file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
+fn classify_io_error(err: io::Error) -> FontLoadError {
+    if err.kind() == io::ErrorKind::NotFound {
+        FontLoadError::NotFound
+    } else {
+        FontLoadError::Io(err)
+    }
+}
+
+fn validate_sfnt_or_ttc_header(bytes: &[u8], index: u32) -> Result<(), FontLoadError> {
+    if bytes.len() < 4 {
+        return Err(FontLoadError::InvalidFontHeader(format!(
+            "file too short ({} bytes, need at least 4-byte SFNT/TTC tag)",
+            bytes.len()
+        )));
+    }
+
+    match &bytes[..4] {
+        b"\x00\x01\x00\x00" | b"OTTO" | b"true" => {
+            if index != 0 {
+                return Err(FontLoadError::InvalidFontHeader(format!(
+                    "single-face SFNT font does not support face index {index} (expected 0)"
+                )));
+            }
+            Ok(())
+        }
+        b"ttcf" => {
+            if bytes.len() < 12 {
+                return Err(FontLoadError::InvalidFontHeader(format!(
+                    "truncated TTC header ({} bytes, need at least 12)",
+                    bytes.len()
+                )));
+            }
+            let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            if index >= num_fonts {
+                return Err(FontLoadError::InvalidFontHeader(format!(
+                    "TTC face index {index} out of bounds (numFonts = {num_fonts})"
+                )));
+            }
+            Ok(())
+        }
+        tag => Err(FontLoadError::InvalidFontHeader(format!(
+            "unrecognized magic tag {tag:02X?}"
+        ))),
+    }
+}
+
+fn try_load_font_file(path: &Path, index: u32, max_bytes: u64) -> Result<FontData, FontLoadError> {
+    let path_meta = fs::metadata(path).map_err(classify_io_error)?;
+    if !path_meta.is_file() {
+        return Err(FontLoadError::NotRegularFile);
+    }
+
+    let file = fs::File::open(path).map_err(classify_io_error)?;
+    let metadata = file.metadata().map_err(FontLoadError::Io)?;
     if !metadata.is_file() {
-        return None;
+        return Err(FontLoadError::NotRegularFile);
     }
 
     let file_len = metadata.len();
-    if file_len == 0 || file_len > max_bytes {
-        return None;
+    if file_len == 0 {
+        return Err(FontLoadError::Empty);
+    }
+    if file_len > max_bytes {
+        return Err(FontLoadError::ExceedsLimit {
+            len: file_len,
+            max: max_bytes,
+        });
     }
 
-    let capacity = usize::try_from(file_len).ok()?;
+    let capacity = usize::try_from(file_len).map_err(|_| FontLoadError::ExceedsLimit {
+        len: file_len,
+        max: max_bytes,
+    })?;
     let mut bytes = Vec::with_capacity(capacity);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .ok()?;
+        .map_err(FontLoadError::Io)?;
 
-    if bytes.is_empty() || (bytes.len() as u64) > max_bytes {
-        return None;
+    if bytes.is_empty() {
+        return Err(FontLoadError::Empty);
     }
+    let read_len = bytes.len() as u64;
+    if read_len > max_bytes {
+        return Err(FontLoadError::ExceedsLimit {
+            len: read_len,
+            max: max_bytes,
+        });
+    }
+
+    validate_sfnt_or_ttc_header(&bytes, index)?;
 
     let mut font_data = FontData::from_owned(bytes);
     font_data.index = index;
-    Some(font_data)
+    Ok(font_data)
 }
 
 /// Builds `egui::FontDefinitions` keeping built-in English monospace primary for strict Hex
@@ -139,6 +265,11 @@ pub fn build_font_definitions(candidates: &[FontCandidate]) -> FontDefinitions {
             .entry(FontFamily::Proportional)
             .or_default()
             .push(CJK_FALLBACK_FONT_NAME.to_owned());
+    } else {
+        eprintln!(
+            "[baudcraft-app][theme] No usable system CJK font found across {} candidate(s); degrading to built-in Latin fonts only.",
+            candidates.len()
+        );
     }
 
     fonts
@@ -413,6 +544,11 @@ mod tests {
     fn test_font_loader_handles_empty_missing_directory_and_oversized_files() {
         assert!(load_first_available_cjk_font(&[]).is_none());
 
+        let missing_path = Path::new(r"Z:\definitely_missing\no_font.ttc");
+        assert!(matches!(
+            try_load_font_file(missing_path, 0, MAX_FONT_FILE_BYTES),
+            Err(FontLoadError::NotFound)
+        ));
         let missing = [FontCandidate {
             path: r"Z:\definitely_missing\no_font.ttc",
             index: 0,
@@ -420,27 +556,112 @@ mod tests {
         assert!(load_first_available_cjk_font(&missing).is_none());
 
         let empty_file = unique_temp_path("empty.ttf");
-        let non_empty_file = unique_temp_path("small.ttc");
+        let valid_ttc_file = unique_temp_path("small.ttc");
         let dir_path = unique_temp_path("font_dir");
 
+        // Valid 16-byte TTC header: "ttcf" + version 1.0 + numFonts = 3 + 4-byte placeholder
+        let ttc_payload: &[u8] = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00";
+
         fs::write(&empty_file, []).expect("create empty temp file");
-        fs::write(&non_empty_file, b"FAKE_FONT_PAYLOAD").expect("create small temp file");
+        fs::write(&valid_ttc_file, ttc_payload).expect("create valid temp ttc file");
         fs::create_dir_all(&dir_path).expect("create temp dir");
 
-        assert!(try_load_font_file(&empty_file, 0, MAX_FONT_FILE_BYTES).is_none());
-        assert!(try_load_font_file(&dir_path, 0, MAX_FONT_FILE_BYTES).is_none());
-        // Exceeding size limit skips the file safely
-        assert!(try_load_font_file(&non_empty_file, 2, 4).is_none());
+        let empty_err = try_load_font_file(&empty_file, 0, MAX_FONT_FILE_BYTES)
+            .expect_err("empty file must fail with FontLoadError::Empty");
+        assert!(matches!(empty_err, FontLoadError::Empty));
+        assert!(empty_err.to_string().contains("empty"));
 
-        // Within size limit loads bytes and preserves face index
-        let loaded = try_load_font_file(&non_empty_file, 2, MAX_FONT_FILE_BYTES)
-            .expect("small temp font file should load");
+        let dir_err = try_load_font_file(&dir_path, 0, MAX_FONT_FILE_BYTES)
+            .expect_err("directory must fail with FontLoadError::NotRegularFile");
+        assert!(matches!(dir_err, FontLoadError::NotRegularFile));
+        assert!(dir_err.to_string().contains("regular file"));
+
+        // Exceeding size limit returns ExceedsLimit safely
+        let limit_err = try_load_font_file(&valid_ttc_file, 2, 4)
+            .expect_err("oversized file must fail with FontLoadError::ExceedsLimit");
+        assert!(matches!(
+            limit_err,
+            FontLoadError::ExceedsLimit { len: 16, max: 4 }
+        ));
+        assert!(limit_err.to_string().contains("exceeds limit"));
+
+        // Within size limit and numFonts (index 2 < 3) loads bytes and preserves face index
+        let loaded = try_load_font_file(&valid_ttc_file, 2, MAX_FONT_FILE_BYTES)
+            .expect("valid temp TTC file should load");
         assert_eq!(loaded.index, 2);
-        assert_eq!(loaded.bytes(), b"FAKE_FONT_PAYLOAD");
+        assert_eq!(loaded.bytes(), ttc_payload);
 
         let _ = fs::remove_file(&empty_file);
-        let _ = fs::remove_file(&non_empty_file);
+        let _ = fs::remove_file(&valid_ttc_file);
         let _ = fs::remove_dir(&dir_path);
+    }
+
+    #[test]
+    fn test_font_loader_rejects_corrupt_header_and_oob_ttc_index_and_falls_back_to_valid_candidate()
+    {
+        let corrupt_file = unique_temp_path("corrupt.ttf");
+        let truncated_ttc = unique_temp_path("truncated.ttc");
+        let oob_ttc = unique_temp_path("oob.ttc");
+        let valid_otto = unique_temp_path("valid_otto.otf");
+        let valid_ttf = unique_temp_path("valid_ttf.ttf");
+        let valid_true = unique_temp_path("valid_true.ttf");
+
+        let corrupt_bytes: &[u8] = b"NOT_A_VALID_FONT_FILE";
+        let truncated_ttc_bytes: &[u8] = b"ttcf\x00\x01\x00\x00";
+        // TTC header with numFonts = 2 (valid indices: 0, 1; index 2 is out of bounds)
+        let oob_ttc_bytes: &[u8] = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02";
+        let otto_bytes: &[u8] = b"OTTO\x00\x0C\x00\x00\x00\x00\x00\x00";
+        let ttf_bytes: &[u8] = b"\x00\x01\x00\x00\x00\x0C\x00\x00\x00\x00\x00\x00";
+        let true_bytes: &[u8] = b"true\x00\x0C\x00\x00\x00\x00\x00\x00";
+
+        fs::write(&corrupt_file, corrupt_bytes).expect("write corrupt temp file");
+        fs::write(&truncated_ttc, truncated_ttc_bytes).expect("write truncated ttc temp file");
+        fs::write(&oob_ttc, oob_ttc_bytes).expect("write oob ttc temp file");
+        fs::write(&valid_otto, otto_bytes).expect("write valid otto temp file");
+        fs::write(&valid_ttf, ttf_bytes).expect("write valid ttf temp file");
+        fs::write(&valid_true, true_bytes).expect("write valid true temp file");
+
+        assert!(matches!(
+            try_load_font_file(&corrupt_file, 0, MAX_FONT_FILE_BYTES),
+            Err(FontLoadError::InvalidFontHeader(_))
+        ));
+        assert!(matches!(
+            try_load_font_file(&truncated_ttc, 0, MAX_FONT_FILE_BYTES),
+            Err(FontLoadError::InvalidFontHeader(_))
+        ));
+        assert!(matches!(
+            try_load_font_file(&oob_ttc, 2, MAX_FONT_FILE_BYTES),
+            Err(FontLoadError::InvalidFontHeader(_))
+        ));
+        // Non-zero index on single-face SFNT must be rejected
+        assert!(matches!(
+            try_load_font_file(&valid_ttf, 1, MAX_FONT_FILE_BYTES),
+            Err(FontLoadError::InvalidFontHeader(_))
+        ));
+        // All standard single-face SFNT tags accept index 0
+        assert!(try_load_font_file(&valid_ttf, 0, MAX_FONT_FILE_BYTES).is_ok());
+        assert!(try_load_font_file(&valid_true, 0, MAX_FONT_FILE_BYTES).is_ok());
+
+        // Probing chain must skip missing, corrupt, truncated, and OOB TTC candidates and load valid_otto
+        let missing = Path::new(r"Z:\non_existent\missing_first.ttc");
+        let chain = [
+            (missing, 0),
+            (corrupt_file.as_path(), 0),
+            (truncated_ttc.as_path(), 0),
+            (oob_ttc.as_path(), 2),
+            (valid_otto.as_path(), 0),
+        ];
+        let fallback = load_first_available_from_iter(chain, MAX_FONT_FILE_BYTES)
+            .expect("chain must fall back to subsequent valid SFNT candidate");
+        assert_eq!(fallback.index, 0);
+        assert_eq!(fallback.bytes(), otto_bytes);
+
+        let _ = fs::remove_file(&corrupt_file);
+        let _ = fs::remove_file(&truncated_ttc);
+        let _ = fs::remove_file(&oob_ttc);
+        let _ = fs::remove_file(&valid_otto);
+        let _ = fs::remove_file(&valid_ttf);
+        let _ = fs::remove_file(&valid_true);
     }
 
     #[test]
