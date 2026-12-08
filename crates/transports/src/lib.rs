@@ -2,6 +2,7 @@
 
 pub mod enumerate;
 pub mod mock;
+pub mod session;
 pub mod win_serial;
 
 use std::sync::Arc;
@@ -12,6 +13,10 @@ pub use baudcraft_core::{
 };
 pub use enumerate::enumerate_serial_ports;
 pub use mock::{MockHarness, MockTransport};
+pub use session::{
+    DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, LogSinkConfig, MIN_PERIODIC_TX_INTERVAL,
+    RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot, TxTimerHandle,
+};
 pub use win_serial::{classify_win32_serial_error, normalize_com_path};
 
 /// Split transport handles enabling lock-free full-duplex I/O and concurrent line control.

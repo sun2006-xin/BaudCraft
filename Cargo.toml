@@ -19,3 +19,5 @@ baudcraft-transports = { path = "crates/transports" }
 baudcraft-protocols = { path = "crates/protocols" }
 serialport = "4.7"
 windows-sys = "0.59"
+crossbeam-channel = "0.5"
+spin_sleep = "1.3"

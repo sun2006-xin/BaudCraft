@@ -12,7 +12,7 @@ use crate::TransportParts;
 const MOCK_READ_IDLE_TIMEOUT: Duration = Duration::from_millis(15);
 
 struct MockRxState {
-    buffer: VecDeque<u8>,
+    chunks: VecDeque<Vec<u8>>,
     disconnected: bool,
     cancelled: bool,
 }
@@ -21,6 +21,7 @@ struct MockTxState {
     buffer: Vec<u8>,
     paused: bool,
     disconnected: bool,
+    cancelled: bool,
 }
 
 struct MockControlState {
@@ -48,7 +49,7 @@ impl MockShared {
         };
         Self {
             rx_mutex: Mutex::new(MockRxState {
-                buffer: VecDeque::new(),
+                chunks: VecDeque::new(),
                 disconnected: false,
                 cancelled: false,
             }),
@@ -57,6 +58,7 @@ impl MockShared {
                 buffer: Vec::new(),
                 paused: false,
                 disconnected: false,
+                cancelled: false,
             }),
             tx_cvar: Condvar::new(),
             ctrl_mutex: Mutex::new(MockControlState {
@@ -85,6 +87,16 @@ impl TransportCanceller for MockCanceller {
             rx.cancelled = true;
         }
         self.shared.rx_cvar.notify_all();
+
+        {
+            let mut tx = self
+                .shared
+                .tx_mutex
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tx.cancelled = true;
+        }
+        self.shared.tx_cvar.notify_all();
     }
 }
 
@@ -101,52 +113,68 @@ impl TransportReader for MockReader {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        if rx.disconnected {
-            return Err(TransportError::Disconnected(
-                "mock serial device disconnected".to_string(),
-            ));
-        }
-        if rx.cancelled {
-            return Err(TransportError::Disconnected(
-                "mock serial read cancelled".to_string(),
-            ));
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
+        if rx.chunks.is_empty() {
+            if rx.disconnected {
+                return Err(TransportError::Disconnected(
+                    "mock serial device disconnected".to_string(),
+                ));
+            }
+            if rx.cancelled {
+                return Err(TransportError::Disconnected(
+                    "mock serial read cancelled".to_string(),
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
 
-        if rx.buffer.is_empty() {
             let (guard, _) = self
                 .shared
                 .rx_cvar
                 .wait_timeout_while(rx, MOCK_READ_IDLE_TIMEOUT, |state| {
-                    state.buffer.is_empty() && !state.disconnected && !state.cancelled
+                    state.chunks.is_empty() && !state.disconnected && !state.cancelled
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             rx = guard;
+
+            if rx.chunks.is_empty() {
+                if rx.disconnected {
+                    return Err(TransportError::Disconnected(
+                        "mock serial device disconnected".to_string(),
+                    ));
+                }
+                if rx.cancelled {
+                    return Err(TransportError::Disconnected(
+                        "mock serial read cancelled".to_string(),
+                    ));
+                }
+                return Ok(0);
+            }
         }
 
-        if rx.disconnected {
-            return Err(TransportError::Disconnected(
-                "mock serial device disconnected".to_string(),
-            ));
-        }
-        if rx.cancelled {
-            return Err(TransportError::Disconnected(
-                "mock serial read cancelled".to_string(),
-            ));
-        }
-        if rx.buffer.is_empty() {
+        if buf.is_empty() {
             return Ok(0);
         }
 
-        let to_copy = buf.len().min(rx.buffer.len());
-        for slot in &mut buf[..to_copy] {
-            if let Some(byte) = rx.buffer.pop_front() {
-                *slot = byte;
+        // Preserve injected chunk boundaries while splitting cleanly if `buf` is smaller
+        // than the queued chunk. Any bytes already injected prior to `cancel()` or
+        // `trigger_disconnect()` are drained first before surfacing the terminal error.
+        let front_len = rx.chunks.front().map_or(0, Vec::len);
+        if front_len <= buf.len() {
+            if let Some(chunk) = rx.chunks.pop_front() {
+                buf[..chunk.len()].copy_from_slice(&chunk);
+                return Ok(chunk.len());
             }
+            Ok(0)
+        } else {
+            let take = buf.len();
+            if let Some(front) = rx.chunks.front_mut() {
+                buf.copy_from_slice(&front[..take]);
+                front.drain(..take);
+                return Ok(take);
+            }
+            Ok(0)
         }
-        Ok(to_copy)
     }
 
     fn cancel(&self) {
@@ -175,18 +203,30 @@ impl TransportWriter for MockWriter {
                 "mock serial device disconnected".to_string(),
             ));
         }
+        if tx.cancelled {
+            return Err(TransportError::Disconnected(
+                "mock serial write cancelled".to_string(),
+            ));
+        }
 
         if tx.paused {
             tx = self
                 .shared
                 .tx_cvar
-                .wait_while(tx, |state| state.paused && !state.disconnected)
+                .wait_while(tx, |state| {
+                    state.paused && !state.disconnected && !state.cancelled
+                })
                 .unwrap_or_else(PoisonError::into_inner);
         }
 
         if tx.disconnected {
             return Err(TransportError::Disconnected(
                 "mock serial device disconnected".to_string(),
+            ));
+        }
+        if tx.cancelled {
+            return Err(TransportError::Disconnected(
+                "mock serial write cancelled".to_string(),
             ));
         }
 
@@ -306,7 +346,7 @@ impl MockHarness {
                 .rx_mutex
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            rx.buffer.extend(data);
+            rx.chunks.push_back(data.to_vec());
         }
         self.shared.rx_cvar.notify_all();
     }

@@ -7,7 +7,9 @@ authors.workspace = true
 
 [dependencies]
 baudcraft-core = { workspace = true }
+crossbeam-channel = { workspace = true }
 serialport = { workspace = true }
+spin_sleep = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
