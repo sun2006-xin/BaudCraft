@@ -27,6 +27,8 @@ pub const DEFAULT_TX_CAP: usize = 256;
 pub const DEFAULT_LOG_CAP: usize = 4096;
 /// Minimum permitted periodic transmission interval (`1 ms`).
 pub const MIN_PERIODIC_TX_INTERVAL: Duration = Duration::from_millis(1);
+/// Maximum permitted periodic transmission interval (`24 hours` / `86_400_000 ms`).
+pub const MAX_PERIODIC_TX_INTERVAL: Duration = Duration::from_secs(86_400);
 
 const READER_BUF_SIZE: usize = 4096;
 /// Final precision trim window handed to `SpinSleeper` after kernel-parked coarse wait.
@@ -466,6 +468,11 @@ impl TxTimerHandle {
                 "periodic TX interval {interval:?} is below minimum {MIN_PERIODIC_TX_INTERVAL:?}"
             )));
         }
+        if interval > MAX_PERIODIC_TX_INTERVAL {
+            return Err(TransportError::Io(format!(
+                "periodic TX interval {interval:?} exceeds maximum {MAX_PERIODIC_TX_INTERVAL:?}"
+            )));
+        }
         if payload.is_empty() {
             return Err(TransportError::Io(
                 "periodic TX payload must not be empty".to_string(),
@@ -506,10 +513,23 @@ impl TxTimerHandle {
                     }
 
                     let now = Instant::now();
-                    next_tick += interval;
-                    if next_tick <= now {
-                        next_tick = now + interval;
-                    }
+                    let Some(candidate_tick) = next_tick.checked_add(interval) else {
+                        shared_for_thread.emit_terminal_error(TransportError::Io(format!(
+                            "periodic TX timer deadline overflowed for interval {interval:?}"
+                        )));
+                        break;
+                    };
+                    next_tick = if candidate_tick <= now {
+                        let Some(resynced) = now.checked_add(interval) else {
+                            shared_for_thread.emit_terminal_error(TransportError::Io(format!(
+                                "periodic TX timer resync deadline overflowed for interval {interval:?}"
+                            )));
+                            break;
+                        };
+                        resynced
+                    } else {
+                        candidate_tick
+                    };
 
                     while !stop_clone.load(Ordering::Acquire)
                         && !shared_for_thread.shutting_down.load(Ordering::Acquire)
@@ -519,7 +539,7 @@ impl TxTimerHandle {
                         if current >= next_tick {
                             break;
                         }
-                        let remaining = next_tick - current;
+                        let remaining = next_tick.saturating_duration_since(current);
                         if remaining > TIMER_SPIN_TAIL {
                             let coarse = remaining - TIMER_SPIN_TAIL;
                             let guard = shared_for_thread
@@ -854,7 +874,8 @@ impl SessionEngine {
         *guard = hook;
     }
 
-    /// Starts (or replaces) the periodic TX timer thread with `interval >= 1ms` and non-empty `payload`.
+    /// Starts (or replaces) the periodic TX timer thread with
+    /// `MIN_PERIODIC_TX_INTERVAL <= interval <= MAX_PERIODIC_TX_INTERVAL` and non-empty `payload`.
     ///
     /// Serialized against [`Self::shutdown_and_flush`] via the `periodic_tx` lock so a concurrent
     /// shutdown can never leave an orphaned timer handle running.
@@ -866,6 +887,11 @@ impl SessionEngine {
         if interval < MIN_PERIODIC_TX_INTERVAL {
             return Err(TransportError::Io(format!(
                 "periodic TX interval {interval:?} is below minimum {MIN_PERIODIC_TX_INTERVAL:?}"
+            )));
+        }
+        if interval > MAX_PERIODIC_TX_INTERVAL {
+            return Err(TransportError::Io(format!(
+                "periodic TX interval {interval:?} exceeds maximum {MAX_PERIODIC_TX_INTERVAL:?}"
             )));
         }
         if payload.is_empty() {
@@ -1939,5 +1965,35 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "dropping SessionEngine while writer is paused should unblock immediately, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_start_periodic_tx_rejects_excessive_interval_without_panic() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+
+        for excessive in [
+            Duration::from_millis(86_400_001),
+            Duration::from_millis(u64::MAX),
+            Duration::MAX,
+        ] {
+            let res = session.start_periodic_tx(excessive, b"OVERFLOW".to_vec());
+            assert!(
+                matches!(res, Err(TransportError::Io(ref msg)) if msg.contains("exceeds maximum")),
+                "interval {excessive:?} must be rejected safely, got {res:?}"
+            );
+            assert!(!session.is_periodic_tx_running());
+        }
+
+        // Exact upper boundary (24 hours) is permitted and stops promptly via Condvar wakeup.
+        let gen_id = session
+            .start_periodic_tx(MAX_PERIODIC_TX_INTERVAL, b"BOUNDARY".to_vec())
+            .expect("exact MAX_PERIODIC_TX_INTERVAL must be accepted");
+        assert!(gen_id > 1);
+        assert!(session.is_periodic_tx_running());
+        let stop_start = Instant::now();
+        session.stop_periodic_tx();
+        assert!(!session.is_periodic_tx_running());
+        assert!(stop_start.elapsed() < Duration::from_millis(50));
     }
 }

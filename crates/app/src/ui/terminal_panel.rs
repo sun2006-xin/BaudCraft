@@ -61,6 +61,20 @@ impl TerminalSelection {
     pub fn has_selection(&self) -> bool {
         self.ordered().is_some()
     }
+
+    /// Auto-clears the selection when not actively dragging if `buffer` has no visible rows
+    /// or ring-buffer eviction has advanced `base_line_id()` past the selection's end line.
+    pub fn prune_expired(&mut self, buffer: &TerminalBuffer) {
+        if self.dragging {
+            return;
+        }
+        let Some((_start, end)) = self.ordered() else {
+            return;
+        };
+        if buffer.visible_len() == 0 || end.line_id < buffer.base_line_id() {
+            self.clear();
+        }
+    }
 }
 
 /// Persistent UI state for the terminal panel.
@@ -208,6 +222,10 @@ pub fn render_terminal_panel(
 ) -> Vec<TerminalAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
+
+    // Auto-clear expired selection before rendering toolbar buttons or checking Ctrl+C so
+    // "复制选中" is never shown enabled when all selected lines have been evicted.
+    state.selection.prune_expired(buffer);
 
     // Controls header bar
     ui.horizontal_wrapped(|ui| {
@@ -736,5 +754,70 @@ mod tests {
             rendered.chars().count(),
             line.as_ascii_text().chars().count()
         );
+    }
+
+    #[test]
+    fn test_prune_expired_selection_clears_after_ring_buffer_eviction_or_empty_view() {
+        let mut buf = TerminalBuffer::new(3, 1024 * 1024);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"L0\nL1\nL2\n".to_vec(),
+        });
+        assert_eq!(buf.base_line_id(), 0);
+
+        let mut sel = TerminalSelection {
+            anchor: Some(TextCursor {
+                line_id: 0,
+                char_col: 0,
+            }),
+            head: Some(TextCursor {
+                line_id: 1,
+                char_col: 2,
+            }),
+            dragging: false,
+        };
+
+        // Partial eviction: line 0 evicted (base_line_id == 1), line 1 still present -> keep selection.
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 1,
+            direction: Direction::Rx,
+            data: b"L3\n".to_vec(),
+        });
+        assert_eq!(buf.base_line_id(), 1);
+        sel.prune_expired(&buf);
+        assert!(sel.has_selection());
+
+        // Full eviction while dragging: must NOT clear mid-drag.
+        sel.dragging = true;
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 2,
+            direction: Direction::Rx,
+            data: b"L4\nL5\n".to_vec(),
+        });
+        assert_eq!(buf.base_line_id(), 3);
+        sel.prune_expired(&buf);
+        assert!(sel.has_selection());
+
+        // Once dragging stops, end.line_id (1) < base_line_id (3) -> auto-cleared!
+        sel.dragging = false;
+        sel.prune_expired(&buf);
+        assert!(!sel.has_selection());
+        assert_eq!(sel.anchor, None);
+        assert_eq!(sel.head, None);
+
+        // Selection on surviving lines cleared if visible_len becomes 0 (e.g. non-matching filter).
+        sel.anchor = Some(TextCursor {
+            line_id: 3,
+            char_col: 0,
+        });
+        sel.head = Some(TextCursor {
+            line_id: 4,
+            char_col: 2,
+        });
+        buf.set_filter("NO_SUCH_KEYWORD");
+        assert_eq!(buf.visible_len(), 0);
+        sel.prune_expired(&buf);
+        assert!(!sel.has_selection());
     }
 }

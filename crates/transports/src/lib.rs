@@ -14,8 +14,9 @@ pub use baudcraft_core::{
 pub use enumerate::enumerate_serial_ports;
 pub use mock::{MockHarness, MockTransport};
 pub use session::{
-    DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, LogSinkConfig, MIN_PERIODIC_TX_INTERVAL,
-    RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot, TxTimerHandle,
+    DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, LogSinkConfig, MAX_PERIODIC_TX_INTERVAL,
+    MIN_PERIODIC_TX_INTERVAL, RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot,
+    TxTimerHandle,
 };
 pub use win_serial::{classify_win32_serial_error, normalize_com_path};
 

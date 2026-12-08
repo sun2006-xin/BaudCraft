@@ -24,6 +24,7 @@ use crate::TransportParts;
 
 // Standard Win32 system error codes defined platform-independently so classification
 // logic and its unit tests compile and run identically on every target OS.
+const WIN32_ERROR_INVALID_FUNCTION: u32 = 1;
 const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
 const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3;
 const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
@@ -33,6 +34,7 @@ const WIN32_ERROR_NOT_READY: u32 = 21;
 const WIN32_ERROR_BAD_COMMAND: u32 = 22;
 const WIN32_ERROR_GEN_FAILURE: u32 = 31;
 const WIN32_ERROR_SHARING_VIOLATION: u32 = 32;
+const WIN32_ERROR_NOT_SUPPORTED: u32 = 50;
 const WIN32_ERROR_DEV_NOT_EXIST: u32 = 55;
 const WIN32_ERROR_INVALID_PARAMETER: u32 = 87;
 const WIN32_ERROR_BUSY: u32 = 170;
@@ -131,7 +133,7 @@ mod imp {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
@@ -364,9 +366,24 @@ mod imp {
     unsafe impl Sync for CommHandle {}
 
     impl CommHandle {
-        pub(crate) fn open_overlapped(wide_path: &[u16]) -> Result<Self, TransportError> {
-            // SAFETY: `wide_path` is a valid null-terminated UTF-16 buffer kept alive for the call;
-            // optional pointer arguments (`lpSecurityAttributes`, `hTemplateFile`) are null as documented.
+        pub(crate) fn open_overlapped(device_path: &str) -> Result<Self, TransportError> {
+            if device_path.is_empty() {
+                return Err(TransportError::PortNotFound);
+            }
+            if device_path.contains('\0') {
+                return Err(TransportError::Io(
+                    "invalid Win32 device path: embedded NUL character is not permitted"
+                        .to_string(),
+                ));
+            }
+            let wide_path: Vec<u16> = OsStr::new(device_path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: `wide_path` is freshly encoded from a NUL-free `&str` with an explicit
+            // trailing NUL terminator and kept alive for the `CreateFileW` call; optional pointer
+            // arguments (`lpSecurityAttributes`, `hTemplateFile`) are null as documented.
             let raw = unsafe {
                 CreateFileW(
                     wide_path.as_ptr(),
@@ -569,6 +586,40 @@ mod imp {
         }
     }
 
+    fn classify_unexpected_wait_status(
+        op: &str,
+        wait_status: u32,
+        wait_failed_err: Option<u32>,
+    ) -> TransportError {
+        if let Some(err) = wait_failed_err {
+            classify_win32_serial_error(true, err)
+        } else {
+            TransportError::Io(format!(
+                "WaitForMultipleObjects returned unexpected status 0x{wait_status:08X} during Win32 serial {op}"
+            ))
+        }
+    }
+
+    /// Evaluates a `PurgeComm` failure `GetLastError()` code during port open.
+    ///
+    /// Fails fast on any device-disconnect error so a surprise-removed handle is never handed to
+    /// the session engine, while tolerating known non-fatal codes that virtual serial drivers
+    /// (e.g. `com0com`, Bluetooth SPP, minimal CDC-ACM shims) return when FIFO purge is unsupported.
+    pub(crate) fn check_purge_comm_error(err: u32) -> Result<(), TransportError> {
+        match err {
+            // Virtual COM drivers may not implement the purge IOCTL and return
+            // ERROR_INVALID_FUNCTION (1) or ERROR_NOT_SUPPORTED (50) on a healthy handle.
+            WIN32_ERROR_INVALID_FUNCTION | WIN32_ERROR_NOT_SUPPORTED => Ok(()),
+            _ => {
+                let classified = classify_win32_serial_error(true, err);
+                if matches!(classified, TransportError::Disconnected(_)) {
+                    return Err(classified);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn probe_handle_alive(handle: HANDLE) -> Result<(), TransportError> {
         let mut comm_errors: u32 = 0;
         // SAFETY: `COMSTAT` is a plain C struct of POD integer fields (`#[repr(C)]`), so all-zeros
@@ -741,13 +792,16 @@ mod imp {
                         ));
                     }
                 } else {
-                    // `cancel_event` signaled (`WAIT_OBJECT_0 + 1`) or unexpected wait failure:
-                    // MUST cancel this specific OVERLAPPED and block until kernel finishes before returning!
-                    let wait_err = if !self.canceller.is_cancelled() {
-                        // SAFETY: Capture wait failure code before `CancelIoEx` overwrites LastError.
-                        unsafe { GetLastError() }
+                    // `cancel_event` signaled (`WAIT_OBJECT_0 + 1`), `WAIT_FAILED`, or an
+                    // unexpected wait status (`WAIT_ABANDONED_*`, etc.): MUST cancel this specific
+                    // OVERLAPPED and block until kernel finishes before returning!
+                    // Per MSDN contract, `GetLastError()` is ONLY valid when `wait_status == WAIT_FAILED`.
+                    let wait_failed_err = if wait_status == WAIT_FAILED {
+                        // SAFETY: `WaitForMultipleObjects` returned `WAIT_FAILED`; capture the
+                        // thread-local Win32 error before `cancel_and_drain` invokes Win32 APIs.
+                        Some(unsafe { GetLastError() })
                     } else {
-                        0
+                        None
                     };
                     pending_guard.cancel_and_drain();
 
@@ -756,7 +810,11 @@ mod imp {
                             "Win32 serial read cancelled".to_string(),
                         ));
                     }
-                    return Err(classify_win32_serial_error(true, wait_err));
+                    return Err(classify_unexpected_wait_status(
+                        "read",
+                        wait_status,
+                        wait_failed_err,
+                    ));
                 }
             }
 
@@ -919,13 +977,16 @@ mod imp {
                             ));
                         }
                     } else {
-                        // `cancel_event` signaled (`WAIT_OBJECT_0 + 1`) or unexpected wait failure:
-                        // MUST cancel this specific OVERLAPPED and block until kernel finishes before returning!
-                        let wait_err = if !self.canceller.is_cancelled() {
-                            // SAFETY: Capture wait error before `cancel_and_drain` invokes Win32 calls.
-                            unsafe { GetLastError() }
+                        // `cancel_event` signaled (`WAIT_OBJECT_0 + 1`), `WAIT_FAILED`, or an
+                        // unexpected wait status (`WAIT_ABANDONED_*`, etc.): MUST cancel this
+                        // specific OVERLAPPED and block until kernel finishes before returning!
+                        // Per MSDN contract, `GetLastError()` is ONLY valid when `wait_status == WAIT_FAILED`.
+                        let wait_failed_err = if wait_status == WAIT_FAILED {
+                            // SAFETY: `WaitForMultipleObjects` returned `WAIT_FAILED`; capture the
+                            // thread-local Win32 error before `cancel_and_drain` invokes Win32 APIs.
+                            Some(unsafe { GetLastError() })
                         } else {
-                            0
+                            None
                         };
                         pending_guard.cancel_and_drain();
 
@@ -934,7 +995,11 @@ mod imp {
                                 "Win32 serial write cancelled".to_string(),
                             ));
                         }
-                        return Err(classify_win32_serial_error(true, wait_err));
+                        return Err(classify_unexpected_wait_status(
+                            "write",
+                            wait_status,
+                            wait_failed_err,
+                        ));
                     }
                 }
 
@@ -1074,12 +1139,7 @@ mod imp {
         }
 
         let normalized_path = normalize_com_path(&config.port_name);
-        let wide_path: Vec<u16> = OsStr::new(&normalized_path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let comm = Arc::new(CommHandle::open_overlapped(&wide_path)?);
+        let comm = Arc::new(CommHandle::open_overlapped(&normalized_path)?);
 
         // SAFETY: `SetupComm` is an advisory driver queue sizing hint on a valid open serial handle;
         // virtual COM drivers (e.g. com0com) may ignore it and return FALSE without fatal failure.
@@ -1121,12 +1181,17 @@ mod imp {
             return Err(classify_win32_serial_error(false, err));
         }
 
-        // SAFETY: Best-effort flush of stale driver RX/TX FIFOs on newly opened handle.
-        unsafe {
-            let _ = PurgeComm(
+        // SAFETY: Flush stale driver RX/TX FIFOs on the newly opened handle.
+        let purge_ok = unsafe {
+            PurgeComm(
                 comm.raw(),
                 PURGE_RXCLEAR | PURGE_TXCLEAR | PURGE_RXABORT | PURGE_TXABORT,
-            );
+            )
+        };
+        if purge_ok == 0 {
+            // SAFETY: Reading thread-local Win32 error immediately after `PurgeComm` failed.
+            let err = unsafe { GetLastError() };
+            check_purge_comm_error(err)?;
         }
 
         let read_event = ManualResetEvent::new(false)?;
@@ -1206,7 +1271,7 @@ mod imp {
             );
 
             let client = Arc::new(
-                CommHandle::open_overlapped(&wide_name)
+                CommHandle::open_overlapped(&pipe_name)
                     .expect("client CreateFileW on named pipe should succeed"),
             );
 
@@ -1475,7 +1540,7 @@ mod imp {
                 )
             };
             let server = Arc::new(CommHandle::from_raw_file_handle(server_raw).unwrap());
-            let client = Arc::new(CommHandle::open_overlapped(&wide_name).unwrap());
+            let client = Arc::new(CommHandle::open_overlapped(&pipe_name).unwrap());
 
             let connect_event = ManualResetEvent::new(false).unwrap();
             // SAFETY: Zero-initialized stack `OVERLAPPED` wrapped in `UnsafeCell` to avoid aliasing UB.
@@ -1705,6 +1770,69 @@ mod imp {
             assert_eq!(baud_dcb.XoffChar, XOFF_CHAR_DC3);
             assert_eq!(get_dcb_dtr_control(&baud_dcb), DTR_CONTROL_DISABLE);
             assert_eq!(get_dcb_rts_control(&baud_dcb), RTS_CONTROL_HANDSHAKE);
+        }
+
+        #[test]
+        fn test_open_overlapped_and_open_win_serial_reject_embedded_nul() {
+            let direct_err = CommHandle::open_overlapped("\\\\.\\COM1\0EVIL")
+                .err()
+                .expect("device path containing embedded NUL must be rejected");
+            assert!(
+                matches!(direct_err, TransportError::Io(ref msg) if msg.contains("NUL")),
+                "expected Io error mentioning NUL, got {direct_err:?}"
+            );
+
+            let cfg = SerialConfig {
+                port_name: "COM3\0COM4".to_string(),
+                ..SerialConfig::default()
+            };
+            let open_err = open_win_serial(&cfg)
+                .err()
+                .expect("port_name with embedded NUL must be rejected before CreateFileW");
+            assert!(
+                matches!(open_err, TransportError::Io(ref msg) if msg.contains("NUL")),
+                "expected Io error mentioning NUL, got {open_err:?}"
+            );
+        }
+
+        #[test]
+        fn test_check_purge_comm_error_fails_fast_on_disconnect_and_tolerates_virtual_com_codes() {
+            assert!(check_purge_comm_error(WIN32_ERROR_INVALID_FUNCTION).is_ok());
+            assert!(check_purge_comm_error(WIN32_ERROR_NOT_SUPPORTED).is_ok());
+
+            for fatal_code in [
+                WIN32_ERROR_INVALID_HANDLE,
+                WIN32_ERROR_GEN_FAILURE,
+                WIN32_ERROR_DEV_NOT_EXIST,
+                WIN32_ERROR_DEVICE_NOT_CONNECTED,
+                WIN32_ERROR_DEVICE_REMOVED,
+            ] {
+                let err = check_purge_comm_error(fatal_code)
+                    .expect_err("PurgeComm disconnect code must fail fast");
+                assert!(
+                    matches!(err, TransportError::Disconnected(_)),
+                    "expected Disconnected for code {fatal_code}, got {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_classify_unexpected_wait_status_distinguishes_wait_failed_from_other_statuses() {
+            // WAIT_FAILED uses captured GetLastError() through classify_win32_serial_error.
+            let failed_err = classify_unexpected_wait_status(
+                "read",
+                WAIT_FAILED,
+                Some(WIN32_ERROR_DEVICE_REMOVED),
+            );
+            assert!(matches!(failed_err, TransportError::Disconnected(_)));
+
+            // Non-WAIT_FAILED status (e.g. WAIT_ABANDONED_0 = 0x80) reports hex status directly
+            // without reading stale GetLastError().
+            let abandoned_err = classify_unexpected_wait_status("write", 0x0000_0080, None);
+            assert!(
+                matches!(abandoned_err, TransportError::Io(ref msg) if msg.contains("0x00000080")),
+                "expected Io error with hex status code, got {abandoned_err:?}"
+            );
         }
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use baudcraft_core::{SerialConfig, TerminalBuffer, TransportError, TransportState};
+use baudcraft_core::{PortInfo, SerialConfig, TerminalBuffer, TransportError, TransportState};
 use baudcraft_transports::{
     RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts, enumerate_serial_ports,
     open_serial_transport,
@@ -175,18 +175,30 @@ impl BaudCraftApp {
 
     fn refresh_ports(&mut self) {
         match enumerate_serial_ports() {
-            Ok(ports) => {
-                if let Some(migration_msg) = self
-                    .toolbar_state
-                    .apply_discovered_ports(ports, &mut self.config)
-                {
-                    self.status_state.notice = Some(StatusNotice::info(migration_msg));
-                }
-            }
+            Ok(ports) => self.apply_refreshed_ports(ports),
             Err(err) => {
                 self.status_state.notice =
                     Some(StatusNotice::error(format!("刷新串口列表失败: {err}")));
             }
+        }
+    }
+
+    fn apply_refreshed_ports(&mut self, ports: Vec<PortInfo>) {
+        if matches!(
+            self.transport_state,
+            TransportState::Connected | TransportState::Connecting
+        ) {
+            // While connected or connecting, refresh the observable port list only;
+            // never mutate the active session's `config.port_name` or `last_connected_identity`.
+            self.toolbar_state.ports = ports;
+            return;
+        }
+
+        if let Some(migration_msg) = self
+            .toolbar_state
+            .apply_discovered_ports(ports, &mut self.config)
+        {
+            self.status_state.notice = Some(StatusNotice::info(migration_msg));
         }
     }
 
@@ -293,9 +305,11 @@ impl BaudCraftApp {
     }
 
     /// Drains control-plane state transitions and bounded-budget RX chunks from the active
-    /// session. On fatal non-logger [`TransportState::Error`], drains residual RX chunks,
-    /// snapshots final stats, immediately shuts down the old [`SessionEngine`] to release OS COM
-    /// handles and flush disk logs, and keeps `self.transport_state` in `Error` for reconnect.
+    /// session. On fatal non-logger [`TransportState::Error`], immediately takes and shuts down
+    /// the old [`SessionEngine`] first (stopping timers, cancelling and joining Reader/Writer
+    /// threads, and flushing disk logs so `rx_rx` is sealed to a finite residual queue), then
+    /// drains residual RX chunks, snapshots final stats, drops the session, and keeps
+    /// `self.transport_state` in `Error` for reconnect.
     ///
     /// Returns `(needs_immediate_repaint, active_traffic)`.
     fn poll_active_session_events(&mut self) -> (bool, bool) {
@@ -336,15 +350,7 @@ impl BaudCraftApp {
                 needs_immediate_repaint = true;
             }
 
-            if fatal_error.is_some() {
-                // Drain remaining already-buffered RX bytes before releasing the session
-                while let Some(chunk) = session.try_recv_rx() {
-                    self.terminal_buffer.push_chunk(&chunk);
-                }
-                self.cached_stats = session.stats();
-                self.cached_log_dropped = session.log_dropped();
-                self.cached_log_errors = session.log_errors();
-            } else {
+            if fatal_error.is_none() {
                 let drained = session.drain_rx_with_budget(FRAME_RX_DRAIN_BUDGET, |chunk| {
                     self.terminal_buffer.push_chunk(&chunk);
                 });
@@ -362,9 +368,21 @@ impl BaudCraftApp {
         }
 
         if let Some(err) = fatal_error {
-            // Immediately close old session so Windows COM handle is released and disk capture
-            // BufWriter is flushed cleanly; keep transport_state in Error for one-click reconnect.
-            self.shutdown_active_session();
+            // Take and shut down the old session FIRST so Reader/Writer threads are cancelled and
+            // joined and the disk logger BufWriter is flushed before draining finite residual RX.
+            // This eliminates any livelock when Writer fails while Reader is still streaming.
+            if let Some(session) = self.session.take() {
+                session.shutdown_and_flush();
+                while let Some(chunk) = session.try_recv_rx() {
+                    self.terminal_buffer.push_chunk(&chunk);
+                }
+                self.cached_stats = session.stats();
+                self.cached_log_dropped = session.log_dropped();
+                self.cached_log_errors = session.log_errors();
+                drop(session);
+            }
+            self.cached_periodic_running = false;
+            self.cached_is_logging = false;
             self.transport_state = TransportState::Error(err);
             needs_immediate_repaint = true;
             active_traffic = false;
@@ -712,6 +730,12 @@ impl BaudCraftApp {
             });
         }
 
+        let state_changed = !reattach.is_empty()
+            || detached_clear
+            || detached_refresh
+            || !terminal_actions.is_empty()
+            || !send_actions.is_empty();
+
         for tab in reattach {
             self.detached_tabs.remove(&tab);
             self.active_viewports
@@ -720,6 +744,10 @@ impl BaudCraftApp {
         self.apply_global_shortcuts(detached_clear, detached_refresh);
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
+
+        if state_changed {
+            self.request_repaint_all_viewports(ctx);
+        }
     }
 }
 
@@ -1081,5 +1109,190 @@ mod tests {
             "USB cable unplugged".to_string()
         )));
         assert!(!is_disk_logger_error(&TransportError::PortBusy));
+    }
+
+    #[test]
+    fn test_writer_fatal_error_with_streaming_reader_shuts_down_without_livelock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use baudcraft_core::{TransportCanceller, TransportReader, TransportWriter};
+
+        struct StreamCanceller(Arc<AtomicBool>);
+        impl TransportCanceller for StreamCanceller {
+            fn cancel(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        struct ContinuousStreamReader {
+            cancelled: Arc<AtomicBool>,
+        }
+        impl TransportReader for ContinuousStreamReader {
+            fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(TransportError::Disconnected(
+                        "stream reader cancelled".to_string(),
+                    ));
+                }
+                let msg = b"STREAM_LINE\n";
+                let len = msg.len().min(buf.len());
+                buf[..len].copy_from_slice(&msg[..len]);
+                Ok(len)
+            }
+
+            fn cancel(&self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+
+            fn canceller(&self) -> Arc<dyn TransportCanceller> {
+                Arc::new(StreamCanceller(Arc::clone(&self.cancelled)))
+            }
+        }
+
+        struct FailingWriter;
+        impl TransportWriter for FailingWriter {
+            fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+                Err(TransportError::Io(
+                    "simulated fatal TX write failure".to_string(),
+                ))
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_log = std::env::temp_dir().join(format!(
+            "baudcraft_writer_fatal_nolivelock_{}_{}.bin",
+            std::process::id(),
+            nanos
+        ));
+
+        let ((_mock_reader, _mock_writer, control), _harness) = MockTransport::new_pair();
+        let reader_cancelled = Arc::new(AtomicBool::new(false));
+        let parts: TransportParts = (
+            Box::new(ContinuousStreamReader {
+                cancelled: Arc::clone(&reader_cancelled),
+            }),
+            Box::new(FailingWriter),
+            control,
+        );
+        let session =
+            SessionEngine::spawn_with_log(parts, Some(LogSinkConfig::RawBinary(temp_log.clone())));
+
+        let mut app = new_headless_app_with_session(session);
+        // Trigger fatal writer error while reader continuously floods `rx_rx`.
+        assert!(
+            app.session
+                .as_ref()
+                .expect("session active")
+                .send_bytes(b"BOOM".to_vec())
+        );
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        while app.session.is_some() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            app.session.is_none(),
+            "poll_active_session_events must shut down session promptly without livelocking"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            reader_cancelled.load(Ordering::Acquire),
+            "continuous reader must be cancelled before residual RX drain"
+        );
+        assert!(!app.cached_is_logging);
+        assert!(!app.cached_periodic_running);
+        assert!(matches!(
+            app.transport_state,
+            TransportState::Error(TransportError::Io(ref msg))
+                if msg.contains("simulated fatal TX write failure")
+        ));
+        assert!(app.cached_stats.rx_bytes > 0);
+        assert!(!app.terminal_buffer.lines().is_empty());
+
+        let on_disk = std::fs::read(&temp_log).expect("flushed disk log must exist");
+        assert!(!on_disk.is_empty());
+        assert_eq!(
+            on_disk.len() as u64 + app.cached_log_dropped * b"STREAM_LINE\n".len() as u64,
+            app.cached_stats.rx_bytes,
+            "all reader bytes must be accounted for between flushed disk log and tracked drops"
+        );
+
+        let _ = std::fs::remove_file(&temp_log);
+    }
+
+    #[test]
+    fn test_refresh_ports_while_connected_or_connecting_preserves_active_port_and_identity() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+
+        let original_identity = PortInfo {
+            port_name: "COM9".to_string(),
+            description: "CP2102 USB to UART".to_string(),
+            vid_pid: Some((0x10C4, 0xEA60)),
+            serial_number: Some("SN-ACTIVE".to_string()),
+        };
+        let other_port = PortInfo {
+            port_name: "COM12".to_string(),
+            description: "USB-SERIAL CH340".to_string(),
+            vid_pid: Some((0x1A86, 0x7523)),
+            serial_number: None,
+        };
+        app.config.port_name = "COM9".to_string();
+        app.toolbar_state.ports = vec![original_identity.clone()];
+        app.toolbar_state.last_connected_identity = Some(original_identity.clone());
+
+        // 1. Connected + empty port list: updates observable list only, never mutates config/identity.
+        app.transport_state = TransportState::Connected;
+        app.apply_refreshed_ports(Vec::new());
+        assert!(app.toolbar_state.ports.is_empty());
+        assert_eq!(app.config.port_name, "COM9");
+        assert_eq!(
+            app.toolbar_state.last_connected_identity.as_ref(),
+            Some(&original_identity)
+        );
+
+        // 2. Connected + different port list: still preserves active config/identity.
+        app.apply_refreshed_ports(vec![other_port.clone()]);
+        assert_eq!(app.toolbar_state.ports, vec![other_port.clone()]);
+        assert_eq!(app.config.port_name, "COM9");
+        assert_eq!(
+            app.toolbar_state.last_connected_identity.as_ref(),
+            Some(&original_identity)
+        );
+
+        // 3. Connecting + empty/new port list: preserves pending connection config/identity.
+        app.transport_state = TransportState::Connecting;
+        app.apply_refreshed_ports(Vec::new());
+        assert!(app.toolbar_state.ports.is_empty());
+        assert_eq!(app.config.port_name, "COM9");
+        assert_eq!(
+            app.toolbar_state.last_connected_identity.as_ref(),
+            Some(&original_identity)
+        );
+
+        app.apply_refreshed_ports(vec![other_port.clone()]);
+        assert_eq!(app.toolbar_state.ports, vec![other_port.clone()]);
+        assert_eq!(app.config.port_name, "COM9");
+        assert_eq!(
+            app.toolbar_state.last_connected_identity.as_ref(),
+            Some(&original_identity)
+        );
+
+        // 4. Disconnected: normal discovery updates config.port_name as expected.
+        app.shutdown_active_session();
+        app.transport_state = TransportState::Disconnected;
+        app.apply_refreshed_ports(vec![other_port]);
+        assert_eq!(app.config.port_name, "COM12");
     }
 }

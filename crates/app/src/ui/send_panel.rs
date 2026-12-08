@@ -8,6 +8,9 @@ use crate::theme;
 
 /// Maximum number of deduplicated entries retained in the send history dropdown.
 pub const MAX_SEND_HISTORY: usize = 50;
+/// Maximum permitted periodic transmission interval in milliseconds (`24 hours` = `86_400_000 ms`).
+pub const MAX_PERIODIC_INTERVAL_MS: u64 =
+    baudcraft_transports::MAX_PERIODIC_TX_INTERVAL.as_millis() as u64;
 
 /// Transmit encoding mode for the send input box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,7 +123,7 @@ fn format_hex_error(err: &HexParseError) -> String {
     }
 }
 
-/// Validates a periodic transmission interval string in milliseconds (`>= 1 ms`).
+/// Validates a periodic transmission interval string in milliseconds (`1..=86_400_000 ms`).
 pub fn parse_periodic_interval_ms(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -128,8 +131,13 @@ pub fn parse_periodic_interval_ms(raw: &str) -> Result<u64, String> {
     }
     match trimmed.parse::<u64>() {
         Ok(0) => Err("定时周期必须 >= 1 ms".to_string()),
+        Ok(ms) if ms > MAX_PERIODIC_INTERVAL_MS => Err(format!(
+            "定时周期超出上限：最大允许 {MAX_PERIODIC_INTERVAL_MS} ms (24 小时)"
+        )),
         Ok(ms) => Ok(ms),
-        Err(_) => Err(format!("无效定时周期 \"{trimmed}\"：请输入正整数毫秒值")),
+        Err(_) => Err(format!(
+            "无效定时周期 \"{trimmed}\"：请输入 1..={MAX_PERIODIC_INTERVAL_MS} 范围内的正整数毫秒值"
+        )),
     }
 }
 
@@ -388,16 +396,21 @@ pub fn render_send_panel(
                 .add_enabled(can_start_periodic, egui::Button::new("启动定时"))
                 .on_disabled_hover_text(periodic_disabled_reason)
                 .clicked()
-                && let (Ok(interval_ms), Some(payload)) = (interval_res, payload_ready)
+                && let (Ok(interval_ms), Some(payload)) = (interval_res.as_ref(), payload_ready)
             {
                 actions.push(SendAction::StartPeriodic {
-                    interval_ms,
+                    interval_ms: *interval_ms,
                     payload: payload.clone(),
                     raw_input: state.input.clone(),
                 });
             }
         }
     });
+
+    if !is_periodic_running && let Err(ref err) = interval_res {
+        ui.add_space(2.0);
+        ui.label(RichText::new(err).color(theme::ALERT_RED));
+    }
 
     actions
 }
@@ -468,10 +481,23 @@ mod tests {
     fn test_parse_periodic_interval_ms_bounds() {
         assert_eq!(parse_periodic_interval_ms("1"), Ok(1));
         assert_eq!(parse_periodic_interval_ms(" 250 "), Ok(250));
+        assert_eq!(
+            parse_periodic_interval_ms("86400000"),
+            Ok(MAX_PERIODIC_INTERVAL_MS)
+        );
         assert!(parse_periodic_interval_ms("0").is_err());
         assert!(parse_periodic_interval_ms("").is_err());
         assert!(parse_periodic_interval_ms("-10").is_err());
         assert!(parse_periodic_interval_ms("abc").is_err());
+
+        let over_max = parse_periodic_interval_ms("86400001")
+            .expect_err("86_400_001 ms must exceed 24-hour upper bound");
+        assert!(over_max.contains("24 小时"));
+
+        let u64_max_str = u64::MAX.to_string();
+        let huge_err = parse_periodic_interval_ms(&u64_max_str)
+            .expect_err("u64::MAX ms must be rejected safely");
+        assert!(huge_err.contains("24 小时"));
     }
 
     #[test]

@@ -241,11 +241,15 @@ pub fn format_port_label(port: &PortInfo) -> String {
 ///
 /// Priority order:
 /// 1. Same `vid_pid` + same non-empty `serial_number` (unique hardware identity).
-/// 2. Same `port_name` + same `vid_pid` (same physical port & adapter when serial number is absent).
-/// 3. Unique candidate with matching `vid_pid` (adapter moved to a new `COMx` number).
-/// 4. Multiple candidates sharing `vid_pid`: unique exact `description` match.
+/// 2. Same `port_name` + same `vid_pid` (same physical port & adapter when serial number is absent
+///    or non-conflicting).
+/// 3. Unique compatible candidate with matching `vid_pid` (adapter moved to a new `COMx` number).
+/// 4. Multiple compatible candidates sharing `vid_pid`: unique exact `description` match.
 /// 5. Exact `port_name` match (for PCI/Bluetooth/virtual ports without `vid_pid`).
-/// 6. Unique non-empty `description` match when `vid_pid` is absent.
+///
+/// Safety guard: whenever `target.serial_number` is non-empty, Steps 2–4 strictly exclude any
+/// candidate carrying a different non-empty `serial_number` so unplugging one adapter can never
+/// reconnect to a different physical device sharing the same `VID:PID`.
 #[must_use]
 pub fn match_reconnect_port<'a>(
     target: &PortInfo,
@@ -256,34 +260,43 @@ pub fn match_reconnect_port<'a>(
     }
 
     if let Some(target_vp) = target.vid_pid {
-        // 1. Exact VID:PID + Serial Number match
-        if let Some(ref target_sn) = target.serial_number
-            && !target_sn.is_empty()
+        let target_sn = target.serial_number.as_deref().filter(|s| !s.is_empty());
+        let serial_compatible = |c: &PortInfo| -> bool {
+            match (
+                target_sn,
+                c.serial_number.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                (Some(expected), Some(actual)) => actual == expected,
+                _ => true,
+            }
+        };
+
+        // 1. Exact VID:PID + non-empty Serial Number match
+        if let Some(expected_sn) = target_sn
             && let Some(found) = candidates.iter().find(|c| {
-                c.vid_pid == Some(target_vp) && c.serial_number.as_deref() == Some(target_sn)
+                c.vid_pid == Some(target_vp) && c.serial_number.as_deref() == Some(expected_sn)
             })
         {
             return Some(found);
         }
 
-        // 2. Exact COM port name + VID:PID match
-        if let Some(found) = candidates
-            .iter()
-            .find(|c| c.port_name == target.port_name && c.vid_pid == Some(target_vp))
-        {
+        // 2. Exact COM port name + VID:PID match (strictly excluding conflicting serial numbers)
+        if let Some(found) = candidates.iter().find(|c| {
+            c.port_name == target.port_name && c.vid_pid == Some(target_vp) && serial_compatible(c)
+        }) {
             return Some(found);
         }
 
-        // 3. Unique VID:PID match across all candidates (handles changed COMx after replug)
+        // 3. Unique VID:PID match across non-conflicting candidates (handles changed COMx after replug)
         let vp_matches: Vec<&PortInfo> = candidates
             .iter()
-            .filter(|c| c.vid_pid == Some(target_vp))
+            .filter(|c| c.vid_pid == Some(target_vp) && serial_compatible(c))
             .collect();
         if vp_matches.len() == 1 {
             return Some(vp_matches[0]);
         }
 
-        // 4. Disambiguate multiple same-VID:PID adapters by unique description
+        // 4. Disambiguate multiple same-VID:PID non-conflicting adapters by unique description
         if vp_matches.len() > 1 && !target.description.is_empty() {
             let desc_matches: Vec<&PortInfo> = vp_matches
                 .into_iter()
@@ -295,7 +308,7 @@ pub fn match_reconnect_port<'a>(
         }
 
         // Known USB hardware identity was NOT found among candidates; never fall back to a
-        // different chip that happens to occupy the old COM port name.
+        // different chip or a different serial-numbered device sharing the same VID:PID.
         return None;
     }
 
@@ -859,5 +872,55 @@ mod tests {
             .expect("exact non-USB port name should reconnect");
         assert_eq!(resolved, "COM2");
         assert!(notice.is_none());
+    }
+
+    #[test]
+    fn test_reconnect_refuses_same_vid_pid_device_with_conflicting_serial_number() {
+        // Two identical CP2102 adapters with distinct serial numbers (SN-001 vs SN-002).
+        let target = usb_port("COM3", "CP2102 USB to UART", 0x10C4, 0xEA60, Some("SN-001"));
+
+        // Case A: SN-001 unplugged, only SN-002 remains on COM4.
+        let only_sn002_other_com = vec![usb_port(
+            "COM4",
+            "CP2102 USB to UART",
+            0x10C4,
+            0xEA60,
+            Some("SN-002"),
+        )];
+        assert!(
+            match_reconnect_port(&target, &only_sn002_other_com).is_none(),
+            "must never match SN-002 when target serial is SN-001"
+        );
+
+        let mut state = ToolbarState::default();
+        let mut cfg = SerialConfig {
+            port_name: "COM3".to_string(),
+            ..SerialConfig::default()
+        };
+        state.last_connected_identity = Some(target.clone());
+        let err = state
+            .resolve_reconnect_target(only_sn002_other_com, &mut cfg)
+            .expect_err("resolve_reconnect_target must refuse SN-002 when SN-001 is unplugged");
+        assert!(err.contains("未检测到原设备"));
+        assert_eq!(cfg.port_name, "COM3");
+
+        // Case B: SN-001 unplugged and SN-002 even happens to occupy the same COM3 name.
+        let sn002_same_com = vec![usb_port(
+            "COM3",
+            "CP2102 USB to UART",
+            0x10C4,
+            0xEA60,
+            Some("SN-002"),
+        )];
+        assert!(
+            match_reconnect_port(&target, &sn002_same_com).is_none(),
+            "must refuse SN-002 even when it occupies the same COM3 port name"
+        );
+        assert!(
+            state
+                .resolve_reconnect_target(sn002_same_com, &mut cfg)
+                .is_err()
+        );
+        assert_eq!(cfg.port_name, "COM3");
     }
 }
