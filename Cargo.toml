@@ -17,3 +17,5 @@ authors = ["BaudCraft Contributors"]
 baudcraft-core = { path = "crates/core" }
 baudcraft-transports = { path = "crates/transports" }
 baudcraft-protocols = { path = "crates/protocols" }
+serialport = "4.7"
+windows-sys = "0.59"
