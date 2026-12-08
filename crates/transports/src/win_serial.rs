@@ -1,7 +1,11 @@
 use baudcraft_core::TransportError;
 
 #[cfg(windows)]
+use std::cell::UnsafeCell;
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::marker::PhantomData;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
@@ -135,7 +139,7 @@ mod imp {
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
     };
 
     // Win32 winbase.h DCB fDtrControl / fRtsControl 2-bit field constants.
@@ -196,6 +200,54 @@ mod imp {
         (dcb._bitfield >> SHIFT_FRTS_CONTROL) & 0b11
     }
 
+    /// Sanitizes driver-populated [`DCB`] fields that can cause `SetCommState` to reject
+    /// an otherwise valid configuration with `ERROR_INVALID_PARAMETER (87)`:
+    /// - Win32 requires `wReserved == 0` (some USB-UART drivers leave non-zero reserved bytes).
+    /// - Win32 rejects `XonChar == XoffChar` even when software flow control is disabled.
+    pub(crate) fn sanitize_dcb_for_set_comm_state(dcb: &mut DCB) {
+        dcb.wReserved = 0;
+        if dcb.XonChar == dcb.XoffChar {
+            dcb.XonChar = XON_CHAR_DC1;
+            dcb.XoffChar = XOFF_CHAR_DC3;
+        }
+    }
+
+    /// Updates baud rate and preserves active DTR/RTS policy on a driver-returned [`DCB`],
+    /// sanitizing `wReserved` and `XonChar`/`XoffChar` before calling `SetCommState`.
+    pub(crate) fn apply_baud_rate_to_dcb(
+        dcb: &mut DCB,
+        baud: u32,
+        flow_control: FlowControlMode,
+        dtr: bool,
+        rts: bool,
+    ) {
+        dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+        dcb.BaudRate = baud;
+        set_dcb_two_bit(
+            dcb,
+            SHIFT_FDTR_CONTROL,
+            if dtr {
+                DTR_CONTROL_ENABLE
+            } else {
+                DTR_CONTROL_DISABLE
+            },
+        );
+        if flow_control == FlowControlMode::HardwareRtsCts {
+            set_dcb_two_bit(dcb, SHIFT_FRTS_CONTROL, RTS_CONTROL_HANDSHAKE);
+        } else {
+            set_dcb_two_bit(
+                dcb,
+                SHIFT_FRTS_CONTROL,
+                if rts {
+                    RTS_CONTROL_ENABLE
+                } else {
+                    RTS_CONTROL_DISABLE
+                },
+            );
+        }
+        sanitize_dcb_for_set_comm_state(dcb);
+    }
+
     /// Populates a Win32 [`DCB`] in-place from [`SerialConfig`], writing `fDtrControl` and
     /// `fRtsControl` in the same pass before `SetCommState` so opening a port never produces
     /// a transient DTR/RTS pulse that could reset ESP32/STM32 auto-reset circuits.
@@ -242,12 +294,6 @@ mod imp {
         set_dcb_flag(dcb, BIT_FNULL, false);
         set_dcb_flag(dcb, BIT_FABORT_ON_ERROR, false);
 
-        // Guard against SetCommState failing with ERROR_INVALID_PARAMETER(87) if driver left XonChar == XoffChar.
-        if dcb.XonChar == dcb.XoffChar {
-            dcb.XonChar = XON_CHAR_DC1;
-            dcb.XoffChar = XOFF_CHAR_DC3;
-        }
-
         let dtr_mode = if config.initial_dtr {
             DTR_CONTROL_ENABLE
         } else {
@@ -287,6 +333,8 @@ mod imp {
                 set_dcb_flag(dcb, BIT_FINX, false);
             }
         }
+
+        sanitize_dcb_for_set_comm_state(dcb);
 
         Ok(())
     }
@@ -448,22 +496,41 @@ mod imp {
 
     /// Stack-lifetime guard enforcing the Win32 Overlapped DMA safety invariant:
     /// once `ReadFile` or `WriteFile` returns `ERROR_IO_PENDING`, the enclosing stack frame
-    /// MUST NOT return or unwind until the kernel IRP referencing both `&overlapped` and the
-    /// caller's byte buffer has completely finished (via normal completion or `CancelIoEx` +
-    /// blocking `GetOverlappedResult(..., bWait = TRUE)`).
+    /// MUST NOT return or unwind until the kernel IRP referencing both the `OVERLAPPED` block
+    /// and the caller's byte buffer has completely finished (via normal completion or
+    /// `CancelIoEx` + blocking `GetOverlappedResult(..., bWait = TRUE)`).
+    ///
+    /// Holds the single raw pointer derived from `UnsafeCell<OVERLAPPED>::get()` rather than
+    /// `&'a OVERLAPPED` so no immutable Rust reference aliases memory asynchronously mutated
+    /// by the Windows kernel (`Internal` / `InternalHigh`) while the IRP is pending.
     struct PendingIoGuard<'a> {
         handle: HANDLE,
-        overlapped: &'a OVERLAPPED,
+        overlapped: *mut OVERLAPPED,
         active: bool,
+        _marker: PhantomData<&'a mut OVERLAPPED>,
     }
 
     impl<'a> PendingIoGuard<'a> {
+        /// Arms the guard for an in-flight overlapped IRP.
+        ///
+        /// # Safety
+        /// - `overlapped` MUST be the raw pointer derived from `owner.get()` prior to initiating
+        ///   the overlapped Win32 call, and `owner` MUST be declared earlier in the same stack
+        ///   frame so LIFO drop order drains the kernel IRP before `owner` is popped.
+        /// - `handle` MUST remain open for the entire lifetime `'a`.
         #[inline]
-        fn arm(handle: HANDLE, overlapped: &'a OVERLAPPED) -> Self {
+        unsafe fn arm(
+            handle: HANDLE,
+            overlapped: *mut OVERLAPPED,
+            owner: &'a UnsafeCell<OVERLAPPED>,
+        ) -> Self {
+            debug_assert!(std::ptr::eq(overlapped, owner.get()));
+            let _ = owner;
             Self {
                 handle,
                 overlapped,
                 active: true,
+                _marker: PhantomData,
             }
         }
 
@@ -476,13 +543,20 @@ mod imp {
             if self.active {
                 let mut transferred = 0u32;
                 // SAFETY: `self.handle` remains valid via the caller's `Arc<CommHandle>`, and
-                // `self.overlapped` was declared prior to `PendingIoGuard` in the same stack frame
-                // (Rust drops locals in reverse declaration order, so `self.overlapped` and the
-                // caller's slice argument are still live). Passing `bWait = 1` blocks until the
-                // kernel driver releases all references to `self.overlapped` and the data buffer.
+                // `self.overlapped` points into the caller's stack-pinned `UnsafeCell<OVERLAPPED>`
+                // declared prior to `PendingIoGuard` (Rust drops locals in reverse declaration
+                // order, so both the `OVERLAPPED` block and the caller's slice argument are still
+                // live). Passing `bWait = 1` blocks until the kernel driver releases all
+                // references to `self.overlapped` and the data buffer, and `cast_const()` avoids
+                // forming any `&OVERLAPPED` reference while kernel writes may still be in flight.
                 unsafe {
-                    let _ = CancelIoEx(self.handle, self.overlapped);
-                    let _ = GetOverlappedResult(self.handle, self.overlapped, &mut transferred, 1);
+                    let _ = CancelIoEx(self.handle, self.overlapped.cast_const());
+                    let _ = GetOverlappedResult(
+                        self.handle,
+                        self.overlapped.cast_const(),
+                        &mut transferred,
+                        1,
+                    );
                 }
                 self.active = false;
             }
@@ -585,33 +659,39 @@ mod imp {
 
             // IMPORTANT: `overlapped` MUST be declared before `PendingIoGuard` so that on any
             // scope exit `PendingIoGuard::drop` drains kernel I/O before `overlapped` is popped.
+            // Wrapping in `UnsafeCell` ensures kernel asynchronous writes to `Internal` /
+            // `InternalHigh` never violate Rust's aliasing rules; no `&OVERLAPPED` is ever formed.
             // SAFETY: `OVERLAPPED` is a `#[repr(C)]` POD/pointer struct for which zero-initialization
             // is the canonical Win32 initialization state prior to setting `hEvent`.
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = self.read_event.raw();
+            let overlapped = {
+                let mut raw: OVERLAPPED = unsafe { std::mem::zeroed() };
+                raw.hEvent = self.read_event.raw();
+                UnsafeCell::new(raw)
+            };
+            let ov_ptr: *mut OVERLAPPED = overlapped.get();
 
             let to_read = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;
             let mut transferred = 0u32;
 
             // SAFETY: `self.comm.raw()` is a valid overlapped handle; `buf.as_mut_ptr()` is valid
             // for `to_read` writable bytes (`to_read <= buf.len()`); `lpNumberOfBytesRead` is null
-            // per Win32 overlapped `ReadFile` rules; `overlapped` remains pinned on this stack frame
-            // until the IRP completes or is synchronously cancelled and drained below.
+            // per Win32 overlapped `ReadFile` rules; `ov_ptr` points to `overlapped` pinned on
+            // this stack frame until the IRP completes or is synchronously cancelled and drained.
             let read_ok = unsafe {
                 ReadFile(
                     self.comm.raw(),
                     buf.as_mut_ptr(),
                     to_read,
                     std::ptr::null_mut(),
-                    &mut overlapped,
+                    ov_ptr,
                 )
             };
 
             if read_ok != 0 {
                 // Completed synchronously; retrieve authoritative byte count from OVERLAPPED block.
-                // SAFETY: `ReadFile` succeeded synchronously, so `overlapped` holds completed status.
+                // SAFETY: `ReadFile` succeeded synchronously; `ov_ptr` holds completed status.
                 let ov_ok = unsafe {
-                    GetOverlappedResult(self.comm.raw(), &overlapped, &mut transferred, 0)
+                    GetOverlappedResult(self.comm.raw(), ov_ptr.cast_const(), &mut transferred, 0)
                 };
                 if ov_ok == 0 {
                     // SAFETY: Reading thread-local Win32 error immediately after `GetOverlappedResult` failed.
@@ -625,7 +705,10 @@ mod imp {
                     return Err(classify_win32_serial_error(true, err));
                 }
 
-                let mut pending_guard = PendingIoGuard::arm(self.comm.raw(), &overlapped);
+                // SAFETY: `overlapped` is declared prior to `pending_guard` in this stack frame,
+                // `ov_ptr` came from `overlapped.get()`, and `self.comm` keeps the handle live.
+                let mut pending_guard =
+                    unsafe { PendingIoGuard::arm(self.comm.raw(), ov_ptr, &overlapped) };
                 let wait_handles = [self.read_event.raw(), self.canceller.cancel_event_raw()];
 
                 // SAFETY: Both handles in `wait_handles` are live manual-reset event objects owned
@@ -635,9 +718,15 @@ mod imp {
 
                 if wait_status == WAIT_OBJECT_0 {
                     // `read_event` signaled: kernel completed, timed out, or aborted the IRP.
-                    // SAFETY: `overlapped` is valid and `bWait = 1` guarantees completion before disarming.
+                    // SAFETY: `ov_ptr` is the single raw pointer to `overlapped` and `bWait = 1`
+                    // guarantees kernel completion before disarming `pending_guard`.
                     let ov_ok = unsafe {
-                        GetOverlappedResult(self.comm.raw(), &overlapped, &mut transferred, 1)
+                        GetOverlappedResult(
+                            self.comm.raw(),
+                            ov_ptr.cast_const(),
+                            &mut transferred,
+                            1,
+                        )
                     };
                     pending_guard.disarm();
 
@@ -702,48 +791,80 @@ mod imp {
     pub(crate) struct WinSerialWriter {
         comm: Arc<CommHandle>,
         write_event: ManualResetEvent,
+        canceller: Arc<WinSerialCanceller>,
     }
 
     impl WinSerialWriter {
-        pub(crate) fn new(comm: Arc<CommHandle>, write_event: ManualResetEvent) -> Self {
-            Self { comm, write_event }
+        pub(crate) fn new(
+            comm: Arc<CommHandle>,
+            write_event: ManualResetEvent,
+            canceller: Arc<WinSerialCanceller>,
+        ) -> Self {
+            Self {
+                comm,
+                write_event,
+                canceller,
+            }
         }
     }
 
     impl TransportWriter for WinSerialWriter {
         fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            if self.canceller.is_cancelled() {
+                return Err(TransportError::Disconnected(
+                    "Win32 serial write cancelled".to_string(),
+                ));
+            }
+
             let mut offset = 0usize;
             while offset < data.len() {
+                if self.canceller.is_cancelled() {
+                    return Err(TransportError::Disconnected(
+                        "Win32 serial write cancelled".to_string(),
+                    ));
+                }
+
                 self.write_event.reset()?;
 
                 let remaining = &data[offset..];
                 let to_write = remaining.len().min(MAX_IO_CHUNK_BYTES) as u32;
 
                 // IMPORTANT: Declare `overlapped` prior to `PendingIoGuard` to enforce LIFO DMA safety.
+                // Wrapping in `UnsafeCell` prevents aliasing UB while the kernel mutates `Internal` /
+                // `InternalHigh` asynchronously; no `&OVERLAPPED` is ever formed.
                 // SAFETY: `OVERLAPPED` is a `#[repr(C)]` POD/pointer struct safe to zero-initialize.
-                let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-                overlapped.hEvent = self.write_event.raw();
+                let overlapped = {
+                    let mut raw: OVERLAPPED = unsafe { std::mem::zeroed() };
+                    raw.hEvent = self.write_event.raw();
+                    UnsafeCell::new(raw)
+                };
+                let ov_ptr: *mut OVERLAPPED = overlapped.get();
 
                 let mut transferred = 0u32;
 
                 // SAFETY: `self.comm.raw()` is a valid overlapped handle; `remaining.as_ptr()` is valid
                 // for `to_write` readable bytes (`to_write <= remaining.len()`); `lpNumberOfBytesWritten`
-                // is null per Win32 overlapped `WriteFile` rules; `overlapped` remains valid on the stack
-                // until kernel completion or `PendingIoGuard::cancel_and_drain`.
+                // is null per Win32 overlapped `WriteFile` rules; `ov_ptr` points to `overlapped` pinned
+                // on the stack until kernel completion or `PendingIoGuard::cancel_and_drain`.
                 let write_ok = unsafe {
                     WriteFile(
                         self.comm.raw(),
                         remaining.as_ptr(),
                         to_write,
                         std::ptr::null_mut(),
-                        &mut overlapped,
+                        ov_ptr,
                     )
                 };
 
                 if write_ok != 0 {
-                    // SAFETY: `WriteFile` completed synchronously; `overlapped` holds completion count.
+                    // SAFETY: `WriteFile` completed synchronously; `ov_ptr` holds completion count.
                     let ov_ok = unsafe {
-                        GetOverlappedResult(self.comm.raw(), &overlapped, &mut transferred, 0)
+                        GetOverlappedResult(
+                            self.comm.raw(),
+                            ov_ptr.cast_const(),
+                            &mut transferred,
+                            0,
+                        )
                     };
                     if ov_ok == 0 {
                         // SAFETY: Reading thread-local Win32 error immediately after `GetOverlappedResult` failed.
@@ -757,29 +878,70 @@ mod imp {
                         return Err(classify_win32_serial_error(true, err));
                     }
 
-                    let mut pending_guard = PendingIoGuard::arm(self.comm.raw(), &overlapped);
+                    // SAFETY: `overlapped` is declared prior to `pending_guard` in this loop iteration,
+                    // `ov_ptr` came from `overlapped.get()`, and `self.comm` keeps the handle live.
+                    let mut pending_guard =
+                        unsafe { PendingIoGuard::arm(self.comm.raw(), ov_ptr, &overlapped) };
+                    let wait_handles = [self.write_event.raw(), self.canceller.cancel_event_raw()];
 
-                    // SAFETY: `self.write_event.raw()` is a valid manual-reset event handle.
+                    // SAFETY: Both handles in `wait_handles` are live manual-reset event objects
+                    // owned by `self.write_event` and `self.canceller` respectively (`ncount = 2`).
                     let wait_status =
-                        unsafe { WaitForSingleObject(self.write_event.raw(), INFINITE) };
-                    if wait_status != WAIT_OBJECT_0 {
-                        // SAFETY: Capture wait error before `cancel_and_drain` invokes Win32 calls.
-                        let wait_err = unsafe { GetLastError() };
+                        unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
+
+                    if wait_status == WAIT_OBJECT_0 {
+                        // `write_event` signaled: kernel completed, timed out, or aborted the IRP.
+                        // SAFETY: `ov_ptr` is the single raw pointer to `overlapped` and `bWait = 1`
+                        // guarantees kernel completion before disarming `pending_guard`.
+                        let ov_ok = unsafe {
+                            GetOverlappedResult(
+                                self.comm.raw(),
+                                ov_ptr.cast_const(),
+                                &mut transferred,
+                                1,
+                            )
+                        };
+                        pending_guard.disarm();
+
+                        if ov_ok == 0 {
+                            // SAFETY: Reading thread-local Win32 error immediately after `GetOverlappedResult` failed.
+                            let ov_err = unsafe { GetLastError() };
+                            if self.canceller.is_cancelled() {
+                                return Err(TransportError::Disconnected(
+                                    "Win32 serial write cancelled".to_string(),
+                                ));
+                            }
+                            return Err(classify_win32_serial_error(true, ov_err));
+                        }
+                        if self.canceller.is_cancelled() {
+                            return Err(TransportError::Disconnected(
+                                "Win32 serial write cancelled".to_string(),
+                            ));
+                        }
+                    } else {
+                        // `cancel_event` signaled (`WAIT_OBJECT_0 + 1`) or unexpected wait failure:
+                        // MUST cancel this specific OVERLAPPED and block until kernel finishes before returning!
+                        let wait_err = if !self.canceller.is_cancelled() {
+                            // SAFETY: Capture wait error before `cancel_and_drain` invokes Win32 calls.
+                            unsafe { GetLastError() }
+                        } else {
+                            0
+                        };
                         pending_guard.cancel_and_drain();
+
+                        if self.canceller.is_cancelled() {
+                            return Err(TransportError::Disconnected(
+                                "Win32 serial write cancelled".to_string(),
+                            ));
+                        }
                         return Err(classify_win32_serial_error(true, wait_err));
                     }
+                }
 
-                    // SAFETY: `write_event` signaled; `bWait = 1` finalizes IRP before disarming guard.
-                    let ov_ok = unsafe {
-                        GetOverlappedResult(self.comm.raw(), &overlapped, &mut transferred, 1)
-                    };
-                    pending_guard.disarm();
-
-                    if ov_ok == 0 {
-                        // SAFETY: Reading thread-local Win32 error immediately after `GetOverlappedResult` failed.
-                        let ov_err = unsafe { GetLastError() };
-                        return Err(classify_win32_serial_error(true, ov_err));
-                    }
+                if self.canceller.is_cancelled() {
+                    return Err(TransportError::Disconnected(
+                        "Win32 serial write cancelled".to_string(),
+                    ));
                 }
 
                 if transferred == 0 {
@@ -888,29 +1050,7 @@ mod imp {
                 return Err(classify_win32_serial_error(true, err));
             }
 
-            dcb.BaudRate = baud;
-            set_dcb_two_bit(
-                &mut dcb,
-                SHIFT_FDTR_CONTROL,
-                if state.dtr {
-                    DTR_CONTROL_ENABLE
-                } else {
-                    DTR_CONTROL_DISABLE
-                },
-            );
-            if self.flow_control == FlowControlMode::HardwareRtsCts {
-                set_dcb_two_bit(&mut dcb, SHIFT_FRTS_CONTROL, RTS_CONTROL_HANDSHAKE);
-            } else {
-                set_dcb_two_bit(
-                    &mut dcb,
-                    SHIFT_FRTS_CONTROL,
-                    if state.rts {
-                        RTS_CONTROL_ENABLE
-                    } else {
-                        RTS_CONTROL_DISABLE
-                    },
-                );
-            }
+            apply_baud_rate_to_dcb(&mut dcb, baud, self.flow_control, state.dtr, state.rts);
 
             // SAFETY: `self.comm.raw()` is a valid serial handle and `&dcb` points to a valid `DCB`.
             let set_ok = unsafe { SetCommState(self.comm.raw(), &dcb) };
@@ -999,7 +1139,11 @@ mod imp {
             read_event,
             Arc::clone(&canceller),
         ));
-        let writer = Box::new(WinSerialWriter::new(Arc::clone(&comm), write_event));
+        let writer = Box::new(WinSerialWriter::new(
+            Arc::clone(&comm),
+            write_event,
+            Arc::clone(&canceller),
+        ));
         let control = Arc::new(WinSerialControl::new(
             Arc::clone(&comm),
             config.flow_control,
@@ -1029,6 +1173,12 @@ mod imp {
         static PIPE_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
         fn create_overlapped_pipe_pair() -> (Arc<CommHandle>, Arc<CommHandle>) {
+            create_overlapped_pipe_pair_with_buffer_size(16 * 1024)
+        }
+
+        fn create_overlapped_pipe_pair_with_buffer_size(
+            buffer_size: u32,
+        ) -> (Arc<CommHandle>, Arc<CommHandle>) {
             let seq = PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let pipe_name = format!(r"\\.\pipe\baudcraft-overlapped-test-{pid}-{seq}");
@@ -1044,8 +1194,8 @@ mod imp {
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    16 * 1024,
-                    16 * 1024,
+                    buffer_size,
+                    buffer_size,
                     0,
                     std::ptr::null(),
                 )
@@ -1062,16 +1212,20 @@ mod imp {
 
             // Connect server side (non-blocking since client already connected via CreateFileW).
             let connect_event = ManualResetEvent::new(false).unwrap();
-            // SAFETY: Zero-initialized stack `OVERLAPPED` with valid manual-reset event handle.
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = connect_event.raw();
+            // SAFETY: Zero-initialized stack `OVERLAPPED` wrapped in `UnsafeCell` to avoid aliasing UB.
+            let ov = {
+                let mut raw: OVERLAPPED = unsafe { std::mem::zeroed() };
+                raw.hEvent = connect_event.raw();
+                UnsafeCell::new(raw)
+            };
+            let ov_ptr: *mut OVERLAPPED = ov.get();
             // SAFETY: Connecting valid named pipe server handle; drained before `ov` leaves stack if pending.
-            let conn_ok = unsafe { ConnectNamedPipe(server.raw(), &mut ov) };
+            let conn_ok = unsafe { ConnectNamedPipe(server.raw(), ov_ptr) };
             if conn_ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
                 let mut xfer = 0u32;
                 // SAFETY: Drain pending `ConnectNamedPipe` IRP before stack `ov` goes out of scope.
                 unsafe {
-                    let _ = GetOverlappedResult(server.raw(), &ov, &mut xfer, 1);
+                    let _ = GetOverlappedResult(server.raw(), ov_ptr.cast_const(), &mut xfer, 1);
                 }
             }
 
@@ -1206,8 +1360,11 @@ mod imp {
                 ManualResetEvent::new(false).unwrap(),
                 Arc::clone(&client_canceller),
             );
-            let mut client_writer =
-                WinSerialWriter::new(Arc::clone(&client), ManualResetEvent::new(false).unwrap());
+            let mut client_writer = WinSerialWriter::new(
+                Arc::clone(&client),
+                ManualResetEvent::new(false).unwrap(),
+                Arc::clone(&client_canceller),
+            );
 
             let server_canceller = Arc::new(WinSerialCanceller::new(
                 Arc::clone(&server),
@@ -1216,10 +1373,13 @@ mod imp {
             let mut server_reader = WinSerialReader::new(
                 Arc::clone(&server),
                 ManualResetEvent::new(false).unwrap(),
+                Arc::clone(&server_canceller),
+            );
+            let mut server_writer = WinSerialWriter::new(
+                Arc::clone(&server),
+                ManualResetEvent::new(false).unwrap(),
                 server_canceller,
             );
-            let mut server_writer =
-                WinSerialWriter::new(Arc::clone(&server), ManualResetEvent::new(false).unwrap());
 
             let detached_canceller = client_reader.canceller();
 
@@ -1318,16 +1478,20 @@ mod imp {
             let client = Arc::new(CommHandle::open_overlapped(&wide_name).unwrap());
 
             let connect_event = ManualResetEvent::new(false).unwrap();
-            // SAFETY: Zero-initialized stack `OVERLAPPED` with valid manual-reset event handle.
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = connect_event.raw();
+            // SAFETY: Zero-initialized stack `OVERLAPPED` wrapped in `UnsafeCell` to avoid aliasing UB.
+            let ov = {
+                let mut raw: OVERLAPPED = unsafe { std::mem::zeroed() };
+                raw.hEvent = connect_event.raw();
+                UnsafeCell::new(raw)
+            };
+            let ov_ptr: *mut OVERLAPPED = ov.get();
             // SAFETY: Connecting valid named pipe server handle; drained before `ov` leaves stack if pending.
-            let conn_ok = unsafe { ConnectNamedPipe(server.raw(), &mut ov) };
+            let conn_ok = unsafe { ConnectNamedPipe(server.raw(), ov_ptr) };
             if conn_ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
                 let mut xfer = 0u32;
                 // SAFETY: Drain pending `ConnectNamedPipe` IRP before stack `ov` goes out of scope.
                 unsafe {
-                    let _ = GetOverlappedResult(server.raw(), &ov, &mut xfer, 1);
+                    let _ = GetOverlappedResult(server.raw(), ov_ptr.cast_const(), &mut xfer, 1);
                 }
             }
 
@@ -1343,9 +1507,13 @@ mod imp {
 
             let send_zero_msg = || {
                 let ev = ManualResetEvent::new(false).unwrap();
-                // SAFETY: Zero-initialized stack `OVERLAPPED` for 0-byte message write.
-                let mut w_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-                w_ov.hEvent = ev.raw();
+                // SAFETY: Zero-initialized stack `OVERLAPPED` wrapped in `UnsafeCell` for 0-byte write.
+                let w_ov = {
+                    let mut raw: OVERLAPPED = unsafe { std::mem::zeroed() };
+                    raw.hEvent = ev.raw();
+                    UnsafeCell::new(raw)
+                };
+                let w_ov_ptr: *mut OVERLAPPED = w_ov.get();
                 let mut xfer = 0u32;
                 // SAFETY: Writing 0-byte message on valid server handle; drained synchronously if pending.
                 let ok = unsafe {
@@ -1354,13 +1522,14 @@ mod imp {
                         std::ptr::null(),
                         0,
                         std::ptr::null_mut(),
-                        &mut w_ov,
+                        w_ov_ptr,
                     )
                 };
                 if ok == 0 {
                     // SAFETY: Waiting for completion of 0-byte message write before `w_ov` leaves stack.
                     unsafe {
-                        let _ = GetOverlappedResult(server.raw(), &w_ov, &mut xfer, 1);
+                        let _ =
+                            GetOverlappedResult(server.raw(), w_ov_ptr.cast_const(), &mut xfer, 1);
                     }
                 }
             };
@@ -1374,8 +1543,15 @@ mod imp {
             }
 
             // Non-empty payload resets `consecutive_idle_timeouts` back to 0!
-            let mut server_writer =
-                WinSerialWriter::new(Arc::clone(&server), ManualResetEvent::new(false).unwrap());
+            let server_canceller = Arc::new(WinSerialCanceller::new(
+                Arc::clone(&server),
+                ManualResetEvent::new(false).unwrap(),
+            ));
+            let mut server_writer = WinSerialWriter::new(
+                Arc::clone(&server),
+                ManualResetEvent::new(false).unwrap(),
+                server_canceller,
+            );
             server_writer.write_all(b"A").unwrap();
             assert_eq!(reader.read_chunk(&mut buf), Ok(1));
             assert_eq!(buf[0], b'A');
@@ -1390,6 +1566,145 @@ mod imp {
             // (On a named pipe handle, `ClearCommError` fails, proving the probe fired on #30.)
             send_zero_msg();
             assert!(reader.read_chunk(&mut buf).is_err());
+        }
+
+        #[test]
+        fn test_win_serial_writer_pending_write_cancel_and_post_cancel_disconnected() {
+            // Small 1024-byte pipe buffer with no reader guarantees a 64 KiB overlapped `WriteFile`
+            // blocks in `ERROR_IO_PENDING` until cross-thread `canceller().cancel()` fires.
+            let (client, _server) = create_overlapped_pipe_pair_with_buffer_size(1024);
+
+            let canceller = Arc::new(WinSerialCanceller::new(
+                Arc::clone(&client),
+                ManualResetEvent::new(false).unwrap(),
+            ));
+            let reader = WinSerialReader::new(
+                Arc::clone(&client),
+                ManualResetEvent::new(false).unwrap(),
+                Arc::clone(&canceller),
+            );
+            let mut writer = WinSerialWriter::new(
+                Arc::clone(&client),
+                ManualResetEvent::new(false).unwrap(),
+                Arc::clone(&canceller),
+            );
+            let detached_canceller = reader.canceller();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let writer_thread = std::thread::spawn(move || {
+                let payload = vec![0xA5u8; 64 * 1024];
+                entered_tx.send(()).unwrap();
+                let res = writer.write_all(&payload);
+                (writer, res)
+            });
+
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Give writer thread a moment to enter pending `WriteFile` + `WaitForMultipleObjects`.
+            std::thread::sleep(Duration::from_millis(30));
+
+            let cancel_start = Instant::now();
+            detached_canceller.cancel();
+
+            let (mut writer, pending_write_res) =
+                writer_thread.join().expect("writer thread must not panic");
+            let cancel_elapsed = cancel_start.elapsed();
+
+            assert!(
+                matches!(pending_write_res, Err(TransportError::Disconnected(_))),
+                "cancelled pending overlapped write must return Disconnected, got {pending_write_res:?}"
+            );
+            assert!(
+                cancel_elapsed < Duration::from_millis(200),
+                "writer CancelIoEx + cancel_event wakeup took too long: {cancel_elapsed:?}"
+            );
+
+            // Subsequent `write_all` calls after cancel must fail immediately with `Disconnected`.
+            let post_start = Instant::now();
+            let post_res = writer.write_all(b"POST_CANCEL");
+            let post_empty_res = writer.write_all(b"");
+            let post_elapsed = post_start.elapsed();
+
+            assert!(
+                matches!(post_res, Err(TransportError::Disconnected(_))),
+                "write_all after cancel must return Disconnected, got {post_res:?}"
+            );
+            assert!(
+                matches!(post_empty_res, Err(TransportError::Disconnected(_))),
+                "empty write_all after cancel must return Disconnected, got {post_empty_res:?}"
+            );
+            assert!(
+                post_elapsed < Duration::from_millis(50),
+                "post-cancel write_all should return immediately, took {post_elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn test_sanitize_dcb_clears_wreserved_and_guards_equal_xon_xoff_for_open_and_set_baud() {
+            // 1. Direct sanitize: XonChar == XoffChar == 0 and non-zero wReserved are repaired.
+            // SAFETY: POD zero-init for DCB test fixture.
+            let mut dcb: DCB = unsafe { std::mem::zeroed() };
+            dcb.wReserved = 0xBEEF;
+            dcb.XonChar = 0;
+            dcb.XoffChar = 0;
+            sanitize_dcb_for_set_comm_state(&mut dcb);
+            assert_eq!(dcb.wReserved, 0);
+            assert_eq!(dcb.XonChar, XON_CHAR_DC1);
+            assert_eq!(dcb.XoffChar, XOFF_CHAR_DC3);
+
+            // 2. Direct sanitize preserves distinct Xon/Xoff while still clearing wReserved.
+            dcb.wReserved = 0x1234;
+            dcb.XonChar = 0x12;
+            dcb.XoffChar = 0x14;
+            sanitize_dcb_for_set_comm_state(&mut dcb);
+            assert_eq!(dcb.wReserved, 0);
+            assert_eq!(dcb.XonChar, 0x12);
+            assert_eq!(dcb.XoffChar, 0x14);
+
+            // 3. `apply_config_to_dcb` clears non-zero wReserved and repairs XonChar == XoffChar == 0.
+            // SAFETY: POD zero-init for DCB test fixture.
+            let mut open_dcb: DCB = unsafe { std::mem::zeroed() };
+            open_dcb.wReserved = 0xABCD;
+            open_dcb.XonChar = 0;
+            open_dcb.XoffChar = 0;
+            let cfg = SerialConfig::default();
+            apply_config_to_dcb(&mut open_dcb, &cfg).unwrap();
+            assert_eq!(open_dcb.wReserved, 0);
+            assert_eq!(open_dcb.XonChar, XON_CHAR_DC1);
+            assert_eq!(open_dcb.XoffChar, XOFF_CHAR_DC3);
+
+            // 4. `apply_baud_rate_to_dcb` (used by `WinSerialControl::set_baud_rate`) clears
+            //    non-zero wReserved and repairs XonChar == XoffChar == 0.
+            // SAFETY: POD zero-init for DCB test fixture.
+            let mut baud_dcb: DCB = unsafe { std::mem::zeroed() };
+            baud_dcb.wReserved = 0xCAFE;
+            baud_dcb.XonChar = 0;
+            baud_dcb.XoffChar = 0;
+            apply_baud_rate_to_dcb(&mut baud_dcb, 921_600, FlowControlMode::None, true, false);
+            assert_eq!(baud_dcb.DCBlength, std::mem::size_of::<DCB>() as u32);
+            assert_eq!(baud_dcb.BaudRate, 921_600);
+            assert_eq!(baud_dcb.wReserved, 0);
+            assert_eq!(baud_dcb.XonChar, XON_CHAR_DC1);
+            assert_eq!(baud_dcb.XoffChar, XOFF_CHAR_DC3);
+            assert_eq!(get_dcb_dtr_control(&baud_dcb), DTR_CONTROL_ENABLE);
+            assert_eq!(get_dcb_rts_control(&baud_dcb), RTS_CONTROL_DISABLE);
+
+            // 5. `apply_baud_rate_to_dcb` under HardwareRtsCts preserves RTS_CONTROL_HANDSHAKE.
+            baud_dcb.wReserved = 0x00FF;
+            baud_dcb.XonChar = 0x2A;
+            baud_dcb.XoffChar = 0x2A;
+            apply_baud_rate_to_dcb(
+                &mut baud_dcb,
+                460_800,
+                FlowControlMode::HardwareRtsCts,
+                false,
+                true,
+            );
+            assert_eq!(baud_dcb.BaudRate, 460_800);
+            assert_eq!(baud_dcb.wReserved, 0);
+            assert_eq!(baud_dcb.XonChar, XON_CHAR_DC1);
+            assert_eq!(baud_dcb.XoffChar, XOFF_CHAR_DC3);
+            assert_eq!(get_dcb_dtr_control(&baud_dcb), DTR_CONTROL_DISABLE);
+            assert_eq!(get_dcb_rts_control(&baud_dcb), RTS_CONTROL_HANDSHAKE);
         }
     }
 }

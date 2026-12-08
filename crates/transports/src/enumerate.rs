@@ -75,8 +75,9 @@ fn clean_non_empty(opt: Option<String>) -> Option<String> {
 fn parse_com_index(port_name: &str) -> Option<u32> {
     let trimmed = port_name.trim();
     let stripped = trimmed.strip_prefix(r"\\.\").unwrap_or(trimmed);
-    if stripped.len() > 3 && stripped[..3].eq_ignore_ascii_case("COM") {
-        stripped[3..].parse::<u32>().ok()
+    let bytes = stripped.as_bytes();
+    if bytes.len() > 3 && bytes[..3].eq_ignore_ascii_case(b"COM") {
+        stripped.get(3..)?.parse::<u32>().ok()
     } else {
         None
     }
@@ -158,5 +159,51 @@ mod tests {
         assert_eq!(mapped[3].vid_pid, Some((0x1A86, 0x7523)));
         assert_eq!(mapped[3].serial_number.as_deref(), Some("CH340-SN01"));
         assert_eq!(mapped[3].description, "USB-SERIAL CH340");
+    }
+
+    #[test]
+    fn test_compare_port_names_handles_multibyte_utf8_without_panic() {
+        let raw = vec![
+            SerialPortInfo {
+                port_name: "A蓝牙".to_string(),
+                port_type: SerialPortType::BluetoothPort,
+            },
+            SerialPortInfo {
+                port_name: "串口1".to_string(),
+                port_type: SerialPortType::Unknown,
+            },
+            SerialPortInfo {
+                port_name: "COM10".to_string(),
+                port_type: SerialPortType::Unknown,
+            },
+            SerialPortInfo {
+                port_name: "COM蓝牙".to_string(),
+                port_type: SerialPortType::BluetoothPort,
+            },
+            SerialPortInfo {
+                port_name: "蓝".to_string(),
+                port_type: SerialPortType::BluetoothPort,
+            },
+            SerialPortInfo {
+                port_name: r"\\.\com2".to_string(),
+                port_type: SerialPortType::Unknown,
+            },
+        ];
+
+        assert_eq!(parse_com_index("A蓝牙"), None);
+        assert_eq!(parse_com_index("串口1"), None);
+        assert_eq!(parse_com_index("COM蓝牙"), None);
+        assert_eq!(parse_com_index("蓝"), None);
+        assert_eq!(parse_com_index(r"\\.\com2"), Some(2));
+        assert_eq!(parse_com_index("COM10"), Some(10));
+
+        let mut mapped: Vec<PortInfo> = raw.into_iter().map(map_serial_port_info).collect();
+        mapped.sort_by(compare_port_names);
+
+        let names: Vec<&str> = mapped.iter().map(|p| p.port_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![r"\\.\com2", "COM10", "A蓝牙", "COM蓝牙", "串口1", "蓝"]
+        );
     }
 }
