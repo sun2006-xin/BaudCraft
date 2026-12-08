@@ -67,8 +67,9 @@ impl ToolbarState {
         }
     }
 
-    /// Updates the discovered port list, automatically re-matching a previously connected
-    /// adapter by `VID:PID` / serial number / description if its `COMx` number changed.
+    /// Updates the discovered port list during normal refresh, tracking hardware identity
+    /// (`VID:PID` / serial number / description) even if the old `COMx` number was reassigned
+    /// or taken over by a different adapter.
     pub fn apply_discovered_ports(
         &mut self,
         ports: Vec<PortInfo>,
@@ -76,19 +77,14 @@ impl ToolbarState {
     ) -> Option<String> {
         self.ports = ports;
 
-        // If the currently selected port still exists, keep it selected.
-        if !config.port_name.is_empty()
-            && self.ports.iter().any(|p| p.port_name == config.port_name)
-        {
-            return None;
-        }
-
-        // Otherwise try to re-identify the previously connected device (e.g. after USB replug).
+        // First honor known hardware identity if present so a USB adapter that moved COM numbers
+        // (even while another chip occupied the old COM name) is tracked accurately.
         if let Some(ref target) = self.last_connected_identity
             && let Some(matched) = match_reconnect_port(target, &self.ports)
         {
             let previous_name = config.port_name.clone();
             config.port_name = matched.port_name.clone();
+            self.last_connected_identity = Some(matched.clone());
             if !previous_name.is_empty() && previous_name != matched.port_name {
                 return Some(format!(
                     "已按设备标识自动匹配重连端口: {} -> {}",
@@ -98,13 +94,86 @@ impl ToolbarState {
             return None;
         }
 
-        // Fall back to the first enumerated port if available, else clear stale selection.
+        // If no hardware identity matched, keep the currently selected port if it still exists
+        // and no conflicting USB VID:PID identity was expected.
+        if self
+            .last_connected_identity
+            .as_ref()
+            .is_none_or(|id| id.vid_pid.is_none())
+            && !config.port_name.is_empty()
+            && self.ports.iter().any(|p| p.port_name == config.port_name)
+        {
+            return None;
+        }
+
+        // Fall back to the first enumerated port for manual selection convenience, else clear.
         if let Some(first) = self.ports.first() {
             config.port_name = first.port_name.clone();
         } else {
             config.port_name.clear();
         }
         None
+    }
+
+    /// Strictly resolves the target port for one-click reconnect after an error/disconnect.
+    ///
+    /// - Prioritizes [`match_reconnect_port`] against `last_connected_identity` (`VID:PID`, serial
+    ///   number, description) even when the old `COMx` name is now occupied by a different chip.
+    /// - **Never** falls back to an unrelated `ports.first()` device when the original hardware is
+    ///   absent; returns `Err` so the app stays safely in error state without opening the wrong port.
+    /// - When no USB hardware fingerprint existed (legacy/PCI/virtual port), matches strictly by
+    ///   exact `port_name`.
+    pub fn resolve_reconnect_target(
+        &mut self,
+        discovered: Vec<PortInfo>,
+        config: &mut SerialConfig,
+    ) -> Result<(String, Option<String>), String> {
+        self.ports = discovered;
+
+        if let Some(target) = self.last_connected_identity.clone() {
+            if let Some(matched) = match_reconnect_port(&target, &self.ports).cloned() {
+                let previous_name = if config.port_name.is_empty() {
+                    target.port_name.clone()
+                } else {
+                    config.port_name.clone()
+                };
+                config.port_name = matched.port_name.clone();
+                self.last_connected_identity = Some(matched.clone());
+                let migration_notice =
+                    if !previous_name.is_empty() && previous_name != matched.port_name {
+                        Some(format!(
+                            "已按硬件标识匹配到新端口: {} -> {}",
+                            previous_name, matched.port_name
+                        ))
+                    } else {
+                        None
+                    };
+                return Ok((matched.port_name, migration_notice));
+            }
+
+            let target_desc = match target.vid_pid {
+                Some((vid, pid)) => format!("{} ({:04X}:{:04X})", target.port_name, vid, pid),
+                None => target.port_name.clone(),
+            };
+            return Err(format!(
+                "未检测到原设备 {target_desc}，请检查插接后重试（为防误连已拒绝连接其他串口）"
+            ));
+        }
+
+        // No prior hardware identity: only reconnect if exact configured port_name is present
+        let configured = config.port_name.trim();
+        if !configured.is_empty()
+            && let Some(found) = self
+                .ports
+                .iter()
+                .find(|p| p.port_name == configured)
+                .cloned()
+        {
+            self.last_connected_identity = Some(found.clone());
+            return Ok((found.port_name, None));
+        }
+
+        Err("未检测到原设备，请检查插接后重试".to_string())
     }
 
     /// Records the hardware identity of the port currently selected in `config` before connecting.
@@ -224,24 +293,17 @@ pub fn match_reconnect_port<'a>(
                 return Some(desc_matches[0]);
             }
         }
+
+        // Known USB hardware identity was NOT found among candidates; never fall back to a
+        // different chip that happens to occupy the old COM port name.
+        return None;
     }
 
-    // 5. Exact port name fallback
+    // 5. Legacy/non-USB port without VID:PID: exact port_name match only (never unrelated ports)
     if !target.port_name.is_empty()
         && let Some(found) = candidates.iter().find(|c| c.port_name == target.port_name)
     {
         return Some(found);
-    }
-
-    // 6. Unique description fallback when no VID:PID was known
-    if target.vid_pid.is_none() && !target.description.is_empty() {
-        let desc_matches: Vec<&PortInfo> = candidates
-            .iter()
-            .filter(|c| c.description == target.description)
-            .collect();
-        if desc_matches.len() == 1 {
-            return Some(desc_matches[0]);
-        }
     }
 
     None
@@ -700,5 +762,102 @@ mod tests {
         assert_eq!(cfg.port_name, "COM7");
         assert!(notice.is_some());
         assert!(notice.unwrap().contains("COM3 -> COM7"));
+    }
+
+    #[test]
+    fn test_reconnect_refuses_unrelated_port_when_original_device_missing() {
+        let mut state = ToolbarState::default();
+        let mut cfg = SerialConfig {
+            port_name: "COM3".to_string(),
+            ..SerialConfig::default()
+        };
+        state.last_connected_identity = Some(usb_port(
+            "COM3",
+            "CP2102 USB to UART",
+            0x10C4,
+            0xEA60,
+            Some("SN-100"),
+        ));
+
+        // Original CP2102 is unplugged; another unrelated CH340 occupies COM3 and FTDI is on COM8
+        let unrelated_ports = vec![
+            usb_port("COM3", "USB-SERIAL CH340", 0x1A86, 0x7523, None),
+            usb_port("COM8", "FT232R USB UART", 0x0403, 0x6001, Some("FT-99")),
+        ];
+
+        let err = state
+            .resolve_reconnect_target(unrelated_ports, &mut cfg)
+            .expect_err(
+                "must refuse to connect to unrelated COM ports when original device is absent",
+            );
+        assert!(err.contains("未检测到原设备"));
+        // Must NOT silently switch config.port_name to COM8 or accept the unrelated CH340 on COM3
+        assert_eq!(cfg.port_name, "COM3");
+    }
+
+    #[test]
+    fn test_reconnect_tracks_moved_device_when_old_com_occupied_by_other_chip() {
+        let mut state = ToolbarState::default();
+        let mut cfg = SerialConfig {
+            port_name: "COM3".to_string(),
+            ..SerialConfig::default()
+        };
+        state.last_connected_identity = Some(usb_port(
+            "COM3",
+            "CP2102 USB to UART",
+            0x10C4,
+            0xEA60,
+            Some("SN-200"),
+        ));
+
+        // Another chip took COM3 while our CP2102 moved to COM9
+        let ports = vec![
+            usb_port("COM3", "USB-SERIAL CH340", 0x1A86, 0x7523, None),
+            usb_port("COM9", "CP2102 USB to UART", 0x10C4, 0xEA60, Some("SN-200")),
+        ];
+
+        let (resolved, notice) = state
+            .resolve_reconnect_target(ports, &mut cfg)
+            .expect("must track CP2102 moved from COM3 to COM9");
+        assert_eq!(resolved, "COM9");
+        assert_eq!(cfg.port_name, "COM9");
+        assert!(notice.unwrap().contains("COM3 -> COM9"));
+    }
+
+    #[test]
+    fn test_reconnect_non_usb_port_matches_exact_name_without_unrelated_fallback() {
+        let mut state = ToolbarState::default();
+        let mut cfg = SerialConfig {
+            port_name: "COM2".to_string(),
+            ..SerialConfig::default()
+        };
+        state.last_connected_identity = Some(PortInfo {
+            port_name: "COM2".to_string(),
+            description: "PCI Serial Port".to_string(),
+            vid_pid: None,
+            serial_number: None,
+        });
+
+        // Missing COM2 with another port COM5 present must fail rather than connecting COM5
+        let missing = vec![PortInfo {
+            port_name: "COM5".to_string(),
+            description: "PCI Serial Port".to_string(),
+            vid_pid: None,
+            serial_number: None,
+        }];
+        assert!(state.resolve_reconnect_target(missing, &mut cfg).is_err());
+
+        // Present COM2 reconnects cleanly
+        let present = vec![PortInfo {
+            port_name: "COM2".to_string(),
+            description: "PCI Serial Port".to_string(),
+            vid_pid: None,
+            serial_number: None,
+        }];
+        let (resolved, notice) = state
+            .resolve_reconnect_target(present, &mut cfg)
+            .expect("exact non-USB port name should reconnect");
+        assert_eq!(resolved, "COM2");
+        assert!(notice.is_none());
     }
 }

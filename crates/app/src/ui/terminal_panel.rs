@@ -12,7 +12,7 @@ use baudcraft_core::{
     format_timestamp_prefix,
 };
 use egui::text::CCursor;
-use egui::{FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::theme;
 
@@ -167,7 +167,8 @@ pub fn selection_col_range_for_line(
 }
 
 /// Formats a single [`TerminalLine`] for display, applying [`theme::sanitize_for_font_atlas`]
-/// in ASCII mode while preserving 1:1 `char` index correspondence with [`TerminalBuffer::extract_selection`].
+/// in ASCII mode while preserving 1:1 `char` index correspondence with
+/// [`TerminalBuffer::extract_visible_selection`].
 fn format_sanitized_display_line(
     line: &TerminalLine,
     mode: DisplayMode,
@@ -194,20 +195,6 @@ fn format_sanitized_display_line(
                 Cow::Owned(out)
             }
         }
-    }
-}
-
-fn line_at_visible_row<'a>(
-    buffer: &'a TerminalBuffer,
-    filtered_indices: Option<&[usize]>,
-    visible_row: usize,
-) -> Option<&'a TerminalLine> {
-    match filtered_indices {
-        Some(indices) => {
-            let actual_idx = *indices.get(visible_row)?;
-            buffer.lines().get(actual_idx)
-        }
-        None => buffer.lines().get(visible_row),
     }
 }
 
@@ -272,7 +259,7 @@ pub fn render_terminal_panel(
                 buffer.set_filter("");
                 state.selection.clear();
             }
-            let matched = buffer.filtered_line_indices().len();
+            let matched = buffer.visible_len();
             let total = buffer.lines().len();
             ui.label(
                 RichText::new(format!("{matched}/{total}"))
@@ -323,14 +310,7 @@ pub fn render_terminal_panel(
         .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
         .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8))
         .show(ui, |ui| {
-            let filtered_vec = if buffer.filter().is_empty() {
-                None
-            } else {
-                Some(buffer.filtered_line_indices())
-            };
-            let total_rows = filtered_vec
-                .as_ref()
-                .map_or_else(|| buffer.lines().len(), Vec::len);
+            let total_rows = buffer.visible_len();
 
             if total_rows == 0 {
                 render_empty_or_state_placeholder(
@@ -357,10 +337,15 @@ pub fn render_terminal_panel(
             ui.spacing_mut().item_spacing.y = 2.0;
             let row_stride = row_height + ui.spacing().item_spacing.y;
 
-            // Render virtual list via ScrollArea::show_rows (zero off-screen layout cost)
+            // Render virtual list via ScrollArea::show_rows (zero off-screen layout cost,
+            // O(1) visible row lookup, and drag_to_scroll disabled so drags select text cleanly).
             let scroll_output = egui::ScrollArea::vertical()
                 .id_salt("baudcraft_terminal_virtual_scroll")
                 .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: egui::scroll_area::DragScroll::Never,
+                    ..egui::scroll_area::ScrollSource::ALL
+                })
                 .stick_to_bottom(state.auto_scroll && !state.selection.dragging)
                 .show_rows(ui, row_height, total_rows, |ui, row_range| {
                     let first_row_top_y = ui.cursor().top();
@@ -368,16 +353,17 @@ pub fn render_terminal_panel(
 
                     let mut visible_galleys: Vec<(usize, u64, std::sync::Arc<egui::Galley>, f32)> =
                         Vec::with_capacity(row_range.len());
+                    let mut drag_started_cursor: Option<TextCursor> = None;
+                    let mut clicked_cursor: Option<TextCursor> = None;
+                    let mut any_drag_stopped = false;
 
                     for visible_row in row_range.clone() {
-                        let Some(line) =
-                            line_at_visible_row(buffer, filtered_vec.as_deref(), visible_row)
-                        else {
+                        let Some(line) = buffer.visible_line(visible_row) else {
                             continue;
                         };
 
                         let row_width = ui.available_width().max(1.0);
-                        let (row_rect, _row_resp) = ui.allocate_exact_size(
+                        let (row_rect, row_resp) = ui.allocate_exact_size(
                             Vec2::new(row_width, row_height),
                             Sense::click_and_drag(),
                         );
@@ -440,28 +426,95 @@ pub fn render_terminal_panel(
                             text_color,
                         );
 
+                        // Use egui's top-layer hit-tested `row_resp` so clicks on popups,
+                        // context menus, and the scrollbar never penetrate into selection state.
+                        if row_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Text);
+                        }
+                        if row_resp.drag_started_by(PointerButton::Primary)
+                            && let Some(pos) = row_resp.interact_pointer_pos()
+                        {
+                            let local_x = (pos.x - line_text_left).max(0.0);
+                            let char_col: usize = galley
+                                .cursor_from_pos(Vec2::new(local_x, row_height * 0.5))
+                                .index
+                                .into();
+                            drag_started_cursor = Some(TextCursor {
+                                line_id: line.id,
+                                char_col,
+                            });
+                        } else if row_resp.clicked_by(PointerButton::Primary)
+                            && let Some(pos) = row_resp.interact_pointer_pos()
+                        {
+                            let local_x = (pos.x - line_text_left).max(0.0);
+                            let char_col: usize = galley
+                                .cursor_from_pos(Vec2::new(local_x, row_height * 0.5))
+                                .index
+                                .into();
+                            clicked_cursor = Some(TextCursor {
+                                line_id: line.id,
+                                char_col,
+                            });
+                        }
+                        if row_resp.drag_stopped_by(PointerButton::Primary) {
+                            any_drag_stopped = true;
+                        }
+
                         visible_galleys.push((visible_row, line.id, galley, line_text_left));
                     }
 
-                    (list_top_y, row_stride, visible_galleys)
+                    (
+                        list_top_y,
+                        row_stride,
+                        visible_galleys,
+                        drag_started_cursor,
+                        clicked_cursor,
+                        any_drag_stopped,
+                    )
                 });
 
-            let (list_top_y, row_stride, visible_galleys) = scroll_output.inner;
-            let content_viewport = scroll_output.inner_rect;
+            let (
+                list_top_y,
+                row_stride,
+                visible_galleys,
+                drag_started_cursor,
+                clicked_cursor,
+                any_drag_stopped,
+            ) = scroll_output.inner;
 
-            // Update custom cross-row mouse selection state machine
-            let (primary_pressed, primary_down, interact_pos) = ctx.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                    i.pointer.interact_pos(),
-                )
-            });
+            // Selection transitions are initiated strictly by hit-tested row responses (never
+            // raw global `primary_pressed` over popups or scrollbars).
+            if let Some(cursor) = drag_started_cursor {
+                state.selection.anchor = Some(cursor);
+                state.selection.head = Some(cursor);
+                state.selection.dragging = true;
+                ctx.memory_mut(|m| {
+                    if let Some(focused) = m.focused() {
+                        m.surrender_focus(focused);
+                    }
+                });
+            } else if let Some(cursor) = clicked_cursor {
+                state.selection.anchor = Some(cursor);
+                state.selection.head = Some(cursor);
+                state.selection.dragging = false;
+                ctx.memory_mut(|m| {
+                    if let Some(focused) = m.focused() {
+                        m.surrender_focus(focused);
+                    }
+                });
+            }
 
-            if let Some(pos) = interact_pos {
-                let hit_cursor = || -> Option<TextCursor> {
-                    let row_idx = pointer_to_row_index(pos.y, list_top_y, row_stride, total_rows)?;
-                    if let Some((_, line_id, galley, line_text_left)) =
+            if state.selection.dragging {
+                let (primary_down, interact_pos) =
+                    ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+
+                if any_drag_stopped || !primary_down {
+                    state.selection.dragging = false;
+                } else if let Some(pos) = interact_pos
+                    && let Some(row_idx) =
+                        pointer_to_row_index(pos.y, list_top_y, row_stride, total_rows)
+                {
+                    let head_cursor = if let Some((_, line_id, galley, line_text_left)) =
                         visible_galleys.iter().find(|(r, _, _, _)| *r == row_idx)
                     {
                         let local_x = (pos.x - *line_text_left).max(0.0);
@@ -474,43 +527,29 @@ pub fn render_terminal_panel(
                             char_col,
                         })
                     } else {
-                        let line = line_at_visible_row(buffer, filtered_vec.as_deref(), row_idx)?;
-                        let text = format_sanitized_display_line(
-                            line,
-                            state.display_mode,
-                            state.show_timestamp,
-                        );
-                        let char_len = text.chars().count();
-                        let char_col =
-                            pointer_x_to_char_col(pos.x, text_left_x, mono_char_width, char_len);
-                        Some(TextCursor {
-                            line_id: line.id,
-                            char_col,
-                        })
-                    }
-                };
-
-                if primary_pressed && content_viewport.contains(pos) {
-                    if let Some(cursor) = hit_cursor() {
-                        state.selection.anchor = Some(cursor);
-                        state.selection.head = Some(cursor);
-                        state.selection.dragging = true;
-                        // Release text input focus so Ctrl+C works immediately after dragging
-                        ctx.memory_mut(|m| {
-                            if let Some(focused) = m.focused() {
-                                m.surrender_focus(focused);
+                        buffer.visible_line(row_idx).map(|line| {
+                            let text = format_sanitized_display_line(
+                                line,
+                                state.display_mode,
+                                state.show_timestamp,
+                            );
+                            let char_len = text.chars().count();
+                            let char_col = pointer_x_to_char_col(
+                                pos.x,
+                                text_left_x,
+                                mono_char_width,
+                                char_len,
+                            );
+                            TextCursor {
+                                line_id: line.id,
+                                char_col,
                             }
-                        });
-                    }
-                } else if state.selection.dragging && primary_down {
-                    if let Some(cursor) = hit_cursor() {
+                        })
+                    };
+                    if let Some(cursor) = head_cursor {
                         state.selection.head = Some(cursor);
                     }
-                } else if !primary_down {
-                    state.selection.dragging = false;
                 }
-            } else if !primary_down {
-                state.selection.dragging = false;
             }
         });
 
@@ -523,7 +562,8 @@ fn copy_active_selection(
     buffer: &TerminalBuffer,
 ) -> Option<TerminalAction> {
     let (start, end) = state.selection.ordered()?;
-    let extracted = buffer.extract_selection(start, end, state.display_mode, state.show_timestamp);
+    let extracted =
+        buffer.extract_visible_selection(start, end, state.display_mode, state.show_timestamp);
     if extracted.is_empty() {
         return None;
     }

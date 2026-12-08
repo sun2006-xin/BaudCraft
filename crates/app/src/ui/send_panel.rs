@@ -165,52 +165,67 @@ pub fn render_send_panel(
     };
     let interval_res = parse_periodic_interval_ms(&state.periodic_interval_input);
 
-    // Row 1: Encoding mode, line ending, send history dropdown
+    let editor_editable = !is_periodic_running;
+    const PERIODIC_LOCK_HINT: &str = "定时发送运行中，请先停止定时发送再编辑";
+
+    // Row 1: Encoding mode, line ending, send history dropdown (locked while periodic TX runs)
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
 
         ui.label(RichText::new("发送格式").color(theme::TEXT_MUTED));
-        ui.selectable_value(&mut state.mode, SendMode::Ascii, "ASCII");
-        ui.selectable_value(&mut state.mode, SendMode::Hex, "HEX");
+        ui.add_enabled_ui(editor_editable, |ui| {
+            ui.selectable_value(&mut state.mode, SendMode::Ascii, "ASCII")
+                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+            ui.selectable_value(&mut state.mode, SendMode::Hex, "HEX")
+                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+        });
 
         ui.separator();
 
         ui.label(RichText::new("尾缀").color(theme::TEXT_MUTED));
-        egui::ComboBox::from_id_salt("send_line_ending_combo")
-            .selected_text(state.line_ending.label())
-            .width(104.0)
-            .show_ui(ui, |ui| {
-                for ending in [
-                    LineEnding::None,
-                    LineEnding::CrLf,
-                    LineEnding::Lf,
-                    LineEnding::Cr,
-                ] {
-                    ui.selectable_value(&mut state.line_ending, ending, ending.label());
-                }
-            });
+        ui.add_enabled_ui(editor_editable, |ui| {
+            egui::ComboBox::from_id_salt("send_line_ending_combo")
+                .selected_text(state.line_ending.label())
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    for ending in [
+                        LineEnding::None,
+                        LineEnding::CrLf,
+                        LineEnding::Lf,
+                        LineEnding::Cr,
+                    ] {
+                        ui.selectable_value(&mut state.line_ending, ending, ending.label());
+                    }
+                })
+                .response
+                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+        });
 
         ui.separator();
 
-        egui::ComboBox::from_id_salt("send_history_combo")
-            .selected_text(format!("发送历史 ({})", state.history.len()))
-            .width(150.0)
-            .show_ui(ui, |ui| {
-                if state.history.is_empty() {
-                    ui.label(RichText::new("暂无发送历史").color(theme::TEXT_MUTED));
-                } else {
-                    let mut picked: Option<String> = None;
-                    for item in &state.history {
-                        let preview = truncate_preview(item, 42);
-                        if ui.selectable_label(false, preview).clicked() {
-                            picked = Some(item.clone());
+        ui.add_enabled_ui(editor_editable, |ui| {
+            egui::ComboBox::from_id_salt("send_history_combo")
+                .selected_text(format!("发送历史 ({})", state.history.len()))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if state.history.is_empty() {
+                        ui.label(RichText::new("暂无发送历史").color(theme::TEXT_MUTED));
+                    } else {
+                        let mut picked: Option<String> = None;
+                        for item in &state.history {
+                            let preview = truncate_preview(item, 42);
+                            if ui.selectable_label(false, preview).clicked() {
+                                picked = Some(item.clone());
+                            }
+                        }
+                        if let Some(selected) = picked {
+                            state.input = selected;
                         }
                     }
-                    if let Some(selected) = picked {
-                        state.input = selected;
-                    }
-                }
-            });
+                })
+                .response
+                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+        });
 
         if let Ok(ref payload) = payload_res {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -225,9 +240,12 @@ pub fn render_send_panel(
 
     ui.add_space(theme::GRID_UNIT * 0.5);
 
-    // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`)
+    // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`;
+    // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
     let input_stroke = if hex_error.is_some() {
         Stroke::new(1.5, theme::ALERT_RED)
+    } else if is_periodic_running {
+        Stroke::new(1.0, theme::TX_AMBER)
     } else {
         Stroke::new(1.0, theme::BORDER)
     };
@@ -247,16 +265,23 @@ pub fn render_send_panel(
                 .id_salt("send_input_scroll")
                 .max_height(desired_height)
                 .show(ui, |ui| {
-                    ui.add(
+                    ui.add_enabled(
+                        editor_editable,
                         egui::TextEdit::multiline(&mut state.input)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
                             .desired_rows(3)
                             .frame(egui::Frame::NONE)
                             .hint_text(hint),
-                    );
+                    )
+                    .on_disabled_hover_text(PERIODIC_LOCK_HINT);
                 });
         });
+
+    if is_periodic_running {
+        ui.add_space(2.0);
+        ui.label(RichText::new(PERIODIC_LOCK_HINT).color(theme::TX_AMBER));
+    }
 
     // Display precise Hex validation error directly underneath without touching `state.input`
     if let Some(ref err) = hex_error {

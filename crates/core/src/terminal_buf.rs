@@ -217,6 +217,25 @@ impl TerminalBuffer {
     }
 
     #[must_use]
+    pub fn visible_len(&self) -> usize {
+        if self.filter.is_empty() {
+            self.lines.len()
+        } else {
+            self.filtered_indices.len()
+        }
+    }
+
+    #[must_use]
+    pub fn visible_line(&self, visible_row: usize) -> Option<&TerminalLine> {
+        if self.filter.is_empty() {
+            self.lines.get(visible_row)
+        } else {
+            let line_id = *self.filtered_indices.get(visible_row)?;
+            self.line_by_id(line_id)
+        }
+    }
+
+    #[must_use]
     pub fn filtered_line_indices(&self) -> Vec<usize> {
         if self.filter.is_empty() {
             return (0..self.lines.len()).collect();
@@ -359,6 +378,103 @@ impl TerminalBuffer {
                 out.push_str(&rendered);
             }
         }
+        out
+    }
+
+    /// Extracts selected text across **currently visible** lines only.
+    ///
+    /// When no keyword filter is active, this behaves identically to [`Self::extract_selection`].
+    /// When a filter is active, intermediate lines hidden by the filter are skipped so cross-row
+    /// clipboard copy matches exactly what is displayed in the filtered virtual list.
+    #[must_use]
+    pub fn extract_visible_selection(
+        &self,
+        start: TextCursor,
+        end: TextCursor,
+        mode: DisplayMode,
+        show_timestamp: bool,
+    ) -> String {
+        if self.filter.is_empty() {
+            return self.extract_selection(start, end, mode, show_timestamp);
+        }
+        if self.lines.is_empty() || self.filtered_indices.is_empty() {
+            return String::new();
+        }
+
+        let (norm_start, norm_end) = if end < start {
+            (end, start)
+        } else {
+            (start, end)
+        };
+
+        let first_id = self.base_line_id;
+        let last_id = self.base_line_id + (self.lines.len() as u64) - 1;
+
+        if norm_end.line_id < first_id || norm_start.line_id > last_id {
+            return String::new();
+        }
+
+        let clamped_start = if norm_start.line_id < first_id {
+            TextCursor {
+                line_id: first_id,
+                char_col: 0,
+            }
+        } else {
+            norm_start
+        };
+
+        let clamped_end = if norm_end.line_id > last_id {
+            TextCursor {
+                line_id: last_id,
+                char_col: usize::MAX,
+            }
+        } else {
+            norm_end
+        };
+
+        let start_pos = self
+            .filtered_indices
+            .binary_search(&clamped_start.line_id)
+            .unwrap_or_else(|idx| idx);
+
+        let mut out = String::new();
+        let mut emitted = false;
+
+        for pos in start_pos..self.filtered_indices.len() {
+            let id = self.filtered_indices[pos];
+            if id > clamped_end.line_id {
+                break;
+            }
+            let Some(line) = self.line_by_id(id) else {
+                continue;
+            };
+            let rendered = line.display_cow(mode, show_timestamp);
+
+            if clamped_start.line_id == clamped_end.line_id {
+                let start_byte = char_col_to_byte_offset(&rendered, clamped_start.char_col);
+                let end_byte = char_col_to_byte_offset(&rendered, clamped_end.char_col);
+                if start_byte < end_byte {
+                    out.push_str(&rendered[start_byte..end_byte]);
+                }
+                break;
+            }
+
+            if emitted {
+                out.push('\n');
+            }
+            emitted = true;
+
+            if id == clamped_start.line_id {
+                let start_byte = char_col_to_byte_offset(&rendered, clamped_start.char_col);
+                out.push_str(&rendered[start_byte..]);
+            } else if id == clamped_end.line_id {
+                let end_byte = char_col_to_byte_offset(&rendered, clamped_end.char_col);
+                out.push_str(&rendered[..end_byte]);
+            } else {
+                out.push_str(&rendered);
+            }
+        }
+
         out
     }
 
@@ -1006,5 +1122,120 @@ mod tests {
 
         buf.clear();
         assert_eq!(buf.current_bytes(), 0);
+    }
+
+    #[test]
+    fn test_visible_len_and_visible_line_zero_alloc_o1_access() {
+        let mut buf = TerminalBuffer::new(4, 1024);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"INFO 1\nERR A\nINFO 2\nERR B\n".to_vec(),
+        });
+
+        // Unfiltered: all 4 lines visible in O(1)
+        assert_eq!(buf.visible_len(), 4);
+        assert_eq!(buf.visible_line(0).unwrap().as_ascii_text(), "INFO 1");
+        assert_eq!(buf.visible_line(3).unwrap().as_ascii_text(), "ERR B");
+        assert!(buf.visible_line(4).is_none());
+
+        // Filtered: only matching lines visible
+        buf.set_filter("ERR");
+        assert_eq!(buf.visible_len(), 2);
+        assert_eq!(buf.visible_line(0).unwrap().as_ascii_text(), "ERR A");
+        assert_eq!(buf.visible_line(1).unwrap().as_ascii_text(), "ERR B");
+        assert!(buf.visible_line(2).is_none());
+
+        // Ring eviction removes older lines including "ERR A"
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"INFO 3\nERR C\n".to_vec(),
+        });
+        assert_eq!(buf.visible_len(), 2);
+        assert_eq!(buf.visible_line(0).unwrap().as_ascii_text(), "ERR B");
+        assert_eq!(buf.visible_line(1).unwrap().as_ascii_text(), "ERR C");
+
+        buf.clear();
+        assert_eq!(buf.visible_len(), 0);
+        assert!(buf.visible_line(0).is_none());
+    }
+
+    #[test]
+    fn test_extract_visible_selection_excludes_hidden_filtered_lines() {
+        let mut buf = TerminalBuffer::new(100, 4096);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"ERR first_hit\nDEBUG secret_hidden_1\nINFO secret_hidden_2\nERR middle_hit\nDEBUG secret_hidden_3\nERR last_hit\n".to_vec(),
+        });
+
+        buf.set_filter("ERR");
+        assert_eq!(buf.visible_len(), 3);
+
+        let first_id = buf.visible_line(0).unwrap().id;
+        let last_id = buf.visible_line(2).unwrap().id;
+
+        // Forward cross-row selection from "ERR first_hit" col 4 to "ERR last_hit" col 8
+        let copied = buf.extract_visible_selection(
+            TextCursor {
+                line_id: first_id,
+                char_col: 4,
+            },
+            TextCursor {
+                line_id: last_id,
+                char_col: 8,
+            },
+            DisplayMode::Ascii,
+            false,
+        );
+        assert_eq!(copied, "first_hit\nERR middle_hit\nERR last");
+        assert!(!copied.contains("secret_hidden"));
+
+        // Reverse drag yields identical result without leaking hidden rows
+        let reversed = buf.extract_visible_selection(
+            TextCursor {
+                line_id: last_id,
+                char_col: 8,
+            },
+            TextCursor {
+                line_id: first_id,
+                char_col: 4,
+            },
+            DisplayMode::Ascii,
+            false,
+        );
+        assert_eq!(reversed, copied);
+
+        // Single-line filtered selection
+        let single = buf.extract_visible_selection(
+            TextCursor {
+                line_id: first_id,
+                char_col: 0,
+            },
+            TextCursor {
+                line_id: first_id,
+                char_col: 9,
+            },
+            DisplayMode::Ascii,
+            false,
+        );
+        assert_eq!(single, "ERR first");
+
+        // Clearing filter restores full cross-row extraction
+        buf.set_filter("");
+        let unfiltered = buf.extract_visible_selection(
+            TextCursor {
+                line_id: first_id,
+                char_col: 0,
+            },
+            TextCursor {
+                line_id: first_id + 1,
+                char_col: 5,
+            },
+            DisplayMode::Ascii,
+            false,
+        );
+        assert_eq!(unfiltered, "ERR first_hit\nDEBUG");
     }
 }

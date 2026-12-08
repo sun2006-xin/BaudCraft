@@ -419,10 +419,11 @@ pub fn render_status_bar(
             ui.label(RichText::new("● 录盘中").color(theme::RX_GREEN));
         } else {
             let path_non_empty = !state.log_path_input.trim().is_empty();
-            let can_start = snapshot.has_session && path_non_empty;
+            let is_connected = matches!(snapshot.transport_state, TransportState::Connected);
+            let can_start = is_connected && snapshot.has_session && path_non_empty;
             if ui
                 .add_enabled(can_start, egui::Button::new("开始落盘"))
-                .on_disabled_hover_text(if !snapshot.has_session {
+                .on_disabled_hover_text(if !is_connected || !snapshot.has_session {
                     "请先连接串口后再开启高速落盘抓包"
                 } else {
                     "请先填写有效的抓包文件路径"

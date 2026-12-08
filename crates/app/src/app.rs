@@ -253,15 +253,35 @@ impl BaudCraftApp {
     fn reconnect(&mut self, ctx: &egui::Context) {
         self.pending_open = None;
         self.shutdown_active_session();
-        self.refresh_ports();
-        if self.config.port_name.trim().is_empty() {
-            self.transport_state = TransportState::Error(TransportError::PortNotFound);
-            self.status_state.notice = Some(StatusNotice::error(
-                "一键重连失败：未检测到原设备或可用串口，请检查线缆后重试",
-            ));
-            return;
+
+        let ports = match enumerate_serial_ports() {
+            Ok(ports) => ports,
+            Err(err) => {
+                self.transport_state = TransportState::Error(err.clone());
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "一键重连失败：枚举串口出错 ({err})"
+                )));
+                return;
+            }
+        };
+
+        match self
+            .toolbar_state
+            .resolve_reconnect_target(ports, &mut self.config)
+        {
+            Ok((_resolved_port, migration_notice)) => {
+                self.initiate_connect(ctx);
+                if let Some(msg) = migration_notice
+                    && matches!(self.transport_state, TransportState::Connecting)
+                {
+                    self.status_state.notice = Some(StatusNotice::info(msg));
+                }
+            }
+            Err(msg) => {
+                self.transport_state = TransportState::Error(TransportError::PortNotFound);
+                self.status_state.notice = Some(StatusNotice::error(msg));
+            }
         }
-        self.initiate_connect(ctx);
     }
 
     fn shutdown_active_session(&mut self) {
@@ -270,6 +290,87 @@ impl BaudCraftApp {
         }
         self.cached_is_logging = false;
         self.cached_periodic_running = false;
+    }
+
+    /// Drains control-plane state transitions and bounded-budget RX chunks from the active
+    /// session. On fatal non-logger [`TransportState::Error`], drains residual RX chunks,
+    /// snapshots final stats, immediately shuts down the old [`SessionEngine`] to release OS COM
+    /// handles and flush disk logs, and keeps `self.transport_state` in `Error` for reconnect.
+    ///
+    /// Returns `(needs_immediate_repaint, active_traffic)`.
+    fn poll_active_session_events(&mut self) -> (bool, bool) {
+        let mut needs_immediate_repaint = false;
+        let mut active_traffic = false;
+        let mut fatal_error: Option<TransportError> = None;
+
+        if let Some(ref session) = self.session {
+            while let Some(state) = session.try_recv_state() {
+                match state {
+                    TransportState::Connected => {
+                        if fatal_error.is_none() {
+                            self.transport_state = TransportState::Connected;
+                        }
+                    }
+                    TransportState::Connecting => {
+                        if fatal_error.is_none() {
+                            self.transport_state = TransportState::Connecting;
+                        }
+                    }
+                    TransportState::Disconnected => {
+                        if fatal_error.is_none()
+                            && !matches!(self.transport_state, TransportState::Error(_))
+                        {
+                            self.transport_state = TransportState::Disconnected;
+                        }
+                    }
+                    TransportState::Error(err) => {
+                        self.status_state.notice = Some(StatusNotice::error(err.to_string()));
+                        // Distinguish fatal transport errors from non-fatal disk logger I/O errors
+                        if is_disk_logger_error(&err) {
+                            self.cached_is_logging = session.is_logging();
+                        } else {
+                            fatal_error = Some(err);
+                        }
+                    }
+                }
+                needs_immediate_repaint = true;
+            }
+
+            if fatal_error.is_some() {
+                // Drain remaining already-buffered RX bytes before releasing the session
+                while let Some(chunk) = session.try_recv_rx() {
+                    self.terminal_buffer.push_chunk(&chunk);
+                }
+                self.cached_stats = session.stats();
+                self.cached_log_dropped = session.log_dropped();
+                self.cached_log_errors = session.log_errors();
+            } else {
+                let drained = session.drain_rx_with_budget(FRAME_RX_DRAIN_BUDGET, |chunk| {
+                    self.terminal_buffer.push_chunk(&chunk);
+                });
+                if drained > 0 || session.has_pending_rx() {
+                    needs_immediate_repaint = true;
+                }
+
+                self.cached_stats = session.stats();
+                self.cached_log_dropped = session.log_dropped();
+                self.cached_log_errors = session.log_errors();
+                self.cached_is_logging = session.is_logging();
+                self.cached_periodic_running = session.is_periodic_tx_running();
+                active_traffic = self.cached_stats.rx_bps > 0.0 || self.cached_stats.tx_bps > 0.0;
+            }
+        }
+
+        if let Some(err) = fatal_error {
+            // Immediately close old session so Windows COM handle is released and disk capture
+            // BufWriter is flushed cleanly; keep transport_state in Error for one-click reconnect.
+            self.shutdown_active_session();
+            self.transport_state = TransportState::Error(err);
+            needs_immediate_repaint = true;
+            active_traffic = false;
+        }
+
+        (needs_immediate_repaint, active_traffic)
     }
 
     fn poll_session(&mut self, ctx: &egui::Context) {
@@ -324,51 +425,7 @@ impl BaudCraftApp {
         }
 
         // 2. Drain control-plane state transitions and bounded-budget RX chunks
-        let mut needs_immediate_repaint = false;
-        let mut active_traffic = false;
-
-        if let Some(ref session) = self.session {
-            while let Some(state) = session.try_recv_state() {
-                match state {
-                    TransportState::Connected => {
-                        self.transport_state = TransportState::Connected;
-                    }
-                    TransportState::Connecting => {
-                        self.transport_state = TransportState::Connecting;
-                    }
-                    TransportState::Disconnected => {
-                        if !matches!(self.transport_state, TransportState::Error(_)) {
-                            self.transport_state = TransportState::Disconnected;
-                        }
-                    }
-                    TransportState::Error(err) => {
-                        self.status_state.notice = Some(StatusNotice::error(err.to_string()));
-                        // Distinguish fatal transport errors from non-fatal disk logger I/O errors
-                        if is_disk_logger_error(&err) {
-                            self.cached_is_logging = session.is_logging();
-                        } else {
-                            session.stop_periodic_tx();
-                            self.transport_state = TransportState::Error(err);
-                        }
-                    }
-                }
-                needs_immediate_repaint = true;
-            }
-
-            let drained = session.drain_rx_with_budget(FRAME_RX_DRAIN_BUDGET, |chunk| {
-                self.terminal_buffer.push_chunk(&chunk);
-            });
-            if drained > 0 || session.has_pending_rx() {
-                needs_immediate_repaint = true;
-            }
-
-            self.cached_stats = session.stats();
-            self.cached_log_dropped = session.log_dropped();
-            self.cached_log_errors = session.log_errors();
-            self.cached_is_logging = session.is_logging();
-            self.cached_periodic_running = session.is_periodic_tx_running();
-            active_traffic = self.cached_stats.rx_bps > 0.0 || self.cached_stats.tx_bps > 0.0;
-        }
+        let (needs_immediate_repaint, active_traffic) = self.poll_active_session_events();
 
         if needs_immediate_repaint {
             self.request_repaint_all_viewports(ctx);
@@ -537,6 +594,10 @@ impl BaudCraftApp {
     }
 
     fn start_disk_logging(&mut self, path: PathBuf, format: DiskLogFormat) {
+        if !matches!(self.transport_state, TransportState::Connected) {
+            self.status_state.notice = Some(StatusNotice::warning("开启落盘失败：串口尚未连接"));
+            return;
+        }
         let Some(ref session) = self.session else {
             self.status_state.notice = Some(StatusNotice::warning("开启落盘失败：串口尚未连接"));
             return;
@@ -586,17 +647,11 @@ impl BaudCraftApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        // Strictly guard all global shortcuts when any input widget owns keyboard focus.
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
+        let (clear_pressed, refresh_pressed) = poll_global_shortcut_flags(ctx);
+        self.apply_global_shortcuts(clear_pressed, refresh_pressed);
+    }
 
-        let (clear_pressed, refresh_pressed) = ctx.input(|i| {
-            let clear = i.modifiers.command && i.key_pressed(egui::Key::L);
-            let refresh = i.key_pressed(egui::Key::F5);
-            (clear, refresh)
-        });
-
+    fn apply_global_shortcuts(&mut self, clear_pressed: bool, refresh_pressed: bool) {
         if clear_pressed {
             self.terminal_buffer.clear();
             self.terminal_state.selection.clear();
@@ -611,6 +666,8 @@ impl BaudCraftApp {
         let mut reattach = Vec::new();
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
+        let mut detached_clear = false;
+        let mut detached_refresh = false;
 
         for tab in detached {
             let viewport_id = tab.secondary_viewport_id();
@@ -625,6 +682,10 @@ impl BaudCraftApp {
                 .with_inner_size(default_size);
 
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                let (clear, refresh) = poll_global_shortcut_flags(ui.ctx());
+                detached_clear |= clear;
+                detached_refresh |= refresh;
+
                 let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
                 egui::CentralPanel::default().show(ui, |ui| match tab {
                     DockTab::Terminal => {
@@ -656,6 +717,7 @@ impl BaudCraftApp {
             self.active_viewports
                 .unregister(tab.secondary_viewport_id());
         }
+        self.apply_global_shortcuts(detached_clear, detached_refresh);
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
     }
@@ -847,13 +909,128 @@ fn build_default_dock_state() -> DockState<DockTab> {
     dock_state
 }
 
+fn poll_global_shortcut_flags(ctx: &egui::Context) -> (bool, bool) {
+    // Strictly guard all global shortcuts when any input widget owns keyboard focus.
+    if ctx.egui_wants_keyboard_input() {
+        return (false, false);
+    }
+    ctx.input(|i| {
+        let clear = i.modifiers.command && i.key_pressed(egui::Key::L);
+        let refresh = i.key_pressed(egui::Key::F5);
+        (clear, refresh)
+    })
+}
+
 fn is_disk_logger_error(err: &TransportError) -> bool {
     matches!(err, TransportError::Io(msg) if msg.contains("disk log") || msg.contains("disk logger"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use baudcraft_transports::{LogSinkConfig, MockTransport};
+
     use super::*;
+
+    fn new_headless_app_with_session(session: SessionEngine) -> BaudCraftApp {
+        BaudCraftApp {
+            config: SerialConfig {
+                port_name: "COM9".to_string(),
+                ..SerialConfig::default()
+            },
+            transport_state: TransportState::Connected,
+            session: Some(session),
+            pending_open: None,
+            next_open_attempt_id: 1,
+            terminal_buffer: TerminalBuffer::default(),
+            toolbar_state: ToolbarState::default(),
+            terminal_state: TerminalPanelState::default(),
+            send_state: SendPanelState::default(),
+            status_state: StatusBarState::default(),
+            cached_stats: SessionStatsSnapshot::default(),
+            cached_log_dropped: 0,
+            cached_log_errors: 0,
+            cached_is_logging: true,
+            cached_periodic_running: true,
+            dock_state: build_default_dock_state(),
+            detached_tabs: HashSet::new(),
+            active_viewports: ViewportRegistry::new(),
+        }
+    }
+
+    #[test]
+    fn test_fatal_transport_error_shuts_down_session_flushes_log_and_keeps_error_for_reconnect() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_log = std::env::temp_dir().join(format!(
+            "baudcraft_fatal_err_flush_{}_{}.bin",
+            std::process::id(),
+            nanos
+        ));
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session =
+            SessionEngine::spawn_with_log(parts, Some(LogSinkConfig::RawBinary(temp_log.clone())));
+        session
+            .start_periodic_tx(Duration::from_millis(20), b"HB".to_vec())
+            .expect("start periodic TX");
+
+        let mut app = new_headless_app_with_session(session);
+        // Drain initial Connected state
+        app.poll_active_session_events();
+        assert!(app.session.is_some());
+        assert!(app.cached_is_logging);
+        assert!(app.cached_periodic_running);
+
+        // Inject pre-disconnect RX payload then simulate sudden physical USB unplug
+        let payload = b"LAST_FRAME_BEFORE_UNPLUG\r\n";
+        harness.inject_rx(payload);
+        harness.trigger_disconnect();
+
+        // Poll until fatal Disconnected error is processed and old session is cleaned up
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.session.is_some() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Old SessionEngine must be dropped & flushed immediately so COM handle is released
+        assert!(
+            app.session.is_none(),
+            "fatal transport error must shut down and release old SessionEngine immediately"
+        );
+        assert!(
+            !app.cached_is_logging,
+            "logging indicator must reset after fatal transport error"
+        );
+        assert!(
+            !app.cached_periodic_running,
+            "periodic TX indicator must reset after fatal transport error"
+        );
+        assert!(
+            matches!(
+                app.transport_state,
+                TransportState::Error(TransportError::Disconnected(_))
+            ),
+            "transport_state must remain Error(Disconnected) to expose one-click reconnect"
+        );
+
+        // Residual RX data and disk log must be 100% preserved & flushed
+        assert!(
+            app.terminal_buffer.lines().iter().any(|l| {
+                l.direction == baudcraft_core::Direction::Rx
+                    && l.as_ascii_text() == "LAST_FRAME_BEFORE_UNPLUG"
+            }),
+            "pre-disconnect RX frame must be drained into TerminalBuffer before session drop"
+        );
+        let on_disk = std::fs::read(&temp_log).expect("flushed disk log must exist");
+        assert_eq!(on_disk, payload);
+
+        let _ = std::fs::remove_file(&temp_log);
+    }
 
     #[test]
     fn test_viewport_registry_tracks_secondary_viewports_and_preserves_root() {
