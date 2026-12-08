@@ -1,13 +1,23 @@
-// Theme tokens, Windows CJK font probing, and FontAtlas garble guard are wired into GUI panels in Task 6.
-#[allow(dead_code)]
-mod theme;
+//! BaudCraft — High-performance industrial serial debugging workbench.
 
-fn main() {
-    let default_cfg = baudcraft_core::SerialConfig::default();
-    let initial_state = baudcraft_transports::TransportState::default();
-    let event_slot_bytes = std::mem::size_of::<baudcraft_protocols::DecodedEvent>();
-    println!(
-        "BaudCraft bootstrap ready (baud: {} bps, state: {:?}, codec event slot: {}B)",
-        default_cfg.baud_rate, initial_state, event_slot_bytes
-    );
+mod app;
+mod theme;
+mod ui;
+
+use app::BaudCraftApp;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("BaudCraft — 工业级串口调试工作台")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([900.0, 560.0]),
+        ..eframe::NativeOptions::default()
+    };
+
+    eframe::run_native(
+        "BaudCraft",
+        options,
+        Box::new(|cc| Ok(Box::new(BaudCraftApp::new(cc)))),
+    )
 }

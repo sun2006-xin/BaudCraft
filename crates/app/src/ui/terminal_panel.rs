@@ -1,0 +1,700 @@
+//! High-throughput virtual-list serial terminal panel.
+//!
+//! Strictly uses [`egui::ScrollArea::show_rows`] with fixed monospace row height (never
+//! `TextEdit::multiline`), sanitizes ASCII lines via [`crate::theme::sanitize_for_font_atlas`]
+//! before layout, and implements a custom cross-row mouse selection state machine backed by
+//! [`TerminalBuffer::extract_selection`].
+
+use std::borrow::Cow;
+
+use baudcraft_core::{
+    Direction, DisplayMode, TerminalBuffer, TerminalLine, TextCursor, TransportState,
+    format_timestamp_prefix,
+};
+use egui::text::CCursor;
+use egui::{FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+
+use crate::theme;
+
+const TERMINAL_FONT_SIZE: f32 = 13.0;
+const GUTTER_WIDTH: f32 = 4.0;
+const GUTTER_GAP: f32 = 6.0;
+
+/// Actions emitted by the terminal panel that need controller-level handling or status feedback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalAction {
+    ClearBuffer,
+    CopiedToClipboard { char_count: usize },
+}
+
+/// Custom cross-row mouse selection state machine keyed by stable `TerminalLine::id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: Option<TextCursor>,
+    pub head: Option<TextCursor>,
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    pub fn clear(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.dragging = false;
+    }
+
+    /// Returns the ordered `(start, end)` selection bounds if a non-empty span is selected.
+    #[must_use]
+    pub fn ordered(&self) -> Option<(TextCursor, TextCursor)> {
+        let anchor = self.anchor?;
+        let head = self.head?;
+        if anchor == head {
+            return None;
+        }
+        if head < anchor {
+            Some((head, anchor))
+        } else {
+            Some((anchor, head))
+        }
+    }
+
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.ordered().is_some()
+    }
+}
+
+/// Persistent UI state for the terminal panel.
+#[derive(Debug, Clone)]
+pub struct TerminalPanelState {
+    pub display_mode: DisplayMode,
+    pub show_timestamp: bool,
+    pub auto_scroll: bool,
+    pub filter_input: String,
+    pub selection: TerminalSelection,
+}
+
+impl Default for TerminalPanelState {
+    fn default() -> Self {
+        Self {
+            display_mode: DisplayMode::Ascii,
+            show_timestamp: true,
+            auto_scroll: true,
+            filter_input: String::new(),
+            selection: TerminalSelection::default(),
+        }
+    }
+}
+
+/// Maps a vertical pointer coordinate `pointer_y` to a clamped visible row index in `0..total_rows`.
+///
+/// Returns `None` if `total_rows == 0`, `row_stride <= 0.0`, or inputs are non-finite.
+#[must_use]
+pub fn pointer_to_row_index(
+    pointer_y: f32,
+    list_top_y: f32,
+    row_stride: f32,
+    total_rows: usize,
+) -> Option<usize> {
+    if total_rows == 0 || !row_stride.is_finite() || row_stride <= 0.0 || !pointer_y.is_finite() {
+        return None;
+    }
+    let rel_y = pointer_y - list_top_y;
+    if rel_y <= 0.0 {
+        return Some(0);
+    }
+    let raw_idx = (rel_y / row_stride).floor() as usize;
+    Some(raw_idx.min(total_rows - 1))
+}
+
+/// Maps a horizontal pointer coordinate `pointer_x` to a character column clamped to
+/// `0..=line_char_len` using monospace cell width `char_width`.
+#[must_use]
+pub fn pointer_x_to_char_col(
+    pointer_x: f32,
+    text_left_x: f32,
+    char_width: f32,
+    line_char_len: usize,
+) -> usize {
+    if line_char_len == 0 || !char_width.is_finite() || char_width <= 0.0 || !pointer_x.is_finite()
+    {
+        return 0;
+    }
+    let rel_x = pointer_x - text_left_x;
+    if rel_x <= 0.0 {
+        return 0;
+    }
+    let col = (rel_x / char_width).round() as usize;
+    col.min(line_char_len)
+}
+
+/// Computes the highlighted `(start_col, end_col)` character column span on `line_id` for a
+/// selection between `anchor` and `head`, clamped to `line_char_len`.
+///
+/// Returns `None` if `line_id` is outside the selection or the resulting span on this line is empty.
+#[must_use]
+pub fn selection_col_range_for_line(
+    anchor: TextCursor,
+    head: TextCursor,
+    line_id: u64,
+    line_char_len: usize,
+) -> Option<(usize, usize)> {
+    let (start, end) = if head < anchor {
+        (head, anchor)
+    } else {
+        (anchor, head)
+    };
+
+    if start == end || line_id < start.line_id || line_id > end.line_id {
+        return None;
+    }
+
+    let col_start = if line_id == start.line_id {
+        start.char_col.min(line_char_len)
+    } else {
+        0
+    };
+    let col_end = if line_id == end.line_id {
+        end.char_col.min(line_char_len)
+    } else {
+        line_char_len
+    };
+
+    if col_start < col_end {
+        Some((col_start, col_end))
+    } else {
+        None
+    }
+}
+
+/// Formats a single [`TerminalLine`] for display, applying [`theme::sanitize_for_font_atlas`]
+/// in ASCII mode while preserving 1:1 `char` index correspondence with [`TerminalBuffer::extract_selection`].
+fn format_sanitized_display_line(
+    line: &TerminalLine,
+    mode: DisplayMode,
+    show_timestamp: bool,
+) -> Cow<'_, str> {
+    match mode {
+        DisplayMode::Ascii => {
+            let safe_ascii = theme::sanitize_for_font_atlas(line.as_ascii_text());
+            if !show_timestamp {
+                safe_ascii
+            } else {
+                let mut out = format_timestamp_prefix(line.timestamp_ns);
+                out.push_str(&safe_ascii);
+                Cow::Owned(out)
+            }
+        }
+        DisplayMode::Hex => {
+            let hex = line.format_hex();
+            if !show_timestamp {
+                Cow::Owned(hex)
+            } else {
+                let mut out = format_timestamp_prefix(line.timestamp_ns);
+                out.push_str(&hex);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
+
+fn line_at_visible_row<'a>(
+    buffer: &'a TerminalBuffer,
+    filtered_indices: Option<&[usize]>,
+    visible_row: usize,
+) -> Option<&'a TerminalLine> {
+    match filtered_indices {
+        Some(indices) => {
+            let actual_idx = *indices.get(visible_row)?;
+            buffer.lines().get(actual_idx)
+        }
+        None => buffer.lines().get(visible_row),
+    }
+}
+
+/// Renders the virtualized terminal panel and returns any emitted [`TerminalAction`]s.
+pub fn render_terminal_panel(
+    ui: &mut egui::Ui,
+    state: &mut TerminalPanelState,
+    buffer: &mut TerminalBuffer,
+    transport_state: &TransportState,
+    available_port_count: usize,
+) -> Vec<TerminalAction> {
+    let mut actions = Vec::new();
+    let ctx = ui.ctx().clone();
+
+    // Controls header bar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
+
+        // ASCII / Hex display toggle
+        if ui
+            .selectable_label(state.display_mode == DisplayMode::Ascii, "ASCII")
+            .on_hover_text("以 UTF-8 文本模式显示（已启用 FontAtlas 乱码熔断保护）")
+            .clicked()
+            && state.display_mode != DisplayMode::Ascii
+        {
+            state.display_mode = DisplayMode::Ascii;
+            state.selection.clear();
+        }
+        if ui
+            .selectable_label(state.display_mode == DisplayMode::Hex, "HEX")
+            .on_hover_text("以十六进制等宽列显示原始字节")
+            .clicked()
+            && state.display_mode != DisplayMode::Hex
+        {
+            state.display_mode = DisplayMode::Hex;
+            state.selection.clear();
+        }
+
+        ui.separator();
+
+        if ui.checkbox(&mut state.show_timestamp, "时间戳").changed() {
+            state.selection.clear();
+        }
+        ui.checkbox(&mut state.auto_scroll, "自动滚屏");
+
+        ui.separator();
+
+        // Incremental keyword filter
+        ui.label(RichText::new("过滤").color(theme::TEXT_MUTED));
+        let filter_resp = ui.add(
+            egui::TextEdit::singleline(&mut state.filter_input)
+                .desired_width(170.0)
+                .hint_text("关键字增量过滤..."),
+        );
+        if filter_resp.changed() {
+            buffer.set_filter(&state.filter_input);
+            state.selection.clear();
+        }
+        if !state.filter_input.is_empty() {
+            if ui.small_button("×").on_hover_text("清除过滤条件").clicked() {
+                state.filter_input.clear();
+                buffer.set_filter("");
+                state.selection.clear();
+            }
+            let matched = buffer.filtered_line_indices().len();
+            let total = buffer.lines().len();
+            ui.label(
+                RichText::new(format!("{matched}/{total}"))
+                    .monospace()
+                    .color(theme::ACCENT_CYAN),
+            );
+        }
+
+        ui.separator();
+
+        let has_sel = state.selection.has_selection();
+        if ui
+            .add_enabled(has_sel, egui::Button::new("复制选中"))
+            .on_hover_text("复制选中的跨行文本 (Ctrl+C)")
+            .clicked()
+            && let Some(action) = copy_active_selection(&ctx, state, buffer)
+        {
+            actions.push(action);
+        }
+
+        if ui
+            .button("清屏")
+            .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)")
+            .clicked()
+        {
+            state.selection.clear();
+            actions.push(TerminalAction::ClearBuffer);
+        }
+    });
+
+    ui.separator();
+
+    // Keyboard Copy shortcut strictly guarded by `!ctx.egui_wants_keyboard_input()`
+    if !ctx.egui_wants_keyboard_input() && state.selection.has_selection() {
+        let copy_triggered = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                || (i.modifiers.command && i.key_pressed(egui::Key::C))
+        });
+        if copy_triggered && let Some(action) = copy_active_selection(&ctx, state, buffer) {
+            actions.push(action);
+        }
+    }
+
+    // Main terminal surface container
+    egui::Frame::new()
+        .fill(theme::BG_BASE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
+        .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8))
+        .show(ui, |ui| {
+            let filtered_vec = if buffer.filter().is_empty() {
+                None
+            } else {
+                Some(buffer.filtered_line_indices())
+            };
+            let total_rows = filtered_vec
+                .as_ref()
+                .map_or_else(|| buffer.lines().len(), Vec::len);
+
+            if total_rows == 0 {
+                render_empty_or_state_placeholder(
+                    ui,
+                    buffer,
+                    transport_state,
+                    available_port_count,
+                );
+                return;
+            }
+
+            let font_id = FontId::monospace(TERMINAL_FONT_SIZE);
+            let (row_height, mono_char_width) = ui.fonts_mut(|fonts| {
+                let h = fonts.row_height(&font_id).max(16.0);
+                let w = fonts.glyph_width(&font_id, '0').max(7.0);
+                (h, w)
+            });
+
+            let viewport_rect = ui.available_rect_before_wrap();
+            let text_left_x = viewport_rect.left() + GUTTER_WIDTH + GUTTER_GAP;
+
+            // Set compact vertical row spacing BEFORE `show_rows` so `ScrollArea`'s virtual row
+            // stride calculation matches the inner row allocation 1:1.
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let row_stride = row_height + ui.spacing().item_spacing.y;
+
+            // Render virtual list via ScrollArea::show_rows (zero off-screen layout cost)
+            let scroll_output = egui::ScrollArea::vertical()
+                .id_salt("baudcraft_terminal_virtual_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(state.auto_scroll && !state.selection.dragging)
+                .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    let first_row_top_y = ui.cursor().top();
+                    let list_top_y = first_row_top_y - (row_range.start as f32) * row_stride;
+
+                    let mut visible_galleys: Vec<(usize, u64, std::sync::Arc<egui::Galley>, f32)> =
+                        Vec::with_capacity(row_range.len());
+
+                    for visible_row in row_range.clone() {
+                        let Some(line) =
+                            line_at_visible_row(buffer, filtered_vec.as_deref(), visible_row)
+                        else {
+                            continue;
+                        };
+
+                        let row_width = ui.available_width().max(1.0);
+                        let (row_rect, _row_resp) = ui.allocate_exact_size(
+                            Vec2::new(row_width, row_height),
+                            Sense::click_and_drag(),
+                        );
+
+                        let display_text = format_sanitized_display_line(
+                            line,
+                            state.display_mode,
+                            state.show_timestamp,
+                        );
+                        let text_color = match line.direction {
+                            Direction::Rx => theme::TEXT_PRIMARY,
+                            Direction::Tx => theme::TX_AMBER,
+                        };
+                        let gutter_color = match line.direction {
+                            Direction::Rx => theme::RX_GREEN,
+                            Direction::Tx => theme::TX_AMBER,
+                        };
+
+                        let galley = ui.fonts_mut(|fonts| {
+                            fonts.layout_no_wrap(
+                                display_text.into_owned(),
+                                font_id.clone(),
+                                text_color,
+                            )
+                        });
+
+                        let line_text_left = row_rect.left() + GUTTER_WIDTH + GUTTER_GAP;
+                        let painter = ui.painter();
+
+                        // Direction indicator bar on the left gutter (does not shift char_col)
+                        let gutter_rect = Rect::from_min_max(
+                            Pos2::new(row_rect.left(), row_rect.top() + 2.0),
+                            Pos2::new(row_rect.left() + GUTTER_WIDTH, row_rect.bottom() - 2.0),
+                        );
+                        painter.rect_filled(gutter_rect, 1.0, gutter_color);
+
+                        // Highlight selected character span if this line falls within selection
+                        if let (Some(anchor), Some(head)) =
+                            (state.selection.anchor, state.selection.head)
+                        {
+                            let line_char_len = galley.text().chars().count();
+                            if let Some((start_col, end_col)) =
+                                selection_col_range_for_line(anchor, head, line.id, line_char_len)
+                            {
+                                let start_x = line_text_left
+                                    + galley.pos_from_cursor(CCursor::new(start_col)).min.x;
+                                let end_x = line_text_left
+                                    + galley.pos_from_cursor(CCursor::new(end_col)).min.x;
+                                let sel_rect = Rect::from_min_max(
+                                    Pos2::new(start_x, row_rect.top()),
+                                    Pos2::new(end_x.max(start_x + 2.0), row_rect.bottom()),
+                                );
+                                painter.rect_filled(sel_rect, 2.0, theme::SELECTION_BG);
+                            }
+                        }
+
+                        painter.galley(
+                            Pos2::new(line_text_left, row_rect.top()),
+                            std::sync::Arc::clone(&galley),
+                            text_color,
+                        );
+
+                        visible_galleys.push((visible_row, line.id, galley, line_text_left));
+                    }
+
+                    (list_top_y, row_stride, visible_galleys)
+                });
+
+            let (list_top_y, row_stride, visible_galleys) = scroll_output.inner;
+            let content_viewport = scroll_output.inner_rect;
+
+            // Update custom cross-row mouse selection state machine
+            let (primary_pressed, primary_down, interact_pos) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                )
+            });
+
+            if let Some(pos) = interact_pos {
+                let hit_cursor = || -> Option<TextCursor> {
+                    let row_idx = pointer_to_row_index(pos.y, list_top_y, row_stride, total_rows)?;
+                    if let Some((_, line_id, galley, line_text_left)) =
+                        visible_galleys.iter().find(|(r, _, _, _)| *r == row_idx)
+                    {
+                        let local_x = (pos.x - *line_text_left).max(0.0);
+                        let char_col: usize = galley
+                            .cursor_from_pos(Vec2::new(local_x, row_height * 0.5))
+                            .index
+                            .into();
+                        Some(TextCursor {
+                            line_id: *line_id,
+                            char_col,
+                        })
+                    } else {
+                        let line = line_at_visible_row(buffer, filtered_vec.as_deref(), row_idx)?;
+                        let text = format_sanitized_display_line(
+                            line,
+                            state.display_mode,
+                            state.show_timestamp,
+                        );
+                        let char_len = text.chars().count();
+                        let char_col =
+                            pointer_x_to_char_col(pos.x, text_left_x, mono_char_width, char_len);
+                        Some(TextCursor {
+                            line_id: line.id,
+                            char_col,
+                        })
+                    }
+                };
+
+                if primary_pressed && content_viewport.contains(pos) {
+                    if let Some(cursor) = hit_cursor() {
+                        state.selection.anchor = Some(cursor);
+                        state.selection.head = Some(cursor);
+                        state.selection.dragging = true;
+                        // Release text input focus so Ctrl+C works immediately after dragging
+                        ctx.memory_mut(|m| {
+                            if let Some(focused) = m.focused() {
+                                m.surrender_focus(focused);
+                            }
+                        });
+                    }
+                } else if state.selection.dragging && primary_down {
+                    if let Some(cursor) = hit_cursor() {
+                        state.selection.head = Some(cursor);
+                    }
+                } else if !primary_down {
+                    state.selection.dragging = false;
+                }
+            } else if !primary_down {
+                state.selection.dragging = false;
+            }
+        });
+
+    actions
+}
+
+fn copy_active_selection(
+    ctx: &egui::Context,
+    state: &TerminalPanelState,
+    buffer: &TerminalBuffer,
+) -> Option<TerminalAction> {
+    let (start, end) = state.selection.ordered()?;
+    let extracted = buffer.extract_selection(start, end, state.display_mode, state.show_timestamp);
+    if extracted.is_empty() {
+        return None;
+    }
+    let char_count = extracted.chars().count();
+    ctx.copy_text(extracted);
+    Some(TerminalAction::CopiedToClipboard { char_count })
+}
+
+fn render_empty_or_state_placeholder(
+    ui: &mut egui::Ui,
+    buffer: &TerminalBuffer,
+    transport_state: &TransportState,
+    available_port_count: usize,
+) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            if !buffer.filter().is_empty() && !buffer.lines().is_empty() {
+                ui.label(
+                    RichText::new(format!("没有匹配关键字 \"{}\" 的日志行", buffer.filter()))
+                        .color(theme::TEXT_MUTED),
+                );
+                return;
+            }
+
+            match transport_state {
+                TransportState::Connecting => {
+                    ui.label(
+                        RichText::new("正在打开串口并启动后台全双工 I/O 线程...")
+                            .strong()
+                            .color(theme::TX_AMBER),
+                    );
+                }
+                TransportState::Connected => {
+                    ui.label(
+                        RichText::new("串口已连接 — 等待接收数据...")
+                            .color(theme::RX_GREEN),
+                    );
+                }
+                TransportState::Error(err) => {
+                    ui.label(
+                        RichText::new("串口通信异常")
+                            .strong()
+                            .color(theme::ALERT_RED),
+                    );
+                    ui.add_space(theme::GRID_UNIT * 0.5);
+                    ui.label(RichText::new(err.to_string()).color(theme::TEXT_MUTED));
+                }
+                TransportState::Disconnected => {
+                    if available_port_count == 0 {
+                        ui.label(
+                            RichText::new("未检测到可用串口设备")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(theme::GRID_UNIT * 0.5);
+                        ui.label(
+                            RichText::new(
+                                "请插入 USB 转串口适配器 (CH340 / CP2102 / FT232) 后点击顶部「刷新」",
+                            )
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "已发现 {available_port_count} 个串口设备 — 请在顶部选择参数并点击「打开串口」"
+                            ))
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use baudcraft_core::RawChunk;
+
+    use super::*;
+
+    #[test]
+    fn test_pointer_to_row_index_mapping_and_clamping() {
+        assert_eq!(pointer_to_row_index(100.0, 50.0, 20.0, 0), None);
+        assert_eq!(pointer_to_row_index(100.0, 50.0, 0.0, 10), None);
+        assert_eq!(pointer_to_row_index(100.0, 50.0, -5.0, 10), None);
+        assert_eq!(pointer_to_row_index(f32::NAN, 50.0, 20.0, 10), None);
+
+        // Above list top clamps to row 0
+        assert_eq!(pointer_to_row_index(10.0, 50.0, 20.0, 5), Some(0));
+        // Inside rows
+        assert_eq!(pointer_to_row_index(50.0, 50.0, 20.0, 5), Some(0));
+        assert_eq!(pointer_to_row_index(75.0, 50.0, 20.0, 5), Some(1));
+        assert_eq!(pointer_to_row_index(130.0, 50.0, 20.0, 5), Some(4));
+        // Below list bottom clamps to last row
+        assert_eq!(pointer_to_row_index(999.0, 50.0, 20.0, 5), Some(4));
+    }
+
+    #[test]
+    fn test_pointer_x_to_char_col_clamping_and_edge_cases() {
+        assert_eq!(pointer_x_to_char_col(50.0, 20.0, 8.0, 0), 0);
+        assert_eq!(pointer_x_to_char_col(50.0, 20.0, 0.0, 10), 0);
+        assert_eq!(pointer_x_to_char_col(10.0, 20.0, 8.0, 10), 0);
+        assert_eq!(pointer_x_to_char_col(20.0, 20.0, 8.0, 10), 0);
+        assert_eq!(pointer_x_to_char_col(28.0, 20.0, 8.0, 10), 1);
+        assert_eq!(pointer_x_to_char_col(44.0, 20.0, 8.0, 10), 3);
+        assert_eq!(pointer_x_to_char_col(500.0, 20.0, 8.0, 10), 10);
+    }
+
+    #[test]
+    fn test_selection_col_range_forward_reverse_and_cross_row_extract() {
+        let mut buf = TerminalBuffer::new(100, 1024 * 1024);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"ALPHA\nBETA_LINE\nGAMMA\n".to_vec(),
+        });
+
+        // Reverse drag from line 2 col 3 up to line 0 col 2
+        let anchor = TextCursor {
+            line_id: 2,
+            char_col: 3,
+        };
+        let head = TextCursor {
+            line_id: 0,
+            char_col: 2,
+        };
+
+        assert_eq!(
+            selection_col_range_for_line(anchor, head, 0, 5),
+            Some((2, 5))
+        );
+        assert_eq!(
+            selection_col_range_for_line(anchor, head, 1, 9),
+            Some((0, 9))
+        );
+        assert_eq!(
+            selection_col_range_for_line(anchor, head, 2, 5),
+            Some((0, 3))
+        );
+        assert_eq!(selection_col_range_for_line(anchor, head, 3, 5), None);
+
+        let mut sel = TerminalSelection {
+            anchor: Some(anchor),
+            head: Some(head),
+            dragging: false,
+        };
+        let (start, end) = sel.ordered().expect("non-empty selection");
+        assert_eq!(
+            buf.extract_selection(start, end, DisplayMode::Ascii, false),
+            "PHA\nBETA_LINE\nGAM"
+        );
+
+        sel.clear();
+        assert!(!sel.has_selection());
+    }
+
+    #[test]
+    fn test_sanitized_display_preserves_char_length_for_selection_alignment() {
+        let mut buf = TerminalBuffer::new(10, 4096);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: "A\u{E001}B测试\n".as_bytes().to_vec(),
+        });
+        let line = &buf.lines()[0];
+        let rendered = format_sanitized_display_line(line, DisplayMode::Ascii, false);
+        assert_eq!(rendered.as_ref(), "A·B测试");
+        assert_eq!(
+            rendered.chars().count(),
+            line.as_ascii_text().chars().count()
+        );
+    }
+}

@@ -1,0 +1,704 @@
+//! Top serial configuration toolbar: port discovery, VID:PID reconnect matching,
+//! preset + custom baud rate validation, framing parameters, and live DTR/RTS control.
+
+use baudcraft_core::{
+    DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, SerialConfig, StopBitsMode,
+    TransportState,
+};
+use egui::{Color32, RichText, Stroke, Vec2};
+
+use crate::theme;
+
+/// User-triggered actions emitted by the top toolbar for the application controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolbarAction {
+    RefreshPorts,
+    Connect,
+    Disconnect,
+    SetDtr(bool),
+    SetRts(bool),
+    ApplyBaudRate(u32),
+    ResetLayout,
+}
+
+/// Persistent UI state for the top serial configuration bar.
+#[derive(Debug, Clone)]
+pub struct ToolbarState {
+    pub ports: Vec<PortInfo>,
+    pub last_connected_identity: Option<PortInfo>,
+    pub baud_input: String,
+    pub baud_error: Option<String>,
+    pub dtr_active: bool,
+    pub rts_active: bool,
+}
+
+impl Default for ToolbarState {
+    fn default() -> Self {
+        let default_cfg = SerialConfig::default();
+        Self {
+            ports: Vec::new(),
+            last_connected_identity: None,
+            baud_input: default_cfg.baud_rate.to_string(),
+            baud_error: None,
+            dtr_active: default_cfg.initial_dtr,
+            rts_active: default_cfg.initial_rts,
+        }
+    }
+}
+
+impl ToolbarState {
+    /// Synchronizes `baud_input` and clears any validation error from a validated baud rate.
+    pub fn sync_baud_from_config(&mut self, baud_rate: u32) {
+        self.baud_input = baud_rate.to_string();
+        self.baud_error = None;
+    }
+
+    /// Re-validates `baud_input` and updates `config.baud_rate` when valid (and disconnected).
+    pub fn validate_baud_input(&mut self) -> Result<u32, String> {
+        match parse_custom_baud_rate(&self.baud_input) {
+            Ok(rate) => {
+                self.baud_error = None;
+                Ok(rate)
+            }
+            Err(err) => {
+                self.baud_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Updates the discovered port list, automatically re-matching a previously connected
+    /// adapter by `VID:PID` / serial number / description if its `COMx` number changed.
+    pub fn apply_discovered_ports(
+        &mut self,
+        ports: Vec<PortInfo>,
+        config: &mut SerialConfig,
+    ) -> Option<String> {
+        self.ports = ports;
+
+        // If the currently selected port still exists, keep it selected.
+        if !config.port_name.is_empty()
+            && self.ports.iter().any(|p| p.port_name == config.port_name)
+        {
+            return None;
+        }
+
+        // Otherwise try to re-identify the previously connected device (e.g. after USB replug).
+        if let Some(ref target) = self.last_connected_identity
+            && let Some(matched) = match_reconnect_port(target, &self.ports)
+        {
+            let previous_name = config.port_name.clone();
+            config.port_name = matched.port_name.clone();
+            if !previous_name.is_empty() && previous_name != matched.port_name {
+                return Some(format!(
+                    "已按设备标识自动匹配重连端口: {} -> {}",
+                    previous_name, matched.port_name
+                ));
+            }
+            return None;
+        }
+
+        // Fall back to the first enumerated port if available, else clear stale selection.
+        if let Some(first) = self.ports.first() {
+            config.port_name = first.port_name.clone();
+        } else {
+            config.port_name.clear();
+        }
+        None
+    }
+
+    /// Records the hardware identity of the port currently selected in `config` before connecting.
+    pub fn capture_identity_for_port(&mut self, port_name: &str) {
+        if let Some(found) = self.ports.iter().find(|p| p.port_name == port_name) {
+            self.last_connected_identity = Some(found.clone());
+        } else if !port_name.trim().is_empty() {
+            self.last_connected_identity = Some(PortInfo {
+                port_name: port_name.trim().to_string(),
+                description: String::new(),
+                vid_pid: None,
+                serial_number: None,
+            });
+        }
+    }
+}
+
+/// Validates a user-entered custom baud rate string without mutating the caller's buffer.
+///
+/// Rejects empty strings, non-ASCII-digit characters, integer overflow, and zero (`<= 0`).
+pub fn parse_custom_baud_rate(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("波特率不能为空，请输入正整数 (如 115200)".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("波特率必须大于 0，不能为负数".to_string());
+    }
+    match trimmed.parse::<u32>() {
+        Ok(0) => Err("波特率必须大于 0 bps".to_string()),
+        Ok(rate) => Ok(rate),
+        Err(_) => Err(format!(
+            "无效波特率 \"{trimmed}\"：请输入 1..={} 范围内的整数",
+            u32::MAX
+        )),
+    }
+}
+
+/// Formats a human-readable dropdown label combining port name, device description, and `VID:PID`.
+#[must_use]
+pub fn format_port_label(port: &PortInfo) -> String {
+    match port.vid_pid {
+        Some((vid, pid)) => {
+            if port.description.is_empty() {
+                format!("{} ({:04X}:{:04X})", port.port_name, vid, pid)
+            } else {
+                format!(
+                    "{} — {} ({:04X}:{:04X})",
+                    port.port_name, port.description, vid, pid
+                )
+            }
+        }
+        None => {
+            if port.description.is_empty() {
+                port.port_name.clone()
+            } else {
+                format!("{} — {}", port.port_name, port.description)
+            }
+        }
+    }
+}
+
+/// Matches a previously connected port against a freshly enumerated list of ports after
+/// hot-plug disconnect/reconnect, tracking USB adapters even if Windows reassigns `COMx`.
+///
+/// Priority order:
+/// 1. Same `vid_pid` + same non-empty `serial_number` (unique hardware identity).
+/// 2. Same `port_name` + same `vid_pid` (same physical port & adapter when serial number is absent).
+/// 3. Unique candidate with matching `vid_pid` (adapter moved to a new `COMx` number).
+/// 4. Multiple candidates sharing `vid_pid`: unique exact `description` match.
+/// 5. Exact `port_name` match (for PCI/Bluetooth/virtual ports without `vid_pid`).
+/// 6. Unique non-empty `description` match when `vid_pid` is absent.
+#[must_use]
+pub fn match_reconnect_port<'a>(
+    target: &PortInfo,
+    candidates: &'a [PortInfo],
+) -> Option<&'a PortInfo> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(target_vp) = target.vid_pid {
+        // 1. Exact VID:PID + Serial Number match
+        if let Some(ref target_sn) = target.serial_number
+            && !target_sn.is_empty()
+            && let Some(found) = candidates.iter().find(|c| {
+                c.vid_pid == Some(target_vp) && c.serial_number.as_deref() == Some(target_sn)
+            })
+        {
+            return Some(found);
+        }
+
+        // 2. Exact COM port name + VID:PID match
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| c.port_name == target.port_name && c.vid_pid == Some(target_vp))
+        {
+            return Some(found);
+        }
+
+        // 3. Unique VID:PID match across all candidates (handles changed COMx after replug)
+        let vp_matches: Vec<&PortInfo> = candidates
+            .iter()
+            .filter(|c| c.vid_pid == Some(target_vp))
+            .collect();
+        if vp_matches.len() == 1 {
+            return Some(vp_matches[0]);
+        }
+
+        // 4. Disambiguate multiple same-VID:PID adapters by unique description
+        if vp_matches.len() > 1 && !target.description.is_empty() {
+            let desc_matches: Vec<&PortInfo> = vp_matches
+                .into_iter()
+                .filter(|c| c.description == target.description)
+                .collect();
+            if desc_matches.len() == 1 {
+                return Some(desc_matches[0]);
+            }
+        }
+    }
+
+    // 5. Exact port name fallback
+    if !target.port_name.is_empty()
+        && let Some(found) = candidates.iter().find(|c| c.port_name == target.port_name)
+    {
+        return Some(found);
+    }
+
+    // 6. Unique description fallback when no VID:PID was known
+    if target.vid_pid.is_none() && !target.description.is_empty() {
+        let desc_matches: Vec<&PortInfo> = candidates
+            .iter()
+            .filter(|c| c.description == target.description)
+            .collect();
+        if desc_matches.len() == 1 {
+            return Some(desc_matches[0]);
+        }
+    }
+
+    None
+}
+
+fn data_bits_label(bits: DataBits) -> &'static str {
+    match bits {
+        DataBits::Five => "5",
+        DataBits::Six => "6",
+        DataBits::Seven => "7",
+        DataBits::Eight => "8",
+    }
+}
+
+fn parity_label(parity: ParityMode) -> &'static str {
+    match parity {
+        ParityMode::None => "None",
+        ParityMode::Odd => "Odd",
+        ParityMode::Even => "Even",
+    }
+}
+
+fn stop_bits_label(stop: StopBitsMode) -> &'static str {
+    match stop {
+        StopBitsMode::One => "1",
+        StopBitsMode::Two => "2",
+    }
+}
+
+fn flow_control_label(flow: FlowControlMode) -> &'static str {
+    match flow {
+        FlowControlMode::None => "无流控",
+        FlowControlMode::HardwareRtsCts => "硬件 RTS/CTS",
+        FlowControlMode::SoftwareXonXoff => "软件 XON/XOFF",
+    }
+}
+
+/// Renders the top serial parameter & control bar and collects any emitted [`ToolbarAction`]s.
+pub fn render_toolbar(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    config: &mut SerialConfig,
+    transport_state: &TransportState,
+) -> Vec<ToolbarAction> {
+    let mut actions = Vec::new();
+    let is_connected = matches!(transport_state, TransportState::Connected);
+    let is_connecting = matches!(transport_state, TransportState::Connecting);
+    let params_editable = !is_connected && !is_connecting;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.75);
+
+        // Brand badge
+        ui.label(
+            RichText::new("BaudCraft")
+                .strong()
+                .color(theme::ACCENT_CYAN),
+        );
+        ui.separator();
+
+        // Port selector
+        ui.label(RichText::new("端口").color(theme::TEXT_MUTED));
+        let selected_label = state
+            .ports
+            .iter()
+            .find(|p| p.port_name == config.port_name)
+            .map(format_port_label)
+            .unwrap_or_else(|| {
+                if config.port_name.is_empty() {
+                    "无可用串口".to_string()
+                } else {
+                    config.port_name.clone()
+                }
+            });
+
+        ui.add_enabled_ui(params_editable, |ui| {
+            egui::ComboBox::from_id_salt("toolbar_port_combo")
+                .selected_text(selected_label)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    if state.ports.is_empty() {
+                        ui.label(
+                            RichText::new("未检测到串口设备，请点击「刷新」")
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        for port in &state.ports {
+                            let label = format_port_label(port);
+                            if ui
+                                .selectable_value(
+                                    &mut config.port_name,
+                                    port.port_name.clone(),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                state.last_connected_identity = Some(port.clone());
+                            }
+                        }
+                    }
+                });
+        });
+
+        let refresh_btn = ui
+            .add_enabled(!is_connecting, egui::Button::new("刷新"))
+            .on_hover_text("重新扫描系统串口列表 (F5)");
+        if refresh_btn.clicked() {
+            actions.push(ToolbarAction::RefreshPorts);
+        }
+
+        ui.separator();
+
+        // Baud rate preset selector + custom numeric input
+        ui.label(RichText::new("波特率").color(theme::TEXT_MUTED));
+        let preset_text = if PRESET_BAUD_RATES.contains(&config.baud_rate) {
+            config.baud_rate.to_string()
+        } else {
+            "自定义".to_string()
+        };
+
+        ui.add_enabled_ui(!is_connecting, |ui| {
+            egui::ComboBox::from_id_salt("toolbar_baud_preset")
+                .selected_text(preset_text)
+                .width(92.0)
+                .show_ui(ui, |ui| {
+                    for &rate in PRESET_BAUD_RATES {
+                        let selected = config.baud_rate == rate && state.baud_error.is_none();
+                        if ui.selectable_label(selected, rate.to_string()).clicked() {
+                            state.sync_baud_from_config(rate);
+                            if is_connected {
+                                actions.push(ToolbarAction::ApplyBaudRate(rate));
+                            } else {
+                                config.baud_rate = rate;
+                            }
+                        }
+                    }
+                });
+        });
+
+        let parsed_baud = parse_custom_baud_rate(&state.baud_input);
+        state.baud_error = parsed_baud.as_ref().err().cloned();
+        let baud_stroke = if state.baud_error.is_some() {
+            Stroke::new(1.5, theme::ALERT_RED)
+        } else {
+            Stroke::new(1.0, theme::BORDER)
+        };
+
+        let baud_edit_resp = egui::Frame::new()
+            .fill(theme::BG_BASE)
+            .stroke(baud_stroke)
+            .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
+            .inner_margin(egui::Margin::symmetric(4, 1))
+            .show(ui, |ui| {
+                ui.add_enabled(
+                    !is_connecting,
+                    egui::TextEdit::singleline(&mut state.baud_input)
+                        .desired_width(84.0)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("自定义 bps"),
+                )
+            })
+            .inner;
+
+        if let Some(ref err) = state.baud_error {
+            baud_edit_resp.clone().on_hover_text(err);
+        } else if let Ok(valid_rate) = parsed_baud {
+            if !is_connected {
+                config.baud_rate = valid_rate;
+            } else if baud_edit_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && valid_rate != config.baud_rate
+            {
+                actions.push(ToolbarAction::ApplyBaudRate(valid_rate));
+            }
+        }
+
+        if is_connected {
+            let can_apply_baud = parsed_baud
+                .as_ref()
+                .ok()
+                .is_some_and(|&r| r != config.baud_rate);
+            if ui
+                .add_enabled(can_apply_baud, egui::Button::new("应用"))
+                .on_hover_text("在线热更新串口波特率")
+                .clicked()
+                && let Ok(rate) = parsed_baud
+            {
+                actions.push(ToolbarAction::ApplyBaudRate(rate));
+            }
+        }
+
+        ui.separator();
+
+        // DataBits / Parity / StopBits / FlowControl (locked while connected or connecting)
+        ui.add_enabled_ui(params_editable, |ui| {
+            egui::ComboBox::from_id_salt("toolbar_databits")
+                .selected_text(format!("{}位", data_bits_label(config.data_bits)))
+                .width(54.0)
+                .show_ui(ui, |ui| {
+                    for bits in [
+                        DataBits::Eight,
+                        DataBits::Seven,
+                        DataBits::Six,
+                        DataBits::Five,
+                    ] {
+                        ui.selectable_value(&mut config.data_bits, bits, data_bits_label(bits));
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("toolbar_parity")
+                .selected_text(parity_label(config.parity))
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
+                        ui.selectable_value(&mut config.parity, parity, parity_label(parity));
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("toolbar_stopbits")
+                .selected_text(format!("{}停", stop_bits_label(config.stop_bits)))
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    for stop in [StopBitsMode::One, StopBitsMode::Two] {
+                        ui.selectable_value(&mut config.stop_bits, stop, stop_bits_label(stop));
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("toolbar_flow")
+                .selected_text(flow_control_label(config.flow_control))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for flow in [
+                        FlowControlMode::None,
+                        FlowControlMode::HardwareRtsCts,
+                        FlowControlMode::SoftwareXonXoff,
+                    ] {
+                        ui.selectable_value(
+                            &mut config.flow_control,
+                            flow,
+                            flow_control_label(flow),
+                        );
+                    }
+                });
+        });
+
+        ui.separator();
+
+        // DTR / RTS controls (configure initial level when disconnected; live toggle when connected)
+        let mut dtr_val = if is_connected {
+            state.dtr_active
+        } else {
+            config.initial_dtr
+        };
+        let dtr_resp = ui
+            .add_enabled(!is_connecting, egui::Checkbox::new(&mut dtr_val, "DTR"))
+            .on_hover_text(if is_connected {
+                "实时控制 DTR 电平"
+            } else {
+                "打开串口时的初始 DTR 电平（防误触发 MCU 复位）"
+            });
+        if dtr_resp.changed() {
+            if is_connected {
+                actions.push(ToolbarAction::SetDtr(dtr_val));
+            } else {
+                config.initial_dtr = dtr_val;
+                state.dtr_active = dtr_val;
+            }
+        }
+
+        let rts_allowed = config.can_manual_toggle_rts() && !is_connecting;
+        let mut rts_val = if is_connected {
+            state.rts_active
+        } else {
+            config.initial_rts
+        };
+        let rts_resp = ui
+            .add_enabled(rts_allowed, egui::Checkbox::new(&mut rts_val, "RTS"))
+            .on_hover_text(if is_connected {
+                "实时控制 RTS 电平"
+            } else {
+                "打开串口时的初始 RTS 电平"
+            })
+            .on_disabled_hover_text(if !config.can_manual_toggle_rts() {
+                "已启用硬件流控 (RTS/CTS)：RTS 引脚由硬件自动接管，禁止手动控制"
+            } else {
+                "连接建立中，暂不可修改 RTS"
+            });
+        if rts_resp.changed() && rts_allowed {
+            if is_connected {
+                actions.push(ToolbarAction::SetRts(rts_val));
+            } else {
+                config.initial_rts = rts_val;
+                state.rts_active = rts_val;
+            }
+        }
+
+        ui.separator();
+
+        // Primary Connect / Disconnect action button
+        if is_connected {
+            let btn = egui::Button::new(RichText::new("断开连接").strong().color(Color32::WHITE))
+                .fill(theme::ALERT_RED);
+            if ui.add(btn).clicked() {
+                actions.push(ToolbarAction::Disconnect);
+            }
+        } else if is_connecting {
+            ui.add_enabled(
+                false,
+                egui::Button::new(RichText::new("连接中...").color(theme::TX_AMBER)),
+            );
+        } else {
+            let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
+            let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
+                theme::BG_BASE
+            } else {
+                theme::TEXT_MUTED
+            }))
+            .fill(if can_connect {
+                theme::ACCENT_CYAN
+            } else {
+                theme::BG_ELEVATED
+            });
+
+            let resp = ui.add_enabled(can_connect, btn).on_disabled_hover_text(
+                if config.port_name.trim().is_empty() {
+                    "请先选择可用串口（若无设备请插入后点击刷新）"
+                } else {
+                    state
+                        .baud_error
+                        .as_deref()
+                        .unwrap_or("请修正波特率后再打开串口")
+                },
+            );
+            if resp.clicked() {
+                actions.push(ToolbarAction::Connect);
+            }
+        }
+
+        if ui
+            .button("重置布局")
+            .on_hover_text("恢复默认停靠布局并收回独立窗口")
+            .clicked()
+        {
+            actions.push(ToolbarAction::ResetLayout);
+        }
+    });
+
+    // Inline error hint row whenever custom baud rate validation fails
+    if let Some(ref err) = state.baud_error {
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("波特率校验失败: {err}")).color(theme::ALERT_RED));
+    }
+
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb_port(name: &str, desc: &str, vid: u16, pid: u16, sn: Option<&str>) -> PortInfo {
+        PortInfo {
+            port_name: name.to_string(),
+            description: desc.to_string(),
+            vid_pid: Some((vid, pid)),
+            serial_number: sn.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn test_parse_custom_baud_rate_validation() {
+        assert_eq!(parse_custom_baud_rate("115200"), Ok(115_200));
+        assert_eq!(parse_custom_baud_rate("  921600 "), Ok(921_600));
+        assert_eq!(parse_custom_baud_rate("250000"), Ok(250_000));
+        assert_eq!(parse_custom_baud_rate("1"), Ok(1));
+
+        assert!(parse_custom_baud_rate("").is_err());
+        assert!(parse_custom_baud_rate("   ").is_err());
+        assert!(parse_custom_baud_rate("0").is_err());
+        assert!(parse_custom_baud_rate("-9600").is_err());
+        assert!(parse_custom_baud_rate("115200abc").is_err());
+        assert!(parse_custom_baud_rate("99999999999999").is_err());
+    }
+
+    #[test]
+    fn test_match_reconnect_port_tracks_reassigned_com_by_vid_pid_and_serial() {
+        let original = usb_port("COM3", "CP2102 USB to UART", 0x10C4, 0xEA60, Some("SN-001"));
+        let candidates = vec![
+            usb_port("COM4", "CP2102 USB to UART", 0x10C4, 0xEA60, Some("SN-002")),
+            usb_port("COM9", "CP2102 USB to UART", 0x10C4, 0xEA60, Some("SN-001")),
+            usb_port("COM3", "CH340", 0x1A86, 0x7523, None),
+        ];
+
+        // Must prioritize exact VID:PID + serial number over stale COM3 occupied by a different chip
+        let matched = match_reconnect_port(&original, &candidates).expect("should match SN-001");
+        assert_eq!(matched.port_name, "COM9");
+    }
+
+    #[test]
+    fn test_match_reconnect_port_unique_vid_pid_without_serial_follows_new_com() {
+        let original = usb_port("COM5", "USB-SERIAL CH340", 0x1A86, 0x7523, None);
+        let candidates = vec![
+            usb_port("COM1", "PCI Serial", 0x0403, 0x6001, Some("FT-1")),
+            usb_port("COM12", "USB-SERIAL CH340", 0x1A86, 0x7523, None),
+        ];
+
+        let matched = match_reconnect_port(&original, &candidates).expect("should follow CH340");
+        assert_eq!(matched.port_name, "COM12");
+    }
+
+    #[test]
+    fn test_match_reconnect_port_ambiguous_vid_pid_uses_description_or_port_name() {
+        let original = usb_port("COM6", "Adapter-B", 0x1A86, 0x7523, None);
+        let candidates = vec![
+            usb_port("COM8", "Adapter-A", 0x1A86, 0x7523, None),
+            usb_port("COM11", "Adapter-B", 0x1A86, 0x7523, None),
+        ];
+
+        let matched =
+            match_reconnect_port(&original, &candidates).expect("should disambiguate by desc");
+        assert_eq!(matched.port_name, "COM11");
+
+        // Fallback for non-USB port without VID:PID
+        let pci = PortInfo {
+            port_name: "COM2".to_string(),
+            description: "PCI Serial Port".to_string(),
+            vid_pid: None,
+            serial_number: None,
+        };
+        let pci_candidates = vec![PortInfo {
+            port_name: "COM2".to_string(),
+            description: "PCI Serial Port".to_string(),
+            vid_pid: None,
+            serial_number: None,
+        }];
+        assert_eq!(
+            match_reconnect_port(&pci, &pci_candidates).map(|p| p.port_name.as_str()),
+            Some("COM2")
+        );
+    }
+
+    #[test]
+    fn test_apply_discovered_ports_updates_selected_port_and_reports_migration() {
+        let mut state = ToolbarState::default();
+        let mut cfg = SerialConfig {
+            port_name: "COM3".to_string(),
+            ..SerialConfig::default()
+        };
+        state.last_connected_identity =
+            Some(usb_port("COM3", "USB-SERIAL CH340", 0x1A86, 0x7523, None));
+
+        let notice = state.apply_discovered_ports(
+            vec![usb_port("COM7", "USB-SERIAL CH340", 0x1A86, 0x7523, None)],
+            &mut cfg,
+        );
+        assert_eq!(cfg.port_name, "COM7");
+        assert!(notice.is_some());
+        assert!(notice.unwrap().contains("COM3 -> COM7"));
+    }
+}

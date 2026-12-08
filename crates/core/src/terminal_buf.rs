@@ -156,6 +156,11 @@ impl TerminalBuffer {
     }
 
     #[must_use]
+    pub fn current_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+
+    #[must_use]
     pub fn base_line_id(&self) -> u64 {
         self.base_line_id
     }
@@ -973,5 +978,33 @@ mod tests {
             true,
         );
         assert_eq!(ts_sel, "[01:02:03.005] CD\n[01:02:03.006] EFGH");
+    }
+
+    #[test]
+    fn test_current_bytes_tracks_push_eviction_and_clear() {
+        let mut buf = TerminalBuffer::new(10, 12);
+        assert_eq!(buf.current_bytes(), 0);
+
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"12345\n67890\n".to_vec(),
+        });
+        assert_eq!(buf.current_bytes(), 10);
+        assert_eq!(buf.lines().len(), 2);
+
+        // Pushing another 5-byte line triggers byte-cap eviction (15 > 12 -> evicts first 5 bytes)
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 0,
+            direction: Direction::Rx,
+            data: b"ABCDE\n".to_vec(),
+        });
+        assert_eq!(buf.current_bytes(), 10);
+        assert_eq!(buf.lines().len(), 2);
+        assert_eq!(buf.lines()[0].as_ascii_text(), "67890");
+        assert_eq!(buf.lines()[1].as_ascii_text(), "ABCDE");
+
+        buf.clear();
+        assert_eq!(buf.current_bytes(), 0);
     }
 }

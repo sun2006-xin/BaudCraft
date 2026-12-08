@@ -419,7 +419,6 @@ name = "baudcraft-app"
 version = "0.1.0"
 dependencies = [
  "baudcraft-core",
- "baudcraft-protocols",
  "baudcraft-transports",
  "eframe",
  "egui",

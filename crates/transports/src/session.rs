@@ -699,6 +699,34 @@ impl SessionEngine {
         self.rx_rx.try_recv().ok()
     }
 
+    /// Returns `true` if at least one RX or TX-echo [`RawChunk`] is queued for UI consumption.
+    #[must_use]
+    pub fn has_pending_rx(&self) -> bool {
+        !self.rx_rx.is_empty()
+    }
+
+    /// Drains queued RX/TX-echo chunks into `on_chunk` within a per-frame time `budget`.
+    ///
+    /// Always processes at least one queued chunk (when available) before checking the deadline so
+    /// even a tight or zero budget guarantees forward progress without starvation. Returns the
+    /// number of drained chunks.
+    pub fn drain_rx_with_budget(
+        &self,
+        budget: Duration,
+        mut on_chunk: impl FnMut(RawChunk),
+    ) -> usize {
+        let start = Instant::now();
+        let mut drained = 0usize;
+        while let Some(chunk) = self.try_recv_rx() {
+            on_chunk(chunk);
+            drained += 1;
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        drained
+    }
+
     /// Non-blockingly pops the next control-plane [`TransportState`] event.
     #[must_use]
     pub fn try_recv_state(&self) -> Option<TransportState> {
