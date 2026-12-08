@@ -1,8 +1,28 @@
 use std::fmt;
 
+/// Lexical validation error returned by [`validate_and_parse_hex`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HexParseError {
-    InvalidChar { index: usize, ch: char },
+    /// Encountered a character that is neither an ASCII hex digit (`0-9`, `a-f`, `A-F`)
+    /// nor an allowed ASCII whitespace separator (`' '`, `'\t'`, `'\r'`, `'\n'`).
+    ///
+    /// # Indexing Contract (`char` index vs. UTF-8 byte offset)
+    /// - `index` is a **0-based Unicode scalar (`char`) index** produced by
+    ///   `input.chars().enumerate()`, **not** a generic UTF-8 byte offset (`char_indices()`).
+    /// - Because every valid character preceding the *first* invalid character is guaranteed
+    ///   to be single-byte ASCII, `index` numerically coincides with the starting UTF-8 byte
+    ///   offset of `ch`. However, callers **must not** treat `index` (or `index + 1`) as an
+    ///   arbitrary UTF-8 byte slice boundary (e.g. `&input[index..index + 1]` will panic when
+    ///   `ch` is a multi-byte character such as CJK text or fullwidth space `\u{3000}`).
+    ///   Always index via `char`-aware iteration (e.g. `input.chars().nth(index)`).
+    InvalidChar {
+        /// 0-based Unicode scalar (`char`) position of the first invalid character.
+        index: usize,
+        /// The offending Unicode scalar value.
+        ch: char,
+    },
+    /// Input contains only valid ASCII hex digits and separators, but the total number of hex
+    /// nibbles is odd and cannot form complete octets.
     OddNibbleCount { count: usize },
 }
 
@@ -39,6 +59,11 @@ const fn is_allowed_ascii_whitespace(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
 
+/// Validates and parses an ASCII hex string into raw bytes without mutating the caller's input.
+///
+/// Only ASCII hex digits (`0-9`, `a-f`, `A-F`) and ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`)
+/// are accepted. On the first disallowed character, returns [`HexParseError::InvalidChar`] where
+/// `index` is the 0-based Unicode `char` index from `input.chars().enumerate()`.
 pub fn validate_and_parse_hex(input: &str) -> Result<Vec<u8>, HexParseError> {
     let mut bytes = Vec::with_capacity(input.len() / 2);
     let mut nibble_count: usize = 0;
@@ -169,5 +194,52 @@ mod tests {
 
         let err = HexParseError::OddNibbleCount { count: 3 };
         assert!(err.to_string().contains('3'));
+    }
+
+    #[test]
+    fn test_hex_invalid_char_index_is_zero_based_char_index_contract() {
+        // Case 1: Leading multi-byte invalid character (3-byte CJK followed by multi-byte + ASCII)
+        let leading_multibyte = "你好AA";
+        let err1 = validate_and_parse_hex(leading_multibyte).unwrap_err();
+        assert_eq!(
+            err1,
+            HexParseError::InvalidChar {
+                index: 0, ch: '你'
+            }
+        );
+        if let HexParseError::InvalidChar { index, ch } = err1 {
+            assert_eq!(leading_multibyte.chars().nth(index), Some(ch));
+            assert_eq!(ch.len_utf8(), 3);
+            // Byte slicing `[index..index + 1]` would violate UTF-8 char boundaries (`!is_char_boundary(1)`)
+            assert!(!leading_multibyte.is_char_boundary(index + 1));
+        }
+
+        // Case 2: Valid ASCII hex + ASCII whitespace prefix followed by 3-byte CJK and 4-byte emoji
+        let ascii_prefix_then_multibyte = "0A\t1B 测🚀55";
+        let err2 = validate_and_parse_hex(ascii_prefix_then_multibyte).unwrap_err();
+        assert_eq!(
+            err2,
+            HexParseError::InvalidChar {
+                index: 6, ch: '测'
+            }
+        );
+        if let HexParseError::InvalidChar { index, ch } = err2 {
+            assert_eq!(ascii_prefix_then_multibyte.chars().nth(index), Some(ch));
+            assert!(!ascii_prefix_then_multibyte.is_char_boundary(index + 1));
+        }
+
+        let ascii_prefix_then_emoji = "AA 🚀 55";
+        let err3 = validate_and_parse_hex(ascii_prefix_then_emoji).unwrap_err();
+        assert_eq!(
+            err3,
+            HexParseError::InvalidChar {
+                index: 3, ch: '🚀'
+            }
+        );
+        if let HexParseError::InvalidChar { index, ch } = err3 {
+            assert_eq!(ascii_prefix_then_emoji.chars().nth(index), Some(ch));
+            assert_eq!(ch.len_utf8(), 4);
+            assert!(!ascii_prefix_then_emoji.is_char_boundary(index + 1));
+        }
     }
 }
