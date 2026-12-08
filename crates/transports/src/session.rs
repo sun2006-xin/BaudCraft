@@ -377,15 +377,23 @@ impl SessionShared {
     }
 
     fn record_rx_bytes(&self, len: u64) {
-        self.rx_bytes.fetch_add(len, Ordering::Relaxed);
-        let mut rate = self.rx_rate.lock().unwrap_or_else(PoisonError::into_inner);
-        rate.record(len);
+        {
+            let mut rate = self.rx_rate.lock().unwrap_or_else(PoisonError::into_inner);
+            rate.record(len);
+        }
+        // Release store publishes prior `log_tx`/`rx_tx`/`notify_repaint`/`rx_rate` updates
+        // to any observer reading `rx_bytes` via `Ordering::Acquire` in `stats()`.
+        self.rx_bytes.fetch_add(len, Ordering::Release);
     }
 
     fn record_tx_bytes(&self, len: u64) {
-        self.tx_bytes.fetch_add(len, Ordering::Relaxed);
-        let mut rate = self.tx_rate.lock().unwrap_or_else(PoisonError::into_inner);
-        rate.record(len);
+        {
+            let mut rate = self.tx_rate.lock().unwrap_or_else(PoisonError::into_inner);
+            rate.record(len);
+        }
+        // Release store publishes prior `log_tx`/`rx_tx`/`notify_repaint`/`tx_rate` updates
+        // to any observer reading `tx_bytes` via `Ordering::Acquire` in `stats()`.
+        self.tx_bytes.fetch_add(len, Ordering::Release);
     }
 
     fn handle_logger_disconnect(&self) {
@@ -722,6 +730,10 @@ impl SessionEngine {
     /// Returns a snapshot of cumulative byte totals, 1-second sliding-window throughput, and drops.
     #[must_use]
     pub fn stats(&self) -> SessionStatsSnapshot {
+        // Acquire-load byte totals before querying rate windows so all prior channel deliveries,
+        // repaint notifications, and rate bucket updates happen-before any observed byte count.
+        let rx_bytes = self.shared.rx_bytes.load(Ordering::Acquire);
+        let tx_bytes = self.shared.tx_bytes.load(Ordering::Acquire);
         let rx_bps = self
             .shared
             .rx_rate
@@ -736,8 +748,8 @@ impl SessionEngine {
             .bytes_per_second();
 
         SessionStatsSnapshot {
-            rx_bytes: self.shared.rx_bytes.load(Ordering::Relaxed),
-            tx_bytes: self.shared.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes,
+            tx_bytes,
             rx_bps,
             tx_bps,
             rx_dropped: self.shared.rx_dropped.load(Ordering::Relaxed),
@@ -1062,8 +1074,6 @@ fn spawn_reader_thread(
                     }
                     Ok(n) => {
                         let data = buf[..n].to_vec();
-                        shared.record_rx_bytes(n as u64);
-
                         let chunk = RawChunk {
                             timestamp_ns: shared.now_timestamp_ns(),
                             direction: Direction::Rx,
@@ -1086,14 +1096,15 @@ fn spawn_reader_thread(
                                         "UI RX channel disconnected unexpectedly".to_string(),
                                     ));
                                 }
+                                shared.record_rx_bytes(n as u64);
                                 break;
                             }
                         }
+
+                        shared.record_rx_bytes(n as u64);
                     }
                     Err(err) => {
-                        if shared.shutting_down.load(Ordering::Acquire) {
-                            shared.emit_clean_disconnected();
-                        } else {
+                        if !shared.shutting_down.load(Ordering::Acquire) {
                             shared.emit_terminal_error(err);
                         }
                         break;
@@ -1128,8 +1139,6 @@ fn spawn_writer_thread(
                 match writer.write_all(&envelope.payload) {
                     Ok(()) => {
                         let len = envelope.payload.len() as u64;
-                        shared.record_tx_bytes(len);
-
                         let chunk = RawChunk {
                             timestamp_ns: shared.now_timestamp_ns(),
                             direction: Direction::Tx,
@@ -1154,9 +1163,12 @@ fn spawn_writer_thread(
                                         "UI RX echo channel disconnected unexpectedly".to_string(),
                                     ));
                                 }
+                                shared.record_tx_bytes(len);
                                 break;
                             }
                         }
+
+                        shared.record_tx_bytes(len);
                     }
                     Err(err) => {
                         if shared.shutting_down.load(Ordering::Acquire) {
@@ -1794,6 +1806,43 @@ mod tests {
                     if msg.contains("simulated reader panic")
             ),
             "reader panic must surface TransportState::Error with panic detail, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_writer_thread_panic_surfaces_error_instead_of_clean_disconnected() {
+        struct PanickingWriter;
+        impl TransportWriter for PanickingWriter {
+            fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+                panic!("simulated writer panic");
+            }
+        }
+
+        // Healthy MockReader + panicking Writer: Reader cancels normally during shutdown,
+        // so it must NOT preempt terminal state with Disconnected before writer join runs.
+        let ((reader, _mock_writer, control), _harness) = MockTransport::new_pair();
+        let parts: TransportParts = (reader, Box::new(PanickingWriter), control);
+        let session = SessionEngine::spawn_default(parts);
+
+        assert!(session.send_bytes(b"TRIGGER_WRITER_PANIC".to_vec()));
+        std::thread::sleep(Duration::from_millis(20));
+        session.shutdown_and_flush();
+
+        let mut states = Vec::new();
+        while let Some(st) = session.try_recv_state() {
+            states.push(st);
+        }
+        assert!(
+            states.iter().any(|st| matches!(
+                st,
+                TransportState::Error(TransportError::Io(msg))
+                    if msg.contains("simulated writer panic")
+            )),
+            "writer panic must surface TransportState::Error with panic detail, got {states:?}"
+        );
+        assert!(
+            !states.contains(&TransportState::Disconnected),
+            "writer panic must NOT be masked as clean TransportState::Disconnected, got {states:?}"
         );
     }
 
