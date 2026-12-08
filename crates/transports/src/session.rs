@@ -1,11 +1,12 @@
 //! Multi-threaded serial session engine with isolated control/data channels,
 //! reader-side direct disk logging, and generation-guarded periodic TX.
 
+use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use baudcraft_core::{
     Direction, RawChunk, SerialControl, TransportCanceller, TransportError, TransportReader,
     TransportState, TransportWriter, format_timestamp_prefix,
 };
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use spin_sleep::SpinSleeper;
 
 use crate::TransportParts;
@@ -28,10 +29,15 @@ pub const DEFAULT_LOG_CAP: usize = 4096;
 pub const MIN_PERIODIC_TX_INTERVAL: Duration = Duration::from_millis(1);
 
 const READER_BUF_SIZE: usize = 4096;
-const TIMER_SLEEP_SLICE: Duration = Duration::from_millis(5);
+/// Final precision trim window handed to `SpinSleeper` after kernel-parked coarse wait.
+const TIMER_SPIN_TAIL: Duration = Duration::from_millis(2);
 const LOG_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(5);
 const RATE_WINDOW_BUCKETS: usize = 10;
 const RATE_BUCKET_MS: u64 = 100;
+
+const LOG_MODE_OFF: u8 = 0;
+const LOG_MODE_RAW_BINARY: u8 = 1;
+const LOG_MODE_TEXT_LOG: u8 = 2;
 
 /// UI wakeup callback invoked whenever new RX/TX chunks or transport state transitions arrive.
 pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
@@ -61,6 +67,14 @@ pub enum LogSinkConfig {
     RawBinary(PathBuf),
     /// Captures timestamped human-readable `[RX]` / `[TX]` text lines (`.log`).
     TextLog(PathBuf),
+}
+
+impl LogSinkConfig {
+    fn path(&self) -> &Path {
+        match self {
+            Self::RawBinary(path) | Self::TextLog(path) => path.as_path(),
+        }
+    }
 }
 
 /// Point-in-time throughput and backpressure statistics for an active session.
@@ -117,6 +131,13 @@ impl ActiveSink {
         })
     }
 
+    fn mode(&self) -> u8 {
+        match self.kind {
+            ActiveSinkKind::RawBinary => LOG_MODE_RAW_BINARY,
+            ActiveSinkKind::TextLog => LOG_MODE_TEXT_LOG,
+        }
+    }
+
     fn write_chunk(&mut self, chunk: &RawChunk) -> Result<(), TransportError> {
         let result = match self.kind {
             ActiveSinkKind::RawBinary => {
@@ -158,10 +179,38 @@ impl ActiveSink {
     }
 }
 
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown non-string panic payload".to_string()
+    }
+}
+
 enum LogMsg {
     Chunk(RawChunk),
     OpenSink {
-        sink: ActiveSink,
+        config: LogSinkConfig,
         ack: Sender<Result<(), TransportError>>,
     },
     CloseSink {
@@ -225,17 +274,22 @@ struct SessionShared {
     tx_dropped: AtomicU64,
     log_dropped: AtomicU64,
     log_errors: AtomicU64,
+    state_dropped: AtomicU64,
     rx_rate: Mutex<SlidingRateWindow>,
     tx_rate: Mutex<SlidingRateWindow>,
-    log_active: AtomicBool,
+    log_mode: AtomicU8,
     shutting_down: AtomicBool,
     terminal_state_emitted: AtomicBool,
     state_tx: Sender<TransportState>,
     repaint_hook: RwLock<Option<RepaintHook>>,
+    /// Leaf condition variable waking any kernel-parked periodic TX timer immediately on
+    /// stop, external TX generation bump, or session shutdown.
+    tx_timer_wakeup_mutex: Mutex<()>,
+    tx_timer_wakeup_cvar: Condvar,
 }
 
 impl SessionShared {
-    fn new(state_tx: Sender<TransportState>, log_active: bool) -> Self {
+    fn new(state_tx: Sender<TransportState>, initial_log_mode: u8) -> Self {
         let epoch_instant = Instant::now();
         let epoch_wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -251,14 +305,33 @@ impl SessionShared {
             tx_dropped: AtomicU64::new(0),
             log_dropped: AtomicU64::new(0),
             log_errors: AtomicU64::new(0),
+            state_dropped: AtomicU64::new(0),
             rx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             tx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
-            log_active: AtomicBool::new(log_active),
+            log_mode: AtomicU8::new(initial_log_mode),
             shutting_down: AtomicBool::new(false),
             terminal_state_emitted: AtomicBool::new(false),
             state_tx,
             repaint_hook: RwLock::new(None),
+            tx_timer_wakeup_mutex: Mutex::new(()),
+            tx_timer_wakeup_cvar: Condvar::new(),
         }
+    }
+
+    fn log_mode(&self) -> u8 {
+        self.log_mode.load(Ordering::Acquire)
+    }
+
+    fn set_log_mode(&self, mode: u8) {
+        self.log_mode.store(mode, Ordering::Release);
+    }
+
+    fn wake_periodic_timers(&self) {
+        let _guard = self
+            .tx_timer_wakeup_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.tx_timer_wakeup_cvar.notify_all();
     }
 
     fn now_timestamp_ns(&self) -> u64 {
@@ -278,8 +351,12 @@ impl SessionShared {
     }
 
     fn emit_state(&self, state: TransportState) {
-        let _ = self.state_tx.send(state);
-        self.notify_repaint();
+        match self.state_tx.send(state) {
+            Ok(()) => self.notify_repaint(),
+            Err(_) => {
+                self.state_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn emit_terminal_error(&self, err: TransportError) {
@@ -311,30 +388,60 @@ impl SessionShared {
         rate.record(len);
     }
 
+    fn handle_logger_disconnect(&self) {
+        self.log_dropped.fetch_add(1, Ordering::Relaxed);
+        if !self.shutting_down.load(Ordering::Acquire) {
+            let prev_mode = self.log_mode.swap(LOG_MODE_OFF, Ordering::AcqRel);
+            if prev_mode != LOG_MODE_OFF {
+                self.record_log_error(TransportError::Io(
+                    "disk logger channel disconnected unexpectedly while logging was active"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     fn forward_to_logger(&self, log_tx: &Sender<LogMsg>, chunk: RawChunk) {
         match log_tx.try_send(LogMsg::Chunk(chunk)) {
             Ok(()) => {}
             Err(TrySendError::Full(msg)) => {
                 // Brief bounded backoff gives the async disk thread a chance to drain
                 // without ever deadlocking the reader on a stalled storage device.
-                if log_tx.send_timeout(msg, LOG_BACKPRESSURE_TIMEOUT).is_err() {
-                    self.log_dropped.fetch_add(1, Ordering::Relaxed);
+                match log_tx.send_timeout(msg, LOG_BACKPRESSURE_TIMEOUT) {
+                    Ok(()) => {}
+                    Err(SendTimeoutError::Timeout(_)) => {
+                        self.log_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(SendTimeoutError::Disconnected(_)) => {
+                        self.handle_logger_disconnect();
+                    }
                 }
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.log_dropped.fetch_add(1, Ordering::Relaxed);
+                self.handle_logger_disconnect();
             }
         }
     }
 }
 
+struct RunningFlagGuard(Arc<AtomicBool>);
+
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Handle controlling an active periodic TX background timer thread.
 ///
-/// Uses [`SpinSleeper`] for millisecond-accurate cadence while slicing long waits into
-/// `<= 5 ms` segments so stopping even a multi-second periodic sender exits promptly.
+/// Parks in the OS kernel via [`Condvar::wait_timeout_while`] for coarse intervals (near-zero CPU
+/// usage and `< 1 ms` wake on stop/generation bump) and hands only the final `<= 2 ms` tail to
+/// [`SpinSleeper`] for millisecond-accurate cadence.
 pub struct TxTimerHandle {
     generation: u64,
     stop_flag: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    shared: Arc<SessionShared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -359,17 +466,21 @@ impl TxTimerHandle {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let running = Arc::new(AtomicBool::new(true));
+        let running_clone = Arc::clone(&running);
+        let shared_for_thread = Arc::clone(&shared);
 
         let handle = thread::Builder::new()
             .name("baudcraft-tx-timer".to_string())
             .spawn(move || {
+                let _running_guard = RunningFlagGuard(running_clone);
                 let sleeper = SpinSleeper::default();
                 let mut next_tick = Instant::now();
 
                 loop {
                     if stop_clone.load(Ordering::Acquire)
-                        || shared.shutting_down.load(Ordering::Acquire)
-                        || shared.active_tx_gen.load(Ordering::Acquire) != generation
+                        || shared_for_thread.shutting_down.load(Ordering::Acquire)
+                        || shared_for_thread.active_tx_gen.load(Ordering::Acquire) != generation
                     {
                         break;
                     }
@@ -381,7 +492,7 @@ impl TxTimerHandle {
                     match tx_cmd_tx.try_send(envelope) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
-                            shared.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                            shared_for_thread.tx_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(TrySendError::Disconnected(_)) => break,
                     }
@@ -393,15 +504,33 @@ impl TxTimerHandle {
                     }
 
                     while !stop_clone.load(Ordering::Acquire)
-                        && !shared.shutting_down.load(Ordering::Acquire)
-                        && shared.active_tx_gen.load(Ordering::Acquire) == generation
+                        && !shared_for_thread.shutting_down.load(Ordering::Acquire)
+                        && shared_for_thread.active_tx_gen.load(Ordering::Acquire) == generation
                     {
                         let current = Instant::now();
                         if current >= next_tick {
                             break;
                         }
-                        let step = (next_tick - current).min(TIMER_SLEEP_SLICE);
-                        sleeper.sleep(step);
+                        let remaining = next_tick - current;
+                        if remaining > TIMER_SPIN_TAIL {
+                            let coarse = remaining - TIMER_SPIN_TAIL;
+                            let guard = shared_for_thread
+                                .tx_timer_wakeup_mutex
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let (_guard, _wait_res) = shared_for_thread
+                                .tx_timer_wakeup_cvar
+                                .wait_timeout_while(guard, coarse, |_| {
+                                    !stop_clone.load(Ordering::Acquire)
+                                        && !shared_for_thread.shutting_down.load(Ordering::Acquire)
+                                        && shared_for_thread.active_tx_gen.load(Ordering::Acquire)
+                                            == generation
+                                })
+                                .unwrap_or_else(PoisonError::into_inner);
+                        } else {
+                            sleeper.sleep(remaining);
+                            break;
+                        }
                     }
                 }
             })
@@ -412,6 +541,8 @@ impl TxTimerHandle {
         Ok(Self {
             generation,
             stop_flag,
+            running,
+            shared,
             thread: Some(handle),
         })
     }
@@ -422,11 +553,28 @@ impl TxTimerHandle {
         self.generation
     }
 
-    /// Signals the timer thread to stop and waits for it to exit cleanly.
+    /// Returns `true` if the background periodic timer thread is still alive and running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Signals the timer thread to stop immediately and joins it, surfacing any thread panic
+    /// to the session control plane.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        self.shared.wake_periodic_timers();
+        if let Some(handle) = self.thread.take()
+            && let Err(payload) = handle.join()
+        {
+            let detail = panic_payload_message(payload);
+            self.shared.emit_terminal_error(TransportError::Io(format!(
+                "periodic TX timer thread panicked: {detail}"
+            )));
         }
     }
 }
@@ -502,7 +650,8 @@ impl SessionEngine {
             }
         }
 
-        let shared = Arc::new(SessionShared::new(state_tx, initial_sink.is_some()));
+        let initial_mode = initial_sink.as_ref().map_or(LOG_MODE_OFF, ActiveSink::mode);
+        let shared = Arc::new(SessionShared::new(state_tx, initial_mode));
         shared.emit_state(TransportState::Connected);
         if let Some(err) = initial_open_error {
             shared.record_log_error(err);
@@ -614,9 +763,12 @@ impl SessionEngine {
         self.shared.active_tx_gen.load(Ordering::Acquire)
     }
 
-    /// Atomically advances the active TX generation identifier, invalidating all queued stale frames.
+    /// Atomically advances the active TX generation identifier, invalidating all queued stale
+    /// frames and immediately waking any periodic timer bound to an older generation.
     pub fn bump_tx_generation(&self) -> u64 {
-        self.shared.active_tx_gen.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.shared.active_tx_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.wake_periodic_timers();
+        next
     }
 
     /// Enqueues a TX payload tagged with `generation` without blocking the caller.
@@ -664,7 +816,8 @@ impl SessionEngine {
 
     /// Starts (or replaces) the periodic TX timer thread with `interval >= 1ms` and non-empty `payload`.
     ///
-    /// Advances the TX generation so any queued frames from a prior periodic schedule are dropped.
+    /// Serialized against [`Self::shutdown_and_flush`] via the `periodic_tx` lock so a concurrent
+    /// shutdown can never leave an orphaned timer handle running.
     pub fn start_periodic_tx(
         &self,
         interval: Duration,
@@ -680,6 +833,14 @@ impl SessionEngine {
                 "periodic TX payload must not be empty".to_string(),
             ));
         }
+
+        // Acquire `periodic_tx` BEFORE checking `shutting_down` and `tx_cmd_tx` to eliminate
+        // the TOCTOU window against `shutdown_and_flush()`.
+        let mut timer_slot = self
+            .periodic_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
         if self.shared.shutting_down.load(Ordering::Acquire) {
             return Err(TransportError::Disconnected(
                 "cannot start periodic TX on a shut-down session".to_string(),
@@ -696,10 +857,6 @@ impl SessionEngine {
             })?
         };
 
-        let mut timer_slot = self
-            .periodic_tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if let Some(mut existing) = timer_slot.take() {
             existing.stop();
         }
@@ -730,34 +887,29 @@ impl SessionEngine {
         new_gen
     }
 
-    /// Returns whether a periodic TX timer is currently active.
+    /// Returns whether a periodic TX timer is currently active and its background thread is alive.
     #[must_use]
     pub fn is_periodic_tx_running(&self) -> bool {
-        self.periodic_tx
+        let guard = self
+            .periodic_tx
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().is_some_and(TxTimerHandle::is_running)
     }
 
     /// Dynamically starts or switches disk logging at runtime.
     ///
-    /// Opens the target file immediately so path/permission failures surface deterministically
-    /// (both via the returned `Err` and via control-plane error reporting), then installs the
-    /// sink synchronously in FIFO order on the logger thread.
+    /// All file open/truncate/flush transitions execute serially on the dedicated logger thread
+    /// in FIFO order with queued chunks:
+    /// - Reopening the same path flushes and closes the previous `BufWriter` BEFORE truncating.
+    /// - Switching to a different path opens the new file first; on failure the previous sink
+    ///   remains active and continues recording uninterrupted.
     pub fn start_logging(&self, config: LogSinkConfig) -> Result<(), TransportError> {
         if self.shared.shutting_down.load(Ordering::Acquire) {
             return Err(TransportError::Disconnected(
                 "cannot start disk logging on a shut-down session".to_string(),
             ));
         }
-
-        let sink = match ActiveSink::open(&config) {
-            Ok(sink) => sink,
-            Err(err) => {
-                self.shared.record_log_error(err.clone());
-                return Err(err);
-            }
-        };
 
         let log_tx = {
             let guard = self.log_tx.read().unwrap_or_else(PoisonError::into_inner);
@@ -768,7 +920,10 @@ impl SessionEngine {
 
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         log_tx
-            .send(LogMsg::OpenSink { sink, ack: ack_tx })
+            .send(LogMsg::OpenSink {
+                config,
+                ack: ack_tx,
+            })
             .map_err(|_| {
                 TransportError::Disconnected("disk logger thread has exited".to_string())
             })?;
@@ -811,7 +966,7 @@ impl SessionEngine {
     /// Returns whether a disk log sink is currently active.
     #[must_use]
     pub fn is_logging(&self) -> bool {
-        self.shared.log_active.load(Ordering::Acquire)
+        self.shared.log_mode() != LOG_MODE_OFF
     }
 
     /// Gracefully cancels transport I/O, stops periodic TX, joins all worker threads, and
@@ -819,10 +974,11 @@ impl SessionEngine {
     ///
     /// Idempotent: may be invoked explicitly before drop and is also invoked automatically by
     /// [`Drop`]. Emits [`TransportState::Disconnected`] rather than an error state when no
-    /// prior hardware error occurred.
+    /// prior hardware error or worker panic occurred.
     pub fn shutdown_and_flush(&self) {
         self.shared.shutting_down.store(true, Ordering::Release);
-        let _ = self.stop_periodic_tx();
+        self.shared.wake_periodic_timers();
+        self.stop_periodic_tx();
         self.canceller.cancel();
 
         // Close TX command channel so an idle writer thread wakes immediately.
@@ -837,11 +993,21 @@ impl SessionEngine {
 
         let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if let Some(reader_handle) = threads.reader.take() {
-            let _ = reader_handle.join();
+        if let Some(reader_handle) = threads.reader.take()
+            && let Err(payload) = reader_handle.join()
+        {
+            let detail = panic_payload_message(payload);
+            self.shared.emit_terminal_error(TransportError::Io(format!(
+                "session reader thread panicked: {detail}"
+            )));
         }
-        if let Some(writer_handle) = threads.writer.take() {
-            let _ = writer_handle.join();
+        if let Some(writer_handle) = threads.writer.take()
+            && let Err(payload) = writer_handle.join()
+        {
+            let detail = panic_payload_message(payload);
+            self.shared.emit_terminal_error(TransportError::Io(format!(
+                "session writer thread panicked: {detail}"
+            )));
         }
 
         // Reader and writer have exited; no further chunks can be enqueued to the logger.
@@ -850,12 +1016,21 @@ impl SessionEngine {
             guard.take()
         };
         if let Some(log_tx) = taken_log_tx {
-            let _ = log_tx.send(LogMsg::FlushAndShutdown);
+            if let Err(err) = log_tx.send(LogMsg::FlushAndShutdown) {
+                self.shared.record_log_error(TransportError::Io(format!(
+                    "failed to send FlushAndShutdown to disk logger thread: {err}"
+                )));
+            }
             drop(log_tx);
         }
 
-        if let Some(logger_handle) = threads.logger.take() {
-            let _ = logger_handle.join();
+        if let Some(logger_handle) = threads.logger.take()
+            && let Err(payload) = logger_handle.join()
+        {
+            let detail = panic_payload_message(payload);
+            let err = TransportError::Io(format!("session logger thread panicked: {detail}"));
+            self.shared.record_log_error(err.clone());
+            self.shared.emit_terminal_error(err);
         }
 
         self.shared.emit_clean_disconnected();
@@ -895,7 +1070,7 @@ fn spawn_reader_thread(
                             data,
                         };
 
-                        if shared.log_active.load(Ordering::Acquire) {
+                        if shared.log_mode() != LOG_MODE_OFF {
                             shared.forward_to_logger(&log_tx, chunk.clone());
                         }
 
@@ -904,7 +1079,15 @@ fn spawn_reader_thread(
                             Err(TrySendError::Full(_)) => {
                                 shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(TrySendError::Disconnected(_)) => {}
+                            Err(TrySendError::Disconnected(_)) => {
+                                shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                if !shared.shutting_down.load(Ordering::Acquire) {
+                                    shared.emit_terminal_error(TransportError::Io(
+                                        "UI RX channel disconnected unexpectedly".to_string(),
+                                    ));
+                                }
+                                break;
+                            }
                         }
                     }
                     Err(err) => {
@@ -953,9 +1136,9 @@ fn spawn_writer_thread(
                             data: envelope.payload,
                         };
 
-                        // Forward TX chunks to logger so TextLog captures TX lines; RawBinary
-                        // ignores Direction::Tx to keep binary RX capture bit-exact.
-                        if shared.log_active.load(Ordering::Acquire) {
+                        // Only forward TX chunks to the logger in TextLog mode; RawBinary
+                        // captures RX bytes exclusively with zero TX clone or channel pressure.
+                        if shared.log_mode() == LOG_MODE_TEXT_LOG {
                             shared.forward_to_logger(&log_tx, chunk.clone());
                         }
 
@@ -964,7 +1147,15 @@ fn spawn_writer_thread(
                             Err(TrySendError::Full(_)) => {
                                 shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(TrySendError::Disconnected(_)) => {}
+                            Err(TrySendError::Disconnected(_)) => {
+                                shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                if !shared.shutting_down.load(Ordering::Acquire) {
+                                    shared.emit_terminal_error(TransportError::Io(
+                                        "UI RX echo channel disconnected unexpectedly".to_string(),
+                                    ));
+                                }
+                                break;
+                            }
                         }
                     }
                     Err(err) => {
@@ -978,6 +1169,19 @@ fn spawn_writer_thread(
             }
         })
         .expect("failed to spawn baudcraft-writer thread")
+}
+
+fn send_logger_ack(
+    ack: Sender<Result<(), TransportError>>,
+    result: Result<(), TransportError>,
+    shared: &SessionShared,
+    op_name: &str,
+) {
+    if let Err(err) = ack.send(result) {
+        shared.record_log_error(TransportError::Io(format!(
+            "caller disconnected before receiving disk logger {op_name} acknowledgement: {err}"
+        )));
+    }
 }
 
 fn spawn_logger_thread(
@@ -996,18 +1200,57 @@ fn spawn_logger_thread(
                         {
                             shared.record_log_error(err);
                             active_sink = None;
-                            shared.log_active.store(false, Ordering::Release);
+                            shared.set_log_mode(LOG_MODE_OFF);
                         }
                     }
-                    LogMsg::OpenSink { sink, ack } => {
-                        if let Some(mut prev) = active_sink.take()
-                            && let Err(err) = prev.flush()
-                        {
-                            shared.record_log_error(err);
+                    LogMsg::OpenSink { config, ack } => {
+                        let same_file = active_sink.as_ref().is_some_and(|prev| {
+                            paths_refer_to_same_file(&prev.path, config.path())
+                        });
+
+                        if same_file {
+                            // Flush and release the existing file handle BEFORE reopening with
+                            // `truncate(true)` so stale buffered bytes cannot corrupt the new log.
+                            if let Some(mut prev) = active_sink.take()
+                                && let Err(err) = prev.flush()
+                            {
+                                shared.record_log_error(err);
+                            }
+                            shared.set_log_mode(LOG_MODE_OFF);
+
+                            match ActiveSink::open(&config) {
+                                Ok(new_sink) => {
+                                    let mode = new_sink.mode();
+                                    active_sink = Some(new_sink);
+                                    shared.set_log_mode(mode);
+                                    send_logger_ack(ack, Ok(()), &shared, "open");
+                                }
+                                Err(err) => {
+                                    shared.record_log_error(err.clone());
+                                    send_logger_ack(ack, Err(err), &shared, "open");
+                                }
+                            }
+                        } else {
+                            // Open the replacement path first; if opening fails, preserve the
+                            // existing active sink so ongoing capture continues uninterrupted.
+                            match ActiveSink::open(&config) {
+                                Ok(new_sink) => {
+                                    if let Some(mut prev) = active_sink.take()
+                                        && let Err(err) = prev.flush()
+                                    {
+                                        shared.record_log_error(err);
+                                    }
+                                    let mode = new_sink.mode();
+                                    active_sink = Some(new_sink);
+                                    shared.set_log_mode(mode);
+                                    send_logger_ack(ack, Ok(()), &shared, "open");
+                                }
+                                Err(err) => {
+                                    shared.record_log_error(err.clone());
+                                    send_logger_ack(ack, Err(err), &shared, "open");
+                                }
+                            }
                         }
-                        active_sink = Some(sink);
-                        shared.log_active.store(true, Ordering::Release);
-                        let _ = ack.send(Ok(()));
                     }
                     LogMsg::CloseSink { ack } => {
                         let flush_res = if let Some(mut prev) = active_sink.take() {
@@ -1019,8 +1262,8 @@ fn spawn_logger_thread(
                         } else {
                             Ok(())
                         };
-                        shared.log_active.store(false, Ordering::Release);
-                        let _ = ack.send(flush_res);
+                        shared.set_log_mode(LOG_MODE_OFF);
+                        send_logger_ack(ack, flush_res, &shared, "close");
                     }
                     LogMsg::FlushAndShutdown => {
                         if let Some(mut prev) = active_sink.take()
@@ -1028,7 +1271,7 @@ fn spawn_logger_thread(
                         {
                             shared.record_log_error(err);
                         }
-                        shared.log_active.store(false, Ordering::Release);
+                        shared.set_log_mode(LOG_MODE_OFF);
                         break;
                     }
                 }
@@ -1039,13 +1282,14 @@ fn spawn_logger_thread(
             {
                 shared.record_log_error(err);
             }
-            shared.log_active.store(false, Ordering::Release);
+            shared.set_log_mode(LOG_MODE_OFF);
         })
         .expect("failed to spawn baudcraft-logger thread")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -1057,6 +1301,25 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("baudcraft_{name}_{}_{nanos}", std::process::id()))
+    }
+
+    fn remove_temp_file_if_exists(path: &Path) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to remove temp file '{}': {err}", path.display()),
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        pred()
     }
 
     #[test]
@@ -1088,7 +1351,7 @@ mod tests {
     #[test]
     fn test_disk_logger_receives_100_percent_bytes_under_ui_backpressure() {
         let temp_log = std::env::temp_dir().join("baudcraft_test_capture.bin");
-        let _ = std::fs::remove_file(&temp_log);
+        remove_temp_file_if_exists(&temp_log);
         let (parts, harness) = MockTransport::new_pair();
         let session = SessionEngine::spawn_with_capacities(
             parts,
@@ -1105,7 +1368,7 @@ mod tests {
         }
         session.shutdown_and_flush();
         assert_eq!(std::fs::read(&temp_log).unwrap(), expected);
-        let _ = std::fs::remove_file(&temp_log);
+        remove_temp_file_if_exists(&temp_log);
     }
 
     #[test]
@@ -1164,23 +1427,50 @@ mod tests {
         );
         assert_eq!(sent.len() % 4, 0);
 
-        // Start a 5000ms periodic TX and verify stop_periodic_tx exits well under 20ms!
-        let _ = session
+        // Start a 5000ms periodic TX and verify Condvar wakeup stops it well under 20ms!
+        let _slow_gen = session
             .start_periodic_tx(Duration::from_millis(5000), b"SLOW".to_vec())
             .expect("5000ms periodic TX must start");
         std::thread::sleep(Duration::from_millis(10));
         let start = Instant::now();
-        let _ = session.stop_periodic_tx();
+        let _stopped_gen = session.stop_periodic_tx();
         let stop_elapsed = start.elapsed();
         assert!(
-            stop_elapsed < Duration::from_millis(50),
-            "stopping 5000ms periodic TX took too long: {stop_elapsed:?}"
-        );
-        // Tight upper bound check (< 20ms in normal scheduling; 5ms slice guarantees quick wakeup)
-        assert!(
             stop_elapsed < Duration::from_millis(20),
-            "expected segmented sleep stop < 20ms, took {stop_elapsed:?}"
+            "expected Condvar-parked 5000ms timer to stop in < 20ms, took {stop_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_is_periodic_tx_running_turns_false_after_external_generation_bump() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+
+        let _gen = session
+            .start_periodic_tx(Duration::from_millis(5000), b"TICK".to_vec())
+            .expect("periodic TX should start");
+        assert!(session.is_periodic_tx_running());
+
+        // Externally bump generation WITHOUT calling `stop_periodic_tx()`.
+        let _bumped = session.bump_tx_generation();
+
+        assert!(
+            wait_until(Duration::from_millis(100), || {
+                !session.is_periodic_tx_running()
+            }),
+            "is_periodic_tx_running() must become false promptly after external generation bump"
+        );
+    }
+
+    #[test]
+    fn test_start_periodic_tx_rejected_after_shutdown_leaves_no_orphan() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        session.shutdown_and_flush();
+
+        let res = session.start_periodic_tx(Duration::from_millis(10), b"ORPHAN".to_vec());
+        assert!(matches!(res, Err(TransportError::Disconnected(_))));
+        assert!(!session.is_periodic_tx_running());
     }
 
     #[test]
@@ -1212,7 +1502,9 @@ mod tests {
         assert_eq!(accepted + dropped as usize, 20);
 
         harness.pause_tx_drain(false);
-        std::thread::sleep(Duration::from_millis(40));
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().tx_bytes as usize == accepted * 2
+        }));
 
         // Verify TX echo chunks arrived on rx_rx with Direction::Tx.
         let mut tx_echo_bytes = 0usize;
@@ -1261,8 +1553,8 @@ mod tests {
     fn test_runtime_dynamic_text_and_raw_binary_logging_and_tx_isolation() {
         let bin_path = unique_temp_path("dynamic.bin");
         let txt_path = unique_temp_path("dynamic.log");
-        let _ = std::fs::remove_file(&bin_path);
-        let _ = std::fs::remove_file(&txt_path);
+        remove_temp_file_if_exists(&bin_path);
+        remove_temp_file_if_exists(&txt_path);
 
         let (parts, harness) = MockTransport::new_pair();
         let session = SessionEngine::spawn_default(parts);
@@ -1276,7 +1568,9 @@ mod tests {
 
         harness.inject_rx(b"\x01\x02\x03\x04");
         assert!(session.send_bytes(b"TX_MUST_NOT_BE_IN_RAW_BIN".to_vec()));
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == 4 && session.stats().tx_bytes == 25
+        }));
 
         session
             .stop_logging()
@@ -1292,7 +1586,9 @@ mod tests {
 
         harness.inject_rx(b"HELLO_RX\n");
         assert!(session.send_bytes(b"HELLO_TX".to_vec()));
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == 13 && session.stats().tx_bytes == 33
+        }));
 
         session
             .stop_logging()
@@ -1313,8 +1609,119 @@ mod tests {
         assert_eq!(session.log_errors(), 0);
 
         session.shutdown_and_flush();
-        let _ = std::fs::remove_file(&bin_path);
-        let _ = std::fs::remove_file(&txt_path);
+        remove_temp_file_if_exists(&bin_path);
+        remove_temp_file_if_exists(&txt_path);
+    }
+
+    #[test]
+    fn test_start_logging_same_path_reopen_no_corruption_and_invalid_switch_preserves_active_sink()
+    {
+        let log_path = unique_temp_path("same_path_reopen.bin");
+        let bad_path = unique_temp_path("missing_switch_dir")
+            .join("nested")
+            .join("fail.bin");
+        remove_temp_file_if_exists(&log_path);
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+
+        // 1. Start logging and write initial data (still buffered inside BufWriter).
+        session
+            .start_logging(LogSinkConfig::RawBinary(log_path.clone()))
+            .expect("initial RawBinary open should succeed");
+        let first_payload = b"OLD_BUFFERED_BYTES_MUST_NOT_CORRUPT";
+        harness.inject_rx(first_payload);
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == first_payload.len() as u64
+        }));
+
+        // 2. Without calling stop_logging(), reopen the EXACT same path and write fresh data.
+        session
+            .start_logging(LogSinkConfig::RawBinary(log_path.clone()))
+            .expect("same-path reopen should flush+close prev before truncating");
+        let second_payload = b"FRESH_SECOND_STREAM";
+        harness.inject_rx(second_payload);
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == (first_payload.len() + second_payload.len()) as u64
+        }));
+
+        // 3. Attempt to switch to an invalid path: must return Err AND keep previous sink intact!
+        let switch_res = session.start_logging(LogSinkConfig::RawBinary(bad_path));
+        assert!(matches!(switch_res, Err(TransportError::Io(_))));
+        assert!(
+            session.is_logging(),
+            "failed switch to invalid path must preserve previous active sink"
+        );
+        assert_eq!(session.log_errors(), 1);
+
+        let tail_payload = b"_STILL_RECORDING";
+        harness.inject_rx(tail_payload);
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes
+                == (first_payload.len() + second_payload.len() + tail_payload.len()) as u64
+        }));
+
+        session
+            .stop_logging()
+            .expect("stop_logging must flush remaining bytes cleanly");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(second_payload);
+        expected.extend_from_slice(tail_payload);
+        assert_eq!(
+            std::fs::read(&log_path).unwrap(),
+            expected,
+            "same-path reopen must contain strictly fresh data + post-failed-switch tail with zero stale bytes or holes"
+        );
+
+        session.shutdown_and_flush();
+        remove_temp_file_if_exists(&log_path);
+    }
+
+    #[test]
+    fn test_raw_binary_mode_writer_skips_log_channel_and_preserves_rx_only() {
+        let bin_path = unique_temp_path("raw_bin_tx_skip.bin");
+        remove_temp_file_if_exists(&bin_path);
+
+        let (parts, harness) = MockTransport::new_pair();
+        // Tiny `log_cap: 2` exposes any unnecessary TX traffic hitting `log_tx`.
+        let session = SessionEngine::spawn_with_capacities(
+            parts,
+            SessionCapacities {
+                rx_cap: 4096,
+                tx_cap: 256,
+                log_cap: 2,
+            },
+            Some(LogSinkConfig::RawBinary(bin_path.clone())),
+        );
+
+        let rx_expected = b"EXACT_RX_PAYLOAD_ONLY";
+        harness.inject_rx(rx_expected);
+
+        let tx_frame = b"TX_HEAVY_FRAME";
+        let mut tx_enqueued = 0usize;
+        for _ in 0..200 {
+            if session.send_bytes(tx_frame.to_vec()) {
+                tx_enqueued += 1;
+            }
+        }
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                session.stats().tx_bytes as usize == tx_enqueued * tx_frame.len()
+                    && session.stats().rx_bytes == rx_expected.len() as u64
+            }),
+            "all enqueued TX frames and RX payload must drain"
+        );
+
+        session.shutdown_and_flush();
+        assert_eq!(
+            session.log_dropped(),
+            0,
+            "RawBinary mode must not flood log_tx with TX frames"
+        );
+        assert_eq!(session.log_errors(), 0);
+        assert_eq!(std::fs::read(&bin_path).unwrap(), rx_expected);
+        remove_temp_file_if_exists(&bin_path);
     }
 
     #[test]
@@ -1352,6 +1759,45 @@ mod tests {
     }
 
     #[test]
+    fn test_worker_thread_panic_surfaces_error_instead_of_clean_disconnected() {
+        struct NoopCanceller;
+        impl TransportCanceller for NoopCanceller {
+            fn cancel(&self) {}
+        }
+
+        struct PanickingReader;
+        impl TransportReader for PanickingReader {
+            fn read_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, TransportError> {
+                panic!("simulated reader panic");
+            }
+
+            fn cancel(&self) {}
+
+            fn canceller(&self) -> Arc<dyn TransportCanceller> {
+                Arc::new(NoopCanceller)
+            }
+        }
+
+        let ((_mock_reader, writer, control), _harness) = MockTransport::new_pair();
+        let parts: TransportParts = (Box::new(PanickingReader), writer, control);
+        let session = SessionEngine::spawn_default(parts);
+
+        // Give the panicking reader a moment to unwind, then shut down and verify error surfaced.
+        std::thread::sleep(Duration::from_millis(20));
+        session.shutdown_and_flush();
+
+        let err = session.wait_for_error_timeout(Duration::from_millis(100));
+        assert!(
+            matches!(
+                err,
+                Some(TransportState::Error(TransportError::Io(ref msg)))
+                    if msg.contains("simulated reader panic")
+            ),
+            "reader panic must surface TransportState::Error with panic detail, got {err:?}"
+        );
+    }
+
+    #[test]
     fn test_rate_stats_control_handle_and_repaint_hook_notifications() {
         let (parts, harness) = MockTransport::new_pair();
         let session = SessionEngine::spawn_default(parts);
@@ -1371,7 +1817,10 @@ mod tests {
         // Inject RX and send TX, verify stats & sliding window rates & repaint notifications.
         harness.inject_rx(&[0xAA; 512]);
         assert!(session.send_bytes(vec![0xBB; 256]));
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(wait_until(Duration::from_millis(200), || {
+            let st = session.stats();
+            st.rx_bytes == 512 && st.tx_bytes == 256
+        }));
 
         let stats = session.stats();
         assert_eq!(stats.rx_bytes, 512);
