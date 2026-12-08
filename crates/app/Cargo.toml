@@ -9,3 +9,6 @@ authors.workspace = true
 baudcraft-core = { workspace = true }
 baudcraft-transports = { workspace = true }
 baudcraft-protocols = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+egui_dock = { workspace = true }

@@ -1,3 +1,7 @@
+// Theme tokens, Windows CJK font probing, and FontAtlas garble guard are wired into GUI panels in Task 6.
+#[allow(dead_code)]
+mod theme;
+
 fn main() {
     let default_cfg = baudcraft_core::SerialConfig::default();
     let initial_state = baudcraft_transports::TransportState::default();
