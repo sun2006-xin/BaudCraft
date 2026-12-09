@@ -2,14 +2,18 @@
 
 ![BaudCraft Hero Banner](docs/assets/baudcraft-hero.jpg)
 
+<p align="center">
+  <img src="docs/assets/baudcraft-logo.png" alt="BaudCraft Logo" width="88" />
+</p>
+
 # BaudCraft（波特工匠）
 
 **纯 Rust 打造的工业级高性能串口与信号调试上位机工作台**
 
 ![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)
-![Version](https://img.shields.io/badge/Release-v0.1.0%20(M1)-00B4D8)
-![Tests](https://img.shields.io/badge/Tests-102%20Passed-38B000)
+![Version](https://img.shields.io/badge/Release-v0.1.1%20(M1)-00B4D8)
+![Tests](https://img.shields.io/badge/Tests-103%20Passed-38B000)
 ![Clippy](https://img.shields.io/badge/Clippy-0%20Warnings-38B000)
 
 </div>
@@ -24,7 +28,7 @@
 
 ---
 
-## 界面预览（v0.1.0 实机截屏）
+## 界面预览（v0.1.1 实机截屏）
 
 ![BaudCraft M1 Workbench UI](docs/assets/baudcraft-m1-ui.png)
 
@@ -50,21 +54,21 @@
 
 ---
 
-## 工程验证指标（v0.1.0 实测）
+## 工程验证指标（v0.1.1 实测）
 
 | 验证项 | 结果 |
 | :--- | :--- |
-| **自动化测试套件（`cargo test --workspace`）** | **102 passed, 0 failed**（`core` 27 / `transports` 38 / `app` 35 / `m1_stress` 2） |
-| **20.8 MB 持续高吞吐压测（`m1_stress`）** | 6.89s 完成，**`rx_dropped == 0`、`log_dropped == 0`**，磁盘 `.bin` 逐字节 100% 校验一致，终端严格受限于 50,000 行 / 10 MiB |
+| **自动化测试套件（`cargo test --workspace`）** | **103 passed, 0 failed**（`core` 27 / `transports` 38 / `app` 36 / `m1_stress` 2） |
+| **20.8 MB 持续高吞吐压测（`m1_stress`）** | 6.75s 完成，**`rx_dropped == 0`、`log_dropped == 0`**，磁盘 `.bin` 逐字节 100% 校验一致，终端严格受限于 50,000 行 / 10 MiB |
 | **静态分析（`cargo clippy --workspace --all-targets -- -D warnings`）** | **0 warnings, 0 errors** |
-| **原生 Release 独立可执行文件（Windows x64）** | `15.13 MB` 单文件零外部 DLL 运行时依赖 |
+| **原生 Release 独立可执行文件（Windows x64）** | `15.39 MB` 纯 GUI 子系统（无黑框命令行），内嵌多分辨率透明 `.ico` 图标，零外部 DLL 运行时依赖 |
 
 ---
 
 ## 快速开始
 
 ### 方式一：直接下载预编译版本
-前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.1.0-windows-x64.exe`，双击即可运行（无需安装运行库）。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.1.1-windows-x64.exe`，双击即可运行（无需安装运行库）。
 
 ### 方式二：从源码编译运行
 
