@@ -12,9 +12,11 @@ use baudcraft_core::{
     format_timestamp_prefix,
 };
 use egui::text::CCursor;
-use egui::{CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{
+    CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 const GUTTER_WIDTH: f32 = 4.0;
@@ -219,6 +221,7 @@ pub fn render_terminal_panel(
     buffer: &mut TerminalBuffer,
     transport_state: &TransportState,
     available_port_count: usize,
+    palette: &ThemePalette,
 ) -> Vec<TerminalAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
@@ -261,7 +264,7 @@ pub fn render_terminal_panel(
         ui.separator();
 
         // Incremental keyword filter
-        ui.label(RichText::new("过滤").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("过滤").color(palette.text_muted));
         let filter_resp = ui.add(
             egui::TextEdit::singleline(&mut state.filter_input)
                 .desired_width(170.0)
@@ -282,15 +285,22 @@ pub fn render_terminal_panel(
             ui.label(
                 RichText::new(format!("{matched}/{total}"))
                     .monospace()
-                    .color(theme::ACCENT_CYAN),
+                    .color(palette.accent),
             );
         }
 
         ui.separator();
 
+        let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
         let has_sel = state.selection.has_selection();
         if ui
-            .add_enabled(has_sel, egui::Button::new("复制选中"))
+            .add_enabled(
+                has_sel,
+                egui::Button::new("复制选中")
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
             .on_hover_text("复制选中的跨行文本 (Ctrl+C)")
             .clicked()
             && let Some(action) = copy_active_selection(&ctx, state, buffer)
@@ -299,7 +309,12 @@ pub fn render_terminal_panel(
         }
 
         if ui
-            .button("清屏")
+            .add(
+                egui::Button::new("清屏")
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
             .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)")
             .clicked()
         {
@@ -323,9 +338,9 @@ pub fn render_terminal_panel(
 
     // Main terminal surface container
     egui::Frame::new()
-        .fill(theme::BG_BASE)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
+        .fill(palette.input_bg())
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(theme::PANEL_CORNER_RADIUS))
         .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8))
         .show(ui, |ui| {
             let total_rows = buffer.visible_len();
@@ -336,6 +351,7 @@ pub fn render_terminal_panel(
                     buffer,
                     transport_state,
                     available_port_count,
+                    palette,
                 );
                 return;
             }
@@ -392,12 +408,12 @@ pub fn render_terminal_panel(
                             state.show_timestamp,
                         );
                         let text_color = match line.direction {
-                            Direction::Rx => theme::TEXT_PRIMARY,
-                            Direction::Tx => theme::TX_AMBER,
+                            Direction::Rx => palette.text_primary,
+                            Direction::Tx => palette.tx_amber,
                         };
                         let gutter_color = match line.direction {
-                            Direction::Rx => theme::RX_GREEN,
-                            Direction::Tx => theme::TX_AMBER,
+                            Direction::Rx => palette.rx_green,
+                            Direction::Tx => palette.tx_amber,
                         };
 
                         let galley = ui.fonts_mut(|fonts| {
@@ -434,7 +450,7 @@ pub fn render_terminal_panel(
                                     Pos2::new(start_x, row_rect.top()),
                                     Pos2::new(end_x.max(start_x + 2.0), row_rect.bottom()),
                                 );
-                                painter.rect_filled(sel_rect, 2.0, theme::SELECTION_BG);
+                                painter.rect_filled(sel_rect, 2.0, palette.selection_bg);
                             }
                         }
 
@@ -595,13 +611,14 @@ fn render_empty_or_state_placeholder(
     buffer: &TerminalBuffer,
     transport_state: &TransportState,
     available_port_count: usize,
+    palette: &ThemePalette,
 ) {
     ui.centered_and_justified(|ui| {
         ui.vertical_centered(|ui| {
             if !buffer.filter().is_empty() && !buffer.lines().is_empty() {
                 ui.label(
                     RichText::new(format!("没有匹配关键字 \"{}\" 的日志行", buffer.filter()))
-                        .color(theme::TEXT_MUTED),
+                        .color(palette.text_muted),
                 );
                 return;
             }
@@ -611,44 +628,44 @@ fn render_empty_or_state_placeholder(
                     ui.label(
                         RichText::new("正在打开串口并启动后台全双工 I/O 线程...")
                             .strong()
-                            .color(theme::TX_AMBER),
+                            .color(palette.tx_amber),
                     );
                 }
                 TransportState::Connected => {
                     ui.label(
                         RichText::new("串口已连接 — 等待接收数据...")
-                            .color(theme::RX_GREEN),
+                            .color(palette.rx_green),
                     );
                 }
                 TransportState::Error(err) => {
                     ui.label(
                         RichText::new("串口通信异常")
                             .strong()
-                            .color(theme::ALERT_RED),
+                            .color(palette.alert_red),
                     );
                     ui.add_space(theme::GRID_UNIT * 0.5);
-                    ui.label(RichText::new(err.to_string()).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(err.to_string()).color(palette.text_muted));
                 }
                 TransportState::Disconnected => {
                     if available_port_count == 0 {
                         ui.label(
                             RichText::new("未检测到可用串口设备")
                                 .strong()
-                                .color(theme::TEXT_PRIMARY),
+                                .color(palette.text_primary),
                         );
                         ui.add_space(theme::GRID_UNIT * 0.5);
                         ui.label(
                             RichText::new(
                                 "请插入 USB 转串口适配器 (CH340 / CP2102 / FT232) 后点击顶部「刷新」",
                             )
-                            .color(theme::TEXT_MUTED),
+                            .color(palette.text_muted),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!(
                                 "已发现 {available_port_count} 个串口设备 — 请在顶部选择参数并点击「打开串口」"
                             ))
-                            .color(theme::TEXT_MUTED),
+                            .color(palette.text_muted),
                         );
                     }
                 }

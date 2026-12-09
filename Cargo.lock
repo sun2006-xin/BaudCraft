@@ -423,6 +423,8 @@ dependencies = [
  "eframe",
  "egui",
  "egui_dock",
+ "raw-window-handle",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 

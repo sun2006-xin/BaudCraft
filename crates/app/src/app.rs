@@ -15,7 +15,7 @@ use baudcraft_transports::{
 use egui::{ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
-use crate::theme;
+use crate::theme::{self, ThemeMode, ThemePalette};
 use crate::ui::send_panel::{
     MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
 };
@@ -24,6 +24,7 @@ use crate::ui::status_bar::{
 };
 use crate::ui::terminal_panel::{TerminalAction, TerminalPanelState, render_terminal_panel};
 use crate::ui::toolbar::{ToolbarAction, ToolbarState, render_toolbar};
+use crate::win_dwm;
 
 /// Maximum per-frame time budget spent draining queued RX chunks into [`TerminalBuffer`].
 pub const FRAME_RX_DRAIN_BUDGET: Duration = Duration::from_millis(4);
@@ -103,7 +104,7 @@ struct PendingOpen {
     rx: std::sync::mpsc::Receiver<Result<(SerialConfig, TransportParts), TransportError>>,
 }
 
-/// Main `eframe::App` state for the M1 BaudCraft Serial Workbench.
+/// Main `eframe::App` state for the BaudCraft Serial Workbench.
 pub struct BaudCraftApp {
     config: SerialConfig,
     transport_state: TransportState,
@@ -123,14 +124,27 @@ pub struct BaudCraftApp {
     dock_state: DockState<DockTab>,
     detached_tabs: HashSet<DockTab>,
     active_viewports: ViewportRegistry,
+    theme_mode: ThemeMode,
+    main_hwnd: Option<isize>,
+    dwm_sync_frames_remaining: u8,
 }
 
 impl BaudCraftApp {
-    /// Creates the workbench app, installs Windows CJK fallback fonts and industrial dark theme,
-    /// and performs initial serial port discovery.
+    /// Creates the workbench app, installs Windows CJK fallback fonts and default Light theme,
+    /// synchronizes the Windows 11 DWM titlebar, and performs initial serial port discovery.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install_from_creation_context(cc);
+        let theme_mode = ThemeMode::default();
+        theme::install_from_creation_context(cc, theme_mode);
+
+        let main_hwnd = win_dwm::extract_hwnd(cc);
+        if let Some(hwnd) = main_hwnd {
+            win_dwm::sync_window_titlebar_theme(hwnd, theme_mode);
+        }
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::SetTheme(
+                theme_mode.to_system_theme(),
+            ));
 
         let mut app = Self {
             config: SerialConfig::default(),
@@ -151,10 +165,33 @@ impl BaudCraftApp {
             dock_state: build_default_dock_state(),
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
+            theme_mode,
+            main_hwnd,
+            // Re-sync DWM titlebar on the first two frames to guard against initial Win11 paint
+            // or async `ViewportCommand::SetTheme` overwriting caption attributes.
+            dwm_sync_frames_remaining: 2,
         };
 
         app.refresh_ports();
         app
+    }
+
+    /// Switches the active workbench theme, updating `egui` styles, native viewport theme command,
+    /// and Windows 11 DWM titlebar colors atomically.
+    pub fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.theme_mode = mode;
+        theme::apply_theme(ctx, mode);
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(mode.to_system_theme()));
+        if let Some(hwnd) = self.main_hwnd {
+            win_dwm::sync_window_titlebar_theme(hwnd, mode);
+        }
+        self.dwm_sync_frames_remaining = 2;
+        self.request_repaint_all_viewports(ctx);
+    }
+
+    /// Toggles between [`ThemeMode::Light`] and [`ThemeMode::Dark`].
+    pub fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.set_theme_mode(ctx, self.theme_mode.toggled());
     }
 
     fn build_repaint_hook(&self, ctx: &egui::Context) -> RepaintHook {
@@ -512,6 +549,9 @@ impl BaudCraftApp {
                 ToolbarAction::ResetLayout => {
                     self.reset_dock_layout();
                 }
+                ToolbarAction::ToggleTheme => {
+                    self.toggle_theme(ctx);
+                }
             }
         }
     }
@@ -679,7 +719,7 @@ impl BaudCraftApp {
         }
     }
 
-    fn render_detached_viewports(&mut self, ctx: &egui::Context) {
+    fn render_detached_viewports(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         let detached: Vec<DockTab> = self.detached_tabs.iter().copied().collect();
         let mut reattach = Vec::new();
         let mut terminal_actions = Vec::new();
@@ -705,25 +745,33 @@ impl BaudCraftApp {
                 detached_refresh |= refresh;
 
                 let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
-                egui::CentralPanel::default().show(ui, |ui| match tab {
-                    DockTab::Terminal => {
-                        terminal_actions.extend(render_terminal_panel(
-                            ui,
-                            &mut self.terminal_state,
-                            &mut self.terminal_buffer,
-                            &self.transport_state,
-                            self.toolbar_state.ports.len(),
-                        ));
-                    }
-                    DockTab::SendControl => {
-                        send_actions.extend(render_send_panel(
-                            ui,
-                            &mut self.send_state,
-                            &self.transport_state,
-                            self.cached_periodic_running,
-                        ));
-                    }
-                });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(ui.style())
+                            .fill(palette.bg_panel)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(ui, |ui| match tab {
+                        DockTab::Terminal => {
+                            terminal_actions.extend(render_terminal_panel(
+                                ui,
+                                &mut self.terminal_state,
+                                &mut self.terminal_buffer,
+                                &self.transport_state,
+                                self.toolbar_state.ports.len(),
+                                palette,
+                            ));
+                        }
+                        DockTab::SendControl => {
+                            send_actions.extend(render_send_panel(
+                                ui,
+                                &mut self.send_state,
+                                &self.transport_state,
+                                self.cached_periodic_running,
+                                palette,
+                            ));
+                        }
+                    });
                 if close_requested {
                     reattach.push(tab);
                 }
@@ -758,7 +806,25 @@ impl Drop for BaudCraftApp {
 }
 
 impl eframe::App for BaudCraftApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ThemePalette::for_mode(self.theme_mode)
+            .bg_base
+            .to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.main_hwnd.is_none() {
+            self.main_hwnd = win_dwm::extract_hwnd(frame);
+        }
+        if self.dwm_sync_frames_remaining > 0 {
+            self.dwm_sync_frames_remaining -= 1;
+            if let Some(hwnd) = self.main_hwnd {
+                win_dwm::sync_window_titlebar_theme(hwnd, self.theme_mode);
+            }
+            if self.dwm_sync_frames_remaining > 0 {
+                ctx.request_repaint();
+            }
+        }
         self.active_viewports.register(ctx.viewport_id());
         self.poll_session(ctx);
     }
@@ -768,12 +834,15 @@ impl eframe::App for BaudCraftApp {
         self.active_viewports.register(ctx.viewport_id());
         self.handle_global_shortcuts(&ctx);
 
+        let palette = ThemePalette::for_mode(self.theme_mode);
+
         // 1. Top serial parameter toolbar
         let toolbar_actions = egui::Panel::top("baudcraft_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8)),
+                    .fill(palette.bg_panel)
+                    .stroke(egui::Stroke::new(1.0, palette.border))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ui, |ui| {
                 render_toolbar(
@@ -781,17 +850,23 @@ impl eframe::App for BaudCraftApp {
                     &mut self.toolbar_state,
                     &mut self.config,
                     &self.transport_state,
+                    self.theme_mode,
+                    &palette,
                 )
             })
             .inner;
         self.handle_toolbar_actions(&ctx, toolbar_actions);
 
+        // Refresh palette immediately if the user toggled theme in the toolbar above
+        let palette = ThemePalette::for_mode(self.theme_mode);
+
         // 2. Bottom telemetry & disk logging status bar
         let status_actions = egui::Panel::bottom("baudcraft_bottom_status")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8)),
+                    .fill(palette.bg_panel)
+                    .stroke(egui::Stroke::new(1.0, palette.border))
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
                 let snapshot = StatusSnapshot {
@@ -804,7 +879,7 @@ impl eframe::App for BaudCraftApp {
                     is_logging: self.cached_is_logging,
                     has_session: self.session.is_some(),
                 };
-                render_status_bar(ui, &mut self.status_state, &snapshot)
+                render_status_bar(ui, &mut self.status_state, &snapshot, &palette)
             })
             .inner;
         self.handle_status_actions(&ctx, status_actions);
@@ -817,11 +892,11 @@ impl eframe::App for BaudCraftApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())
-                    .fill(theme::BG_BASE)
-                    .inner_margin(egui::Margin::same(4)),
+                    .fill(palette.bg_base)
+                    .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8)),
             )
             .show(ui, |ui| {
-                let dock_style = theme::industrial_dark_dock_style(ui.style().as_ref());
+                let dock_style = theme::dock_style_for_mode(ui.style().as_ref(), self.theme_mode);
                 let mut viewer = WorkbenchTabViewer {
                     terminal_buffer: &mut self.terminal_buffer,
                     terminal_state: &mut self.terminal_state,
@@ -831,6 +906,7 @@ impl eframe::App for BaudCraftApp {
                     is_periodic_running: self.cached_periodic_running,
                     detached_tabs: &self.detached_tabs,
                     active_viewports: &self.active_viewports,
+                    palette: &palette,
                     terminal_actions: &mut terminal_actions,
                     send_actions: &mut send_actions,
                     detach_requests: &mut detach_requests,
@@ -851,7 +927,7 @@ impl eframe::App for BaudCraftApp {
         self.handle_send_actions(send_actions);
 
         // 4. Render any popped-out secondary OS monitor viewports
-        self.render_detached_viewports(&ctx);
+        self.render_detached_viewports(&ctx, &palette);
     }
 
     fn on_exit(&mut self) {
@@ -868,6 +944,7 @@ struct WorkbenchTabViewer<'a> {
     is_periodic_running: bool,
     detached_tabs: &'a HashSet<DockTab>,
     active_viewports: &'a ViewportRegistry,
+    palette: &'a ThemePalette,
     terminal_actions: &'a mut Vec<TerminalAction>,
     send_actions: &'a mut Vec<SendAction>,
     detach_requests: &'a mut Vec<DockTab>,
@@ -894,7 +971,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                         "「{}」已在独立窗口中显示（关闭独立窗口或点击「重置布局」可收回）",
                         tab.title()
                     ))
-                    .color(theme::TEXT_MUTED),
+                    .color(self.palette.text_muted),
                 );
             });
             return;
@@ -908,6 +985,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.terminal_buffer,
                     self.transport_state,
                     self.available_port_count,
+                    self.palette,
                 ));
             }
             DockTab::SendControl => {
@@ -916,6 +994,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.send_state,
                     self.transport_state,
                     self.is_periodic_running,
+                    self.palette,
                 ));
             }
         }
@@ -984,6 +1063,9 @@ mod tests {
             dock_state: build_default_dock_state(),
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
+            theme_mode: ThemeMode::Light,
+            main_hwnd: None,
+            dwm_sync_frames_remaining: 0,
         }
     }
 
@@ -1294,5 +1376,27 @@ mod tests {
         app.transport_state = TransportState::Disconnected;
         app.apply_refreshed_ports(vec![other_port]);
         assert_eq!(app.config.port_name, "COM12");
+    }
+
+    #[test]
+    fn test_toggle_theme_updates_mode_context_theme_and_arms_dwm_sync() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, app.theme_mode);
+
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::ToggleTheme]);
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(app.dwm_sync_frames_remaining, 2);
+
+        app.toggle_theme(&ctx);
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert_eq!(app.dwm_sync_frames_remaining, 2);
     }
 }

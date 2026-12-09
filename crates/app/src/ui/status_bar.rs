@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use baudcraft_core::{DataBits, ParityMode, SerialConfig, StopBitsMode, TransportState};
 use baudcraft_transports::{LogSinkConfig, SessionStatsSnapshot};
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 /// Disk capture file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,25 +208,30 @@ pub fn render_status_bar(
     ui: &mut egui::Ui,
     state: &mut StatusBarState,
     snapshot: &StatusSnapshot<'_>,
+    palette: &ThemePalette,
 ) -> Vec<StatusBarAction> {
     let mut actions = Vec::new();
+    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
 
     // Optional alert / operational notice strip above main status line
     if let Some(ref notice) = state.notice {
         let (bg, border, text_color, prefix) = match notice.severity {
             NoticeSeverity::Info => (
-                theme::BG_ELEVATED,
-                theme::ACCENT_CYAN,
-                theme::TEXT_PRIMARY,
+                palette.info_surface_bg(),
+                palette.accent,
+                palette.accent,
                 "提示",
             ),
-            NoticeSeverity::Warning => {
-                (theme::BG_ELEVATED, theme::TX_AMBER, theme::TX_AMBER, "警告")
-            }
+            NoticeSeverity::Warning => (
+                palette.warning_surface_bg(),
+                palette.tx_amber,
+                palette.tx_amber,
+                "警告",
+            ),
             NoticeSeverity::Error => (
-                Color32::from_rgb(0x33, 0x16, 0x1E),
-                theme::ALERT_RED,
-                theme::ALERT_RED,
+                palette.error_surface_bg(),
+                palette.alert_red,
+                palette.alert_red,
                 "错误",
             ),
         };
@@ -234,8 +239,8 @@ pub fn render_status_bar(
         egui::Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0, border))
-            .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
-            .inner_margin(egui::Margin::symmetric(8, 3))
+            .corner_radius(control_radius)
+            .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -243,7 +248,7 @@ pub fn render_status_bar(
                             .strong()
                             .color(text_color),
                     );
-                    ui.label(RichText::new(&notice.message).color(theme::TEXT_PRIMARY));
+                    ui.label(RichText::new(&notice.message).color(palette.text_primary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("关闭提示").clicked() {
                             dismissed = true;
@@ -272,22 +277,28 @@ pub fn render_status_bar(
                         format_framing_tag(snapshot.config)
                     ))
                     .strong()
-                    .color(theme::RX_GREEN),
+                    .color(palette.rx_green),
                 );
             }
             TransportState::Connecting => {
                 ui.label(
                     RichText::new(format!("◐ 连接中 ({})...", snapshot.config.port_name))
                         .strong()
-                        .color(theme::TX_AMBER),
+                        .color(palette.tx_amber),
                 );
             }
             TransportState::Error(err) => {
-                ui.label(RichText::new("✖ 连接异常").strong().color(theme::ALERT_RED));
-                ui.label(RichText::new(err.to_string()).color(theme::ALERT_RED));
+                ui.label(
+                    RichText::new("✖ 连接异常")
+                        .strong()
+                        .color(palette.alert_red),
+                );
+                ui.label(RichText::new(err.to_string()).color(palette.alert_red));
                 let reconnect_btn =
                     egui::Button::new(RichText::new("一键重连").strong().color(Color32::WHITE))
-                        .fill(theme::ALERT_RED);
+                        .fill(palette.alert_red)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(control_radius);
                 if ui
                     .add(reconnect_btn)
                     .on_hover_text("重新扫描串口并按 VID:PID / 序列号自动匹配重连")
@@ -299,7 +310,7 @@ pub fn render_status_bar(
             TransportState::Disconnected => {
                 if snapshot.available_port_count == 0 {
                     ui.label(
-                        RichText::new("○ 无可用串口（插入设备后请刷新）").color(theme::TEXT_MUTED),
+                        RichText::new("○ 无可用串口（插入设备后请刷新）").color(palette.text_muted),
                     );
                 } else {
                     ui.label(
@@ -307,7 +318,7 @@ pub fn render_status_bar(
                             "○ 未连接（发现 {} 个端口）",
                             snapshot.available_port_count
                         ))
-                        .color(theme::TEXT_MUTED),
+                        .color(palette.text_muted),
                     );
                 }
             }
@@ -323,7 +334,7 @@ pub fn render_status_bar(
                 format_byte_count(snapshot.stats.rx_bytes)
             ))
             .monospace()
-            .color(theme::RX_GREEN),
+            .color(palette.rx_green),
         );
         ui.label(
             RichText::new(format!(
@@ -332,21 +343,21 @@ pub fn render_status_bar(
                 format_byte_count(snapshot.stats.tx_bytes)
             ))
             .monospace()
-            .color(theme::TX_AMBER),
+            .color(palette.tx_amber),
         );
 
         ui.separator();
 
         // 3. Explicit backpressure drop counters (highlighted when > 0)
         let rx_drop_color = if snapshot.stats.rx_dropped > 0 {
-            theme::ALERT_RED
+            palette.alert_red
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         };
         let tx_drop_color = if snapshot.stats.tx_dropped > 0 {
-            theme::TX_AMBER
+            palette.tx_amber
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         };
         ui.label(
             RichText::new(format!("RX丢包: {}", snapshot.stats.rx_dropped))
@@ -368,14 +379,14 @@ pub fn render_status_bar(
                     snapshot.log_dropped, snapshot.log_errors
                 ))
                 .monospace()
-                .color(theme::ALERT_RED),
+                .color(palette.alert_red),
             );
         }
 
         ui.separator();
 
         // 4. Direct-to-disk capture controls (.bin / .log)
-        ui.label(RichText::new("落盘抓包").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("落盘抓包").color(palette.text_muted));
         let mut selected_fmt = state.log_format;
         ui.add_enabled_ui(!snapshot.is_logging, |ui| {
             egui::ComboBox::from_id_salt("status_log_format")
@@ -407,8 +418,10 @@ pub fn render_status_bar(
 
         if snapshot.is_logging {
             let stop_btn =
-                egui::Button::new(RichText::new("停止落盘").strong().color(Color32::WHITE))
-                    .fill(theme::ALERT_RED);
+                egui::Button::new(RichText::new("停止落盘").strong().color(palette.alert_red))
+                    .fill(palette.error_surface_bg())
+                    .stroke(Stroke::new(1.0, palette.alert_red))
+                    .corner_radius(control_radius);
             if ui
                 .add(stop_btn)
                 .on_hover_text("立即冲刷缓冲区并关闭抓包文件")
@@ -416,13 +429,19 @@ pub fn render_status_bar(
             {
                 actions.push(StatusBarAction::StopLogging);
             }
-            ui.label(RichText::new("● 录盘中").color(theme::RX_GREEN));
+            ui.label(RichText::new("● 录盘中").color(palette.rx_green));
         } else {
             let path_non_empty = !state.log_path_input.trim().is_empty();
             let is_connected = matches!(snapshot.transport_state, TransportState::Connected);
             let can_start = is_connected && snapshot.has_session && path_non_empty;
             if ui
-                .add_enabled(can_start, egui::Button::new("开始落盘"))
+                .add_enabled(
+                    can_start,
+                    egui::Button::new("开始落盘")
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius),
+                )
                 .on_disabled_hover_text(if !is_connected || !snapshot.has_session {
                     "请先连接串口后再开启高速落盘抓包"
                 } else {

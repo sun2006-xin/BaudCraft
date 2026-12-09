@@ -2,9 +2,9 @@
 //! deduplicated send history, and generation-guarded periodic transmission controls.
 
 use baudcraft_core::{HexParseError, TransportState, validate_and_parse_hex};
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{CornerRadius, RichText, Stroke, Vec2};
 
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 /// Maximum number of deduplicated entries retained in the send history dropdown.
 pub const MAX_SEND_HISTORY: usize = 50;
@@ -160,9 +160,11 @@ pub fn render_send_panel(
     state: &mut SendPanelState,
     transport_state: &TransportState,
     is_periodic_running: bool,
+    palette: &ThemePalette,
 ) -> Vec<SendAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
+    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
 
     // Pure read-only validation of current input & periodic interval
     let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
@@ -180,7 +182,7 @@ pub fn render_send_panel(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
 
-        ui.label(RichText::new("发送格式").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("发送格式").color(palette.text_muted));
         ui.add_enabled_ui(editor_editable, |ui| {
             ui.selectable_value(&mut state.mode, SendMode::Ascii, "ASCII")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
@@ -190,7 +192,7 @@ pub fn render_send_panel(
 
         ui.separator();
 
-        ui.label(RichText::new("尾缀").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("尾缀").color(palette.text_muted));
         ui.add_enabled_ui(editor_editable, |ui| {
             egui::ComboBox::from_id_salt("send_line_ending_combo")
                 .selected_text(state.line_ending.label())
@@ -217,7 +219,7 @@ pub fn render_send_panel(
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     if state.history.is_empty() {
-                        ui.label(RichText::new("暂无发送历史").color(theme::TEXT_MUTED));
+                        ui.label(RichText::new("暂无发送历史").color(palette.text_muted));
                     } else {
                         let mut picked: Option<String> = None;
                         for item in &state.history {
@@ -240,7 +242,7 @@ pub fn render_send_panel(
                 ui.label(
                     RichText::new(format!("{} 字节", payload.len()))
                         .monospace()
-                        .color(theme::TEXT_MUTED),
+                        .color(palette.text_muted),
                 );
             });
         }
@@ -251,11 +253,11 @@ pub fn render_send_panel(
     // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`;
     // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
     let input_stroke = if hex_error.is_some() {
-        Stroke::new(1.5, theme::ALERT_RED)
+        Stroke::new(1.5, palette.alert_red)
     } else if is_periodic_running {
-        Stroke::new(1.0, theme::TX_AMBER)
+        Stroke::new(1.0, palette.tx_amber)
     } else {
-        Stroke::new(1.0, theme::BORDER)
+        Stroke::new(1.0, palette.border)
     };
     let hint = match state.mode {
         SendMode::Ascii => "输入待发送的 ASCII / UTF-8 文本（支持中文输入法）...",
@@ -263,10 +265,10 @@ pub fn render_send_panel(
     };
 
     egui::Frame::new()
-        .fill(theme::BG_BASE)
+        .fill(palette.input_bg())
         .stroke(input_stroke)
-        .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
-        .inner_margin(egui::Margin::same(6))
+        .corner_radius(control_radius)
+        .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             let desired_height = (ui.available_height() - 56.0).clamp(48.0, 180.0);
             egui::ScrollArea::vertical()
@@ -288,13 +290,13 @@ pub fn render_send_panel(
 
     if is_periodic_running {
         ui.add_space(2.0);
-        ui.label(RichText::new(PERIODIC_LOCK_HINT).color(theme::TX_AMBER));
+        ui.label(RichText::new(PERIODIC_LOCK_HINT).color(palette.tx_amber));
     }
 
     // Display precise Hex validation error directly underneath without touching `state.input`
     if let Some(ref err) = hex_error {
         ui.add_space(2.0);
-        ui.label(RichText::new(err).color(theme::ALERT_RED));
+        ui.label(RichText::new(err).color(palette.alert_red));
     }
 
     ui.add_space(theme::GRID_UNIT * 0.5);
@@ -307,15 +309,21 @@ pub fn render_send_panel(
         ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
 
         let send_btn = egui::Button::new(RichText::new("发送").strong().color(if can_send_once {
-            theme::BG_BASE
+            palette.accent_fg
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         }))
         .fill(if can_send_once {
-            theme::ACCENT_CYAN
+            palette.accent
         } else {
-            theme::BG_ELEVATED
-        });
+            palette.bg_elevated
+        })
+        .stroke(if can_send_once {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, palette.border)
+        })
+        .corner_radius(control_radius);
 
         let disabled_reason = if !is_connected {
             "串口未连接，请先打开串口"
@@ -340,17 +348,17 @@ pub fn render_send_panel(
         ui.separator();
 
         // Periodic TX controls
-        ui.label(RichText::new("定时周期 (ms)").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("定时周期 (ms)").color(palette.text_muted));
         let interval_stroke = if interval_res.is_err() {
-            Stroke::new(1.5, theme::ALERT_RED)
+            Stroke::new(1.5, palette.alert_red)
         } else {
-            Stroke::new(1.0, theme::BORDER)
+            Stroke::new(1.0, palette.border)
         };
         let interval_resp = egui::Frame::new()
-            .fill(theme::BG_BASE)
+            .fill(palette.input_bg())
             .stroke(interval_stroke)
-            .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
-            .inner_margin(egui::Margin::symmetric(4, 1))
+            .corner_radius(control_radius)
+            .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 ui.add_enabled(
                     !is_periodic_running,
@@ -367,8 +375,10 @@ pub fn render_send_panel(
 
         if is_periodic_running {
             let stop_btn =
-                egui::Button::new(RichText::new("停止定时").strong().color(Color32::WHITE))
-                    .fill(theme::ALERT_RED);
+                egui::Button::new(RichText::new("停止定时").strong().color(palette.alert_red))
+                    .fill(palette.error_surface_bg())
+                    .stroke(Stroke::new(1.0, palette.alert_red))
+                    .corner_radius(control_radius);
             if ui
                 .add(stop_btn)
                 .on_hover_text("立即停止定时发送并推进代际丢弃队列残留帧")
@@ -376,7 +386,7 @@ pub fn render_send_panel(
             {
                 actions.push(SendAction::StopPeriodic);
             }
-            ui.label(RichText::new("定时发送运行中").color(theme::TX_AMBER));
+            ui.label(RichText::new("定时发送运行中").color(palette.tx_amber));
         } else {
             let can_start_periodic = can_send_once && interval_res.is_ok();
             let periodic_disabled_reason = if !is_connected {
@@ -393,7 +403,13 @@ pub fn render_send_panel(
             };
 
             if ui
-                .add_enabled(can_start_periodic, egui::Button::new("启动定时"))
+                .add_enabled(
+                    can_start_periodic,
+                    egui::Button::new("启动定时")
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius),
+                )
                 .on_disabled_hover_text(periodic_disabled_reason)
                 .clicked()
                 && let (Ok(interval_ms), Some(payload)) = (interval_res.as_ref(), payload_ready)
@@ -409,7 +425,7 @@ pub fn render_send_panel(
 
     if !is_periodic_running && let Err(ref err) = interval_res {
         ui.add_space(2.0);
-        ui.label(RichText::new(err).color(theme::ALERT_RED));
+        ui.label(RichText::new(err).color(palette.alert_red));
     }
 
     actions

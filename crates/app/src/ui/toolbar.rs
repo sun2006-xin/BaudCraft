@@ -5,9 +5,9 @@ use baudcraft_core::{
     DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, SerialConfig, StopBitsMode,
     TransportState,
 };
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{CornerRadius, RichText, Stroke, Vec2};
 
-use crate::theme;
+use crate::theme::{self, ThemeMode, ThemePalette};
 
 /// User-triggered actions emitted by the top toolbar for the application controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub enum ToolbarAction {
     SetRts(bool),
     ApplyBaudRate(u32),
     ResetLayout,
+    ToggleTheme,
 }
 
 /// Persistent UI state for the top serial configuration bar.
@@ -28,6 +29,7 @@ pub struct ToolbarState {
     pub last_connected_identity: Option<PortInfo>,
     pub baud_input: String,
     pub baud_error: Option<String>,
+    pub custom_baud_mode: bool,
     pub dtr_active: bool,
     pub rts_active: bool,
 }
@@ -40,6 +42,7 @@ impl Default for ToolbarState {
             last_connected_identity: None,
             baud_input: default_cfg.baud_rate.to_string(),
             baud_error: None,
+            custom_baud_mode: !PRESET_BAUD_RATES.contains(&default_cfg.baud_rate),
             dtr_active: default_cfg.initial_dtr,
             rts_active: default_cfg.initial_rts,
         }
@@ -47,10 +50,24 @@ impl Default for ToolbarState {
 }
 
 impl ToolbarState {
-    /// Synchronizes `baud_input` and clears any validation error from a validated baud rate.
+    /// Synchronizes `baud_input`, clears any validation error, and reflects whether `baud_rate`
+    /// is outside the preset table.
     pub fn sync_baud_from_config(&mut self, baud_rate: u32) {
         self.baud_input = baud_rate.to_string();
         self.baud_error = None;
+        self.custom_baud_mode = !PRESET_BAUD_RATES.contains(&baud_rate);
+    }
+
+    /// Selects a standard preset baud rate and collapses the inline custom input box.
+    pub fn select_preset_baud(&mut self, baud_rate: u32) {
+        self.baud_input = baud_rate.to_string();
+        self.baud_error = None;
+        self.custom_baud_mode = false;
+    }
+
+    /// Expands the inline custom numeric baud input box.
+    pub fn enter_custom_baud_mode(&mut self) {
+        self.custom_baud_mode = true;
     }
 
     /// Re-validates `baud_input` and updates `config.baud_rate` when valid (and disconnected).
@@ -360,25 +377,29 @@ pub fn render_toolbar(
     state: &mut ToolbarState,
     config: &mut SerialConfig,
     transport_state: &TransportState,
+    theme_mode: ThemeMode,
+    palette: &ThemePalette,
 ) -> Vec<ToolbarAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
     let is_connecting = matches!(transport_state, TransportState::Connecting);
     let params_editable = !is_connected && !is_connecting;
+    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.75);
 
-        // Brand badge
+        // Brand wordmark
         ui.label(
             RichText::new("BaudCraft")
                 .strong()
-                .color(theme::ACCENT_CYAN),
+                .size(15.0)
+                .color(palette.accent),
         );
         ui.separator();
 
         // Port selector
-        ui.label(RichText::new("端口").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("端口").color(palette.text_muted));
         let selected_label = state
             .ports
             .iter()
@@ -395,12 +416,12 @@ pub fn render_toolbar(
         ui.add_enabled_ui(params_editable, |ui| {
             egui::ComboBox::from_id_salt("toolbar_port_combo")
                 .selected_text(selected_label)
-                .width(220.0)
+                .width(208.0)
                 .show_ui(ui, |ui| {
                     if state.ports.is_empty() {
                         ui.label(
                             RichText::new("未检测到串口设备，请点击「刷新」")
-                                .color(theme::TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     } else {
                         for port in &state.ports {
@@ -421,7 +442,13 @@ pub fn render_toolbar(
         });
 
         let refresh_btn = ui
-            .add_enabled(!is_connecting, egui::Button::new("刷新"))
+            .add_enabled(
+                !is_connecting,
+                egui::Button::new(RichText::new("刷新").color(palette.text_primary))
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
             .on_hover_text("重新扫描系统串口列表 (F5)");
         if refresh_btn.clicked() {
             actions.push(ToolbarAction::RefreshPorts);
@@ -429,23 +456,31 @@ pub fn render_toolbar(
 
         ui.separator();
 
-        // Baud rate preset selector + custom numeric input
-        ui.label(RichText::new("波特率").color(theme::TEXT_MUTED));
-        let preset_text = if PRESET_BAUD_RATES.contains(&config.baud_rate) {
-            config.baud_rate.to_string()
+        // Streamlined baud rate selector: single dropdown with presets + "自定义..." (expands
+        // inline numeric input only when custom mode is chosen or an error is active)
+        ui.label(RichText::new("波特率").color(palette.text_muted));
+        let show_custom_input = state.custom_baud_mode || state.baud_error.is_some();
+        let baud_combo_label = if show_custom_input {
+            if state.baud_error.is_none() {
+                format!("自定义 ({})", config.baud_rate)
+            } else {
+                "自定义".to_string()
+            }
         } else {
-            "自定义".to_string()
+            config.baud_rate.to_string()
         };
 
         ui.add_enabled_ui(!is_connecting, |ui| {
             egui::ComboBox::from_id_salt("toolbar_baud_preset")
-                .selected_text(preset_text)
-                .width(92.0)
+                .selected_text(baud_combo_label)
+                .width(102.0)
                 .show_ui(ui, |ui| {
                     for &rate in PRESET_BAUD_RATES {
-                        let selected = config.baud_rate == rate && state.baud_error.is_none();
+                        let selected = !state.custom_baud_mode
+                            && config.baud_rate == rate
+                            && state.baud_error.is_none();
                         if ui.selectable_label(selected, rate.to_string()).clicked() {
-                            state.sync_baud_from_config(rate);
+                            state.select_preset_baud(rate);
                             if is_connected {
                                 actions.push(ToolbarAction::ApplyBaudRate(rate));
                             } else {
@@ -453,58 +488,73 @@ pub fn render_toolbar(
                             }
                         }
                     }
+                    ui.separator();
+                    if ui
+                        .selectable_label(state.custom_baud_mode, "自定义...")
+                        .clicked()
+                    {
+                        state.enter_custom_baud_mode();
+                    }
                 });
         });
 
-        let parsed_baud = parse_custom_baud_rate(&state.baud_input);
-        state.baud_error = parsed_baud.as_ref().err().cloned();
-        let baud_stroke = if state.baud_error.is_some() {
-            Stroke::new(1.5, theme::ALERT_RED)
-        } else {
-            Stroke::new(1.0, theme::BORDER)
-        };
+        if show_custom_input {
+            let parsed_baud = parse_custom_baud_rate(&state.baud_input);
+            state.baud_error = parsed_baud.as_ref().err().cloned();
+            let baud_stroke = if state.baud_error.is_some() {
+                Stroke::new(1.5, palette.alert_red)
+            } else {
+                Stroke::new(1.0, palette.border)
+            };
 
-        let baud_edit_resp = egui::Frame::new()
-            .fill(theme::BG_BASE)
-            .stroke(baud_stroke)
-            .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
-            .inner_margin(egui::Margin::symmetric(4, 1))
-            .show(ui, |ui| {
-                ui.add_enabled(
-                    !is_connecting,
-                    egui::TextEdit::singleline(&mut state.baud_input)
-                        .desired_width(84.0)
-                        .frame(egui::Frame::NONE)
-                        .hint_text("自定义 bps"),
-                )
-            })
-            .inner;
+            let baud_edit_resp = egui::Frame::new()
+                .fill(palette.input_bg())
+                .stroke(baud_stroke)
+                .corner_radius(control_radius)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !is_connecting,
+                        egui::TextEdit::singleline(&mut state.baud_input)
+                            .desired_width(82.0)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("自定义 bps"),
+                    )
+                })
+                .inner;
 
-        if let Some(ref err) = state.baud_error {
-            baud_edit_resp.clone().on_hover_text(err);
-        } else if let Ok(valid_rate) = parsed_baud {
-            if !is_connected {
-                config.baud_rate = valid_rate;
-            } else if baud_edit_resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && valid_rate != config.baud_rate
-            {
-                actions.push(ToolbarAction::ApplyBaudRate(valid_rate));
+            if let Some(ref err) = state.baud_error {
+                baud_edit_resp.clone().on_hover_text(err);
+            } else if let Ok(valid_rate) = parsed_baud {
+                if !is_connected {
+                    config.baud_rate = valid_rate;
+                } else if baud_edit_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && valid_rate != config.baud_rate
+                {
+                    actions.push(ToolbarAction::ApplyBaudRate(valid_rate));
+                }
             }
-        }
 
-        if is_connected {
-            let can_apply_baud = parsed_baud
-                .as_ref()
-                .ok()
-                .is_some_and(|&r| r != config.baud_rate);
-            if ui
-                .add_enabled(can_apply_baud, egui::Button::new("应用"))
-                .on_hover_text("在线热更新串口波特率")
-                .clicked()
-                && let Ok(rate) = parsed_baud
-            {
-                actions.push(ToolbarAction::ApplyBaudRate(rate));
+            if is_connected {
+                let can_apply_baud = parsed_baud
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|&r| r != config.baud_rate);
+                if ui
+                    .add_enabled(
+                        can_apply_baud,
+                        egui::Button::new("应用")
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(control_radius),
+                    )
+                    .on_hover_text("在线热更新串口波特率")
+                    .clicked()
+                    && let Ok(rate) = parsed_baud
+                {
+                    actions.push(ToolbarAction::ApplyBaudRate(rate));
+                }
             }
         }
 
@@ -615,30 +665,46 @@ pub fn render_toolbar(
 
         ui.separator();
 
-        // Primary Connect / Disconnect action button
+        // Primary Connect / Disconnect CTA button (distinct visual hierarchy)
         if is_connected {
-            let btn = egui::Button::new(RichText::new("断开连接").strong().color(Color32::WHITE))
-                .fill(theme::ALERT_RED);
-            if ui.add(btn).clicked() {
+            let btn =
+                egui::Button::new(RichText::new("关闭串口").strong().color(palette.alert_red))
+                    .fill(palette.error_surface_bg())
+                    .stroke(Stroke::new(1.0, palette.alert_red))
+                    .corner_radius(control_radius);
+            if ui
+                .add(btn)
+                .on_hover_text("断开当前串口会话并释放系统句柄")
+                .clicked()
+            {
                 actions.push(ToolbarAction::Disconnect);
             }
         } else if is_connecting {
             ui.add_enabled(
                 false,
-                egui::Button::new(RichText::new("连接中...").color(theme::TX_AMBER)),
+                egui::Button::new(RichText::new("连接中...").color(palette.tx_amber))
+                    .fill(palette.warning_surface_bg())
+                    .stroke(Stroke::new(1.0, palette.tx_amber))
+                    .corner_radius(control_radius),
             );
         } else {
             let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
             let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
-                theme::BG_BASE
+                palette.accent_fg
             } else {
-                theme::TEXT_MUTED
+                palette.text_muted
             }))
             .fill(if can_connect {
-                theme::ACCENT_CYAN
+                palette.accent
             } else {
-                theme::BG_ELEVATED
-            });
+                palette.bg_elevated
+            })
+            .stroke(if can_connect {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0, palette.border)
+            })
+            .corner_radius(control_radius);
 
             let resp = ui.add_enabled(can_connect, btn).on_disabled_hover_text(
                 if config.port_name.trim().is_empty() {
@@ -655,19 +721,42 @@ pub fn render_toolbar(
             }
         }
 
-        if ui
-            .button("重置布局")
-            .on_hover_text("恢复默认停靠布局并收回独立窗口")
-            .clicked()
-        {
-            actions.push(ToolbarAction::ResetLayout);
-        }
+        // Right-aligned utility controls: one-click Light/Dark theme switch & layout reset
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let theme_btn = egui::Button::new(
+                RichText::new(theme_mode.toggle_button_label())
+                    .strong()
+                    .color(palette.text_primary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(control_radius);
+            if ui
+                .add(theme_btn)
+                .on_hover_text(theme_mode.toggle_hover_text())
+                .clicked()
+            {
+                actions.push(ToolbarAction::ToggleTheme);
+            }
+
+            let reset_btn = egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius);
+            if ui
+                .add(reset_btn)
+                .on_hover_text("恢复默认停靠布局并收回独立窗口")
+                .clicked()
+            {
+                actions.push(ToolbarAction::ResetLayout);
+            }
+        });
     });
 
     // Inline error hint row whenever custom baud rate validation fails
     if let Some(ref err) = state.baud_error {
-        ui.add_space(2.0);
-        ui.label(RichText::new(format!("波特率校验失败: {err}")).color(theme::ALERT_RED));
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("波特率校验失败: {err}")).color(palette.alert_red));
     }
 
     actions
@@ -922,5 +1011,29 @@ mod tests {
                 .is_err()
         );
         assert_eq!(cfg.port_name, "COM3");
+    }
+
+    #[test]
+    fn test_custom_baud_mode_toggle_and_preset_sync() {
+        let mut state = ToolbarState::default();
+        // Default 115200 is a preset -> inline custom input stays collapsed
+        assert!(!state.custom_baud_mode);
+        assert_eq!(state.baud_input, "115200");
+
+        // Entering custom mode reveals inline input
+        state.enter_custom_baud_mode();
+        assert!(state.custom_baud_mode);
+
+        // Syncing a non-preset baud rate keeps custom mode expanded
+        state.sync_baud_from_config(250_000);
+        assert!(state.custom_baud_mode);
+        assert_eq!(state.baud_input, "250000");
+        assert!(state.baud_error.is_none());
+
+        // Selecting a preset collapses custom mode and updates buffer cleanly
+        state.select_preset_baud(921_600);
+        assert!(!state.custom_baud_mode);
+        assert_eq!(state.baud_input, "921600");
+        assert!(state.baud_error.is_none());
     }
 }

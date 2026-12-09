@@ -1,4 +1,5 @@
-//! Industrial dark theme tokens, Windows system CJK font probing, and FontAtlas garble guard.
+//! Dual Light/Dark design system (Apple/Linear aesthetic), Windows system CJK font probing,
+//! and FontAtlas garble protection guard.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -7,37 +8,216 @@ use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Vec2};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Stroke, Vec2,
+};
 
-/// Primary background canvas (`#141619`).
-pub const BG_BASE: Color32 = Color32::from_rgb(0x14, 0x16, 0x19);
-/// Panel and window surface fill (`#1C1F24`).
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x24);
-/// Subtle elevated control fill (`#23272F`).
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x27, 0x2F);
-/// Hovered control fill (`#2A303A`).
-pub const BG_HOVERED: Color32 = Color32::from_rgb(0x2A, 0x30, 0x3A);
-/// Crisp 1pt structural border (`#2B3038`).
-pub const BORDER: Color32 = Color32::from_rgb(0x2B, 0x30, 0x38);
-/// Oscilloscope cyan primary accent (`#00B4D8`).
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x00, 0xB4, 0xD8);
-/// Receive channel indicator green (`#38B000`).
-pub const RX_GREEN: Color32 = Color32::from_rgb(0x38, 0xB0, 0x00);
-/// Transmit channel indicator amber (`#FFB703`).
-pub const TX_AMBER: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x03);
-/// Alert / error crimson (`#EF476F`).
-pub const ALERT_RED: Color32 = Color32::from_rgb(0xEF, 0x47, 0x6F);
-/// Primary high-contrast foreground text (`#E6EDF3`).
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xED, 0xF3);
-/// Secondary muted foreground text (`#8B949E`).
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
-/// Cyan-tinted dark selection background (`#0C3B4A`).
-pub const SELECTION_BG: Color32 = Color32::from_rgb(0x0C, 0x3B, 0x4A);
+/// Active visual theme mode for the BaudCraft workbench.
+///
+/// Defaults to [`ThemeMode::Light`] (clean Apple/Linear minimalist white).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Returns the opposite theme mode for one-click toggling.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+
+    /// Returns `true` when dark theme is active.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+
+    /// Converts into `egui::Theme`.
+    #[must_use]
+    pub const fn to_egui_theme(self) -> egui::Theme {
+        match self {
+            Self::Light => egui::Theme::Light,
+            Self::Dark => egui::Theme::Dark,
+        }
+    }
+
+    /// Converts into `egui::SystemTheme` for `ViewportCommand::SetTheme`.
+    #[must_use]
+    pub const fn to_system_theme(self) -> egui::SystemTheme {
+        match self {
+            Self::Light => egui::SystemTheme::Light,
+            Self::Dark => egui::SystemTheme::Dark,
+        }
+    }
+
+    /// Concise top-toolbar toggle button label reflecting the active mode.
+    #[must_use]
+    pub const fn toggle_button_label(self) -> &'static str {
+        match self {
+            Self::Light => "☀ 浅色",
+            Self::Dark => "🌙 深色",
+        }
+    }
+
+    /// Hover tooltip explaining the one-click theme switch action.
+    #[must_use]
+    pub const fn toggle_hover_text(self) -> &'static str {
+        match self {
+            Self::Light => "当前：白色简约主题 — 点击切换为深邃暗黑",
+            Self::Dark => "当前：深邃暗黑主题 — 点击切换为白色简约",
+        }
+    }
+}
+
+/// Complete semantic color palette for a [`ThemeMode`], including 8 high-contrast waveform channel
+/// colors shared across all workbench panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg_base: Color32,
+    pub bg_panel: Color32,
+    pub bg_elevated: Color32,
+    pub bg_hovered: Color32,
+    pub border: Color32,
+    pub accent: Color32,
+    pub accent_fg: Color32,
+    pub rx_green: Color32,
+    pub tx_amber: Color32,
+    pub alert_red: Color32,
+    pub text_primary: Color32,
+    pub text_muted: Color32,
+    pub selection_bg: Color32,
+    pub titlebar_bg: Color32,
+    pub titlebar_text: Color32,
+    pub channel_colors: [Color32; 8],
+}
+
+/// Minimalist Light palette (Apple / Linear inspired).
+pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    bg_base: Color32::from_rgb(0xF6, 0xF8, 0xFA),
+    bg_panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    bg_elevated: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+    bg_hovered: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    border: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    accent: Color32::from_rgb(0x02, 0x84, 0xC7),
+    accent_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    rx_green: Color32::from_rgb(0x16, 0xA3, 0x4A),
+    tx_amber: Color32::from_rgb(0xD9, 0x77, 0x06),
+    alert_red: Color32::from_rgb(0xDC, 0x26, 0x26),
+    text_primary: Color32::from_rgb(0x0F, 0x17, 0x2A),
+    text_muted: Color32::from_rgb(0x64, 0x74, 0x8B),
+    selection_bg: Color32::from_rgb(0xDB, 0xEA, 0xFE),
+    titlebar_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    titlebar_text: Color32::from_rgb(0x0F, 0x17, 0x2A),
+    channel_colors: [
+        Color32::from_rgb(0x02, 0x84, 0xC7), // Cobalt Blue
+        Color32::from_rgb(0x16, 0xA3, 0x4A), // Emerald Green
+        Color32::from_rgb(0xEA, 0x58, 0x0C), // Warm Orange
+        Color32::from_rgb(0xDB, 0x27, 0x77), // Magenta Rose
+        Color32::from_rgb(0x7C, 0x3A, 0xED), // Violet Purple
+        Color32::from_rgb(0x0D, 0x94, 0x88), // Teal Cyan
+        Color32::from_rgb(0xDC, 0x26, 0x26), // Brick Red
+        Color32::from_rgb(0x4F, 0x46, 0xE5), // Indigo
+    ],
+};
+
+/// Refined Deep Modern Dark palette (Linear / GitHub Dark inspired).
+pub const DARK_PALETTE: ThemePalette = ThemePalette {
+    bg_base: Color32::from_rgb(0x0F, 0x11, 0x17),
+    bg_panel: Color32::from_rgb(0x16, 0x1A, 0x23),
+    bg_elevated: Color32::from_rgb(0x1E, 0x24, 0x30),
+    bg_hovered: Color32::from_rgb(0x28, 0x30, 0x40),
+    border: Color32::from_rgb(0x2B, 0x33, 0x44),
+    accent: Color32::from_rgb(0x38, 0xBD, 0xF8),
+    accent_fg: Color32::from_rgb(0x08, 0x2F, 0x49),
+    rx_green: Color32::from_rgb(0x22, 0xC5, 0x5E),
+    tx_amber: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+    alert_red: Color32::from_rgb(0xF4, 0x3F, 0x5E),
+    text_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+    text_muted: Color32::from_rgb(0x94, 0xA3, 0xB8),
+    selection_bg: Color32::from_rgb(0x0C, 0x4A, 0x6E),
+    titlebar_bg: Color32::from_rgb(0x16, 0x1A, 0x23),
+    titlebar_text: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+    channel_colors: [
+        Color32::from_rgb(0x38, 0xBD, 0xF8), // Sky Cyan
+        Color32::from_rgb(0x4A, 0xDE, 0x80), // Luminous Emerald
+        Color32::from_rgb(0xFB, 0x92, 0x3C), // Warm Amber
+        Color32::from_rgb(0xF4, 0x72, 0xB6), // Soft Rose
+        Color32::from_rgb(0xA7, 0x8B, 0xFA), // Lavender Violet
+        Color32::from_rgb(0x2D, 0xD4, 0xBF), // Aqua Teal
+        Color32::from_rgb(0xFB, 0x71, 0x85), // Coral Red
+        Color32::from_rgb(0x81, 0x8C, 0xF8), // Periwinkle Indigo
+    ],
+};
+
+impl ThemePalette {
+    /// Returns the semantic color palette for `mode`.
+    #[must_use]
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => LIGHT_PALETTE,
+            ThemeMode::Dark => DARK_PALETTE,
+        }
+    }
+
+    /// Returns `true` when this palette represents a dark surface.
+    #[must_use]
+    pub const fn is_dark(&self) -> bool {
+        self.bg_base.r() < 128
+    }
+
+    /// Surface fill for text input fields and recessed code/terminal editors.
+    #[must_use]
+    pub const fn input_bg(&self) -> Color32 {
+        if self.is_dark() {
+            self.bg_base
+        } else {
+            self.bg_panel
+        }
+    }
+
+    /// Soft tinted surface fill for error notices and danger-outline action buttons.
+    #[must_use]
+    pub const fn error_surface_bg(&self) -> Color32 {
+        if self.is_dark() {
+            Color32::from_rgb(0x2D, 0x14, 0x1C)
+        } else {
+            Color32::from_rgb(0xFE, 0xF2, 0xF2)
+        }
+    }
+
+    /// Soft tinted surface fill for warning notices and connecting indicators.
+    #[must_use]
+    pub const fn warning_surface_bg(&self) -> Color32 {
+        if self.is_dark() {
+            Color32::from_rgb(0x2B, 0x21, 0x12)
+        } else {
+            Color32::from_rgb(0xFF, 0xFB, 0xEB)
+        }
+    }
+
+    /// Soft tinted surface fill for informational notices.
+    #[must_use]
+    pub const fn info_surface_bg(&self) -> Color32 {
+        if self.is_dark() {
+            Color32::from_rgb(0x13, 0x23, 0x33)
+        } else {
+            Color32::from_rgb(0xF0, 0xF9, 0xFF)
+        }
+    }
+}
 
 /// Base spatial grid unit in logical points (8pt grid system).
 pub const GRID_UNIT: f32 = 8.0;
-/// Crisp industrial corner radius (half grid unit).
-pub const CORNER_RADIUS: u8 = 4;
+/// Refined rounded corner radius for buttons, inputs, and badges (6pt).
+pub const CORNER_RADIUS: u8 = 6;
+/// Elevated panel / popup / card corner radius (8pt).
+pub const PANEL_CORNER_RADIUS: u8 = 8;
 
 /// Registered font key for the runtime-probed system CJK fallback font.
 pub const CJK_FALLBACK_FONT_NAME: &str = "baudcraft_cjk_fallback";
@@ -275,66 +455,95 @@ pub fn build_font_definitions(candidates: &[FontCandidate]) -> FontDefinitions {
     fonts
 }
 
-/// Constructs the industrial dark [`egui::Visuals`] palette.
-pub fn industrial_dark_visuals() -> egui::Visuals {
-    let mut visuals = egui::Visuals::dark();
-    let radius = CornerRadius::same(CORNER_RADIUS);
+/// Constructs refined [`egui::Visuals`] for the specified [`ThemeMode`].
+#[must_use]
+pub fn visuals_for_mode(mode: ThemeMode) -> egui::Visuals {
+    let palette = ThemePalette::for_mode(mode);
+    let mut visuals = if mode.is_dark() {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
 
-    visuals.dark_mode = true;
-    visuals.extreme_bg_color = BG_BASE;
-    visuals.faint_bg_color = BG_BASE;
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_PANEL;
-    visuals.text_edit_bg_color = Some(BG_BASE);
-    visuals.weak_text_color = Some(TEXT_MUTED);
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.window_corner_radius = radius;
-    visuals.menu_corner_radius = radius;
-    visuals.hyperlink_color = ACCENT_CYAN;
-    visuals.warn_fg_color = TX_AMBER;
-    visuals.error_fg_color = ALERT_RED;
+    let control_radius = CornerRadius::same(CORNER_RADIUS);
+    let panel_radius = CornerRadius::same(PANEL_CORNER_RADIUS);
 
-    visuals.selection.bg_fill = SELECTION_BG;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_CYAN);
-    visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT_CYAN);
+    visuals.dark_mode = mode.is_dark();
+    visuals.extreme_bg_color = palette.input_bg();
+    visuals.faint_bg_color = palette.bg_elevated;
+    visuals.panel_fill = palette.bg_panel;
+    visuals.window_fill = palette.bg_panel;
+    visuals.text_edit_bg_color = Some(palette.input_bg());
+    visuals.weak_text_color = Some(palette.text_muted);
+    visuals.window_stroke = Stroke::new(1.0, palette.border);
+    visuals.window_corner_radius = panel_radius;
+    visuals.menu_corner_radius = panel_radius;
+    visuals.window_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: if mode.is_dark() {
+            Color32::from_black_alpha(96)
+        } else {
+            Color32::from_black_alpha(18)
+        },
+    };
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: if mode.is_dark() {
+            Color32::from_black_alpha(88)
+        } else {
+            Color32::from_black_alpha(16)
+        },
+    };
+    visuals.hyperlink_color = palette.accent;
+    visuals.warn_fg_color = palette.tx_amber;
+    visuals.error_fg_color = palette.alert_red;
 
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = radius;
+    visuals.selection.bg_fill = palette.selection_bg;
+    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+    visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
 
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = radius;
+    visuals.widgets.noninteractive.bg_fill = palette.bg_panel;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.bg_panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.noninteractive.corner_radius = control_radius;
 
-    visuals.widgets.hovered.bg_fill = BG_HOVERED;
-    visuals.widgets.hovered.weak_bg_fill = BG_HOVERED;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = radius;
+    visuals.widgets.inactive.bg_fill = palette.bg_elevated;
+    visuals.widgets.inactive.weak_bg_fill = palette.bg_elevated;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.inactive.corner_radius = control_radius;
 
-    visuals.widgets.active.bg_fill = SELECTION_BG;
-    visuals.widgets.active.weak_bg_fill = SELECTION_BG;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.active.corner_radius = radius;
+    visuals.widgets.hovered.bg_fill = palette.bg_hovered;
+    visuals.widgets.hovered.weak_bg_fill = palette.bg_hovered;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.25, palette.text_primary);
+    visuals.widgets.hovered.corner_radius = control_radius;
 
-    visuals.widgets.open.bg_fill = BG_ELEVATED;
-    visuals.widgets.open.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.open.corner_radius = radius;
+    visuals.widgets.active.bg_fill = palette.selection_bg;
+    visuals.widgets.active.weak_bg_fill = palette.selection_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.25, palette.text_primary);
+    visuals.widgets.active.corner_radius = control_radius;
+
+    visuals.widgets.open.bg_fill = palette.bg_elevated;
+    visuals.widgets.open.weak_bg_fill = palette.bg_elevated;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.open.corner_radius = control_radius;
 
     visuals
 }
 
-/// Constructs the industrial dark [`egui::Style`] following the 8pt spatial grid.
-pub fn industrial_dark_style() -> egui::Style {
+/// Constructs the [`egui::Style`] for `mode` following the airy 8pt spatial grid.
+#[must_use]
+pub fn style_for_mode(mode: ThemeMode) -> egui::Style {
     let mut style = egui::Style {
-        visuals: industrial_dark_visuals(),
+        visuals: visuals_for_mode(mode),
         ..egui::Style::default()
     };
 
@@ -342,60 +551,87 @@ pub fn industrial_dark_style() -> egui::Style {
     style.spacing.item_spacing = Vec2::splat(GRID_UNIT);
     style.spacing.window_margin = Margin::same(grid_i8);
     style.spacing.menu_margin = Margin::same(grid_i8);
-    style.spacing.button_padding = Vec2::new(GRID_UNIT, GRID_UNIT * 0.5);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.indent = GRID_UNIT * 2.0;
-    style.spacing.interact_size = Vec2::new(GRID_UNIT * 5.0, GRID_UNIT * 3.0);
-    style.spacing.icon_spacing = GRID_UNIT * 0.5;
+    style.spacing.interact_size = Vec2::new(GRID_UNIT * 5.0, 28.0);
+    style.spacing.icon_spacing = 6.0;
+    style.spacing.combo_height = 240.0;
 
     style
 }
 
-/// Installs the runtime-probed Windows CJK fallback fonts and industrial dark theme into `ctx`.
-pub fn install_fonts_and_theme(ctx: &egui::Context) {
+/// Applies both Light and Dark styles to `ctx` and activates `mode` explicitly
+/// (never deferring to `ThemePreference::System`, preventing OS/app theme mismatch).
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    ctx.set_style_of(egui::Theme::Light, style_for_mode(ThemeMode::Light));
+    ctx.set_style_of(egui::Theme::Dark, style_for_mode(ThemeMode::Dark));
+    ctx.options_mut(|opt| {
+        opt.fallback_theme = egui::Theme::Light;
+        opt.theme_preference = mode.to_egui_theme().into();
+        opt.sync_window_theme = true;
+    });
+}
+
+/// Installs the runtime-probed Windows CJK fallback fonts and applies `mode` into `ctx`.
+pub fn install_fonts_and_theme(ctx: &egui::Context, mode: ThemeMode) {
     ctx.set_fonts(build_font_definitions(WINDOWS_CJK_FONT_CANDIDATES));
-    ctx.set_style_of(egui::Theme::Dark, industrial_dark_style());
-    ctx.set_theme(egui::Theme::Dark);
+    apply_theme(ctx, mode);
 }
 
 /// Convenience entry point for `eframe::run_native` creation callbacks.
-pub fn install_from_creation_context(cc: &eframe::CreationContext<'_>) {
-    install_fonts_and_theme(&cc.egui_ctx);
+pub fn install_from_creation_context(cc: &eframe::CreationContext<'_>, mode: ThemeMode) {
+    install_fonts_and_theme(&cc.egui_ctx, mode);
 }
 
-/// Constructs an [`egui_dock::Style`] aligned with the industrial dark palette and 8pt grid.
-pub fn industrial_dark_dock_style(style: &egui::Style) -> egui_dock::Style {
+/// Constructs an [`egui_dock::Style`] aligned with `mode`'s palette, subtle hairlines, and 8pt grid.
+#[must_use]
+pub fn dock_style_for_mode(style: &egui::Style, mode: ThemeMode) -> egui_dock::Style {
+    let palette = ThemePalette::for_mode(mode);
     let mut dock = egui_dock::Style::from_egui(style);
-    dock.main_surface_border_stroke = Stroke::new(1.0, BORDER);
-    dock.main_surface_border_rounding = CornerRadius::same(CORNER_RADIUS);
+
+    dock.main_surface_border_stroke = Stroke::new(1.0, palette.border);
+    dock.main_surface_border_rounding = CornerRadius::same(PANEL_CORNER_RADIUS);
 
     dock.separator.width = 1.0;
-    dock.separator.color_idle = BORDER;
-    dock.separator.color_hovered = ACCENT_CYAN;
-    dock.separator.color_dragged = ACCENT_CYAN;
+    dock.separator.color_idle = palette.border;
+    dock.separator.color_hovered = palette.accent;
+    dock.separator.color_dragged = palette.accent;
 
-    dock.tab_bar.bg_fill = BG_BASE;
-    dock.tab_bar.hline_color = BORDER;
-    dock.tab_bar.height = GRID_UNIT * 3.5;
+    dock.tab_bar.bg_fill = palette.bg_base;
+    dock.tab_bar.hline_color = palette.border;
+    dock.tab_bar.height = 32.0;
+    dock.tab_bar.corner_radius = CornerRadius {
+        nw: PANEL_CORNER_RADIUS,
+        ne: PANEL_CORNER_RADIUS,
+        sw: 0,
+        se: 0,
+    };
 
-    dock.tab.active.bg_fill = BG_PANEL;
-    dock.tab.active.outline_color = BORDER;
-    dock.tab.active.text_color = TEXT_PRIMARY;
+    dock.tab.active.bg_fill = palette.bg_panel;
+    dock.tab.active.outline_color = palette.border;
+    dock.tab.active.text_color = palette.text_primary;
 
-    dock.tab.focused.bg_fill = BG_PANEL;
-    dock.tab.focused.outline_color = ACCENT_CYAN;
-    dock.tab.focused.text_color = ACCENT_CYAN;
+    dock.tab.focused.bg_fill = palette.bg_panel;
+    dock.tab.focused.outline_color = palette.accent;
+    dock.tab.focused.text_color = palette.accent;
 
-    dock.tab.inactive.bg_fill = BG_BASE;
-    dock.tab.inactive.outline_color = BORDER;
-    dock.tab.inactive.text_color = TEXT_MUTED;
+    dock.tab.inactive.bg_fill = palette.bg_base;
+    dock.tab.inactive.outline_color = Color32::TRANSPARENT;
+    dock.tab.inactive.text_color = palette.text_muted;
 
-    dock.tab.hovered.bg_fill = BG_HOVERED;
-    dock.tab.hovered.outline_color = ACCENT_CYAN;
-    dock.tab.hovered.text_color = TEXT_PRIMARY;
+    dock.tab.hovered.bg_fill = palette.bg_hovered;
+    dock.tab.hovered.outline_color = palette.border;
+    dock.tab.hovered.text_color = palette.text_primary;
 
-    dock.tab.tab_body.bg_fill = BG_PANEL;
-    dock.tab.tab_body.stroke = Stroke::new(1.0, BORDER);
-    dock.tab.tab_body.inner_margin = Margin::same(GRID_UNIT as i8);
+    dock.tab.tab_body.bg_fill = palette.bg_panel;
+    dock.tab.tab_body.stroke = Stroke::new(1.0, palette.border);
+    dock.tab.tab_body.corner_radius = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: PANEL_CORNER_RADIUS,
+        se: PANEL_CORNER_RADIUS,
+    };
+    dock.tab.tab_body.inner_margin = Margin::same(10);
 
     dock
 }
@@ -508,6 +744,23 @@ mod tests {
     }
 
     #[test]
+    fn test_dual_theme_palettes_have_distinct_surfaces_and_accessible_contrast() {
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert!(light.bg_base.r() > 230 && light.text_primary.r() < 40);
+        assert!(dark.bg_base.r() < 30 && dark.text_primary.r() > 220);
+        assert_eq!(light.channel_colors.len(), 8);
+        assert_eq!(dark.channel_colors.len(), 8);
+        // Verify Light default mode and toggle round-trip
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
+        // Verify distinct titlebar contrast in both themes (never white-on-white or black-on-black)
+        assert!(light.titlebar_bg.r() > 240 && light.titlebar_text.r() < 40);
+        assert!(dark.titlebar_bg.r() < 40 && dark.titlebar_text.r() > 220);
+    }
+
+    #[test]
     fn test_font_candidate_selection_skips_missing_files() {
         let candidates = [
             FontCandidate {
@@ -520,7 +773,6 @@ mod tests {
             },
         ];
         let loaded = load_first_available_cjk_font(&candidates);
-        // 在标准 Windows 环境下命中 msyh.ttc，在无该字体环境下优雅返回 None 不 Panic
         if Path::new(r"C:\Windows\Fonts\msyh.ttc").exists() {
             let font = loaded.expect("msyh.ttc should load on standard Windows");
             assert_eq!(font.index, 0);
@@ -530,7 +782,6 @@ mod tests {
 
     #[test]
     fn test_garbled_text_sanitizer_replaces_private_use_and_dense_replacement_runs() {
-        // 含大量 U+FFFD 与私有区字符的波特率错配乱码行，生僻 CJK/私有区字符应被折叠以保护 FontAtlas
         let garbled = "\u{E001}\u{9FD5}\u{F900}OK";
         let safe = sanitize_for_font_atlas(garbled);
         assert!(!safe.contains('\u{E001}'));
@@ -559,7 +810,6 @@ mod tests {
         let valid_ttc_file = unique_temp_path("small.ttc");
         let dir_path = unique_temp_path("font_dir");
 
-        // Valid 16-byte TTC header: "ttcf" + version 1.0 + numFonts = 3 + 4-byte placeholder
         let ttc_payload: &[u8] = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00";
 
         fs::write(&empty_file, []).expect("create empty temp file");
@@ -576,7 +826,6 @@ mod tests {
         assert!(matches!(dir_err, FontLoadError::NotRegularFile));
         assert!(dir_err.to_string().contains("regular file"));
 
-        // Exceeding size limit returns ExceedsLimit safely
         let limit_err = try_load_font_file(&valid_ttc_file, 2, 4)
             .expect_err("oversized file must fail with FontLoadError::ExceedsLimit");
         assert!(matches!(
@@ -585,7 +834,6 @@ mod tests {
         ));
         assert!(limit_err.to_string().contains("exceeds limit"));
 
-        // Within size limit and numFonts (index 2 < 3) loads bytes and preserves face index
         let loaded = try_load_font_file(&valid_ttc_file, 2, MAX_FONT_FILE_BYTES)
             .expect("valid temp TTC file should load");
         assert_eq!(loaded.index, 2);
@@ -608,7 +856,6 @@ mod tests {
 
         let corrupt_bytes: &[u8] = b"NOT_A_VALID_FONT_FILE";
         let truncated_ttc_bytes: &[u8] = b"ttcf\x00\x01\x00\x00";
-        // TTC header with numFonts = 2 (valid indices: 0, 1; index 2 is out of bounds)
         let oob_ttc_bytes: &[u8] = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02";
         let otto_bytes: &[u8] = b"OTTO\x00\x0C\x00\x00\x00\x00\x00\x00";
         let ttf_bytes: &[u8] = b"\x00\x01\x00\x00\x00\x0C\x00\x00\x00\x00\x00\x00";
@@ -633,16 +880,13 @@ mod tests {
             try_load_font_file(&oob_ttc, 2, MAX_FONT_FILE_BYTES),
             Err(FontLoadError::InvalidFontHeader(_))
         ));
-        // Non-zero index on single-face SFNT must be rejected
         assert!(matches!(
             try_load_font_file(&valid_ttf, 1, MAX_FONT_FILE_BYTES),
             Err(FontLoadError::InvalidFontHeader(_))
         ));
-        // All standard single-face SFNT tags accept index 0
         assert!(try_load_font_file(&valid_ttf, 0, MAX_FONT_FILE_BYTES).is_ok());
         assert!(try_load_font_file(&valid_true, 0, MAX_FONT_FILE_BYTES).is_ok());
 
-        // Probing chain must skip missing, corrupt, truncated, and OOB TTC candidates and load valid_otto
         let missing = Path::new(r"Z:\non_existent\missing_first.ttc");
         let chain = [
             (missing, 0),
@@ -685,19 +929,16 @@ mod tests {
 
     #[test]
     fn test_sanitizer_dense_replacement_threshold_strictly_above_twenty_percent() {
-        // Exact 20% (1 / 5): must NOT trigger dense circuit breaker
         let exact_twenty = "abcd\u{FFFD}";
         let safe_twenty = sanitize_for_font_atlas(exact_twenty);
         assert!(matches!(safe_twenty, Cow::Borrowed(_)));
         assert_eq!(safe_twenty.as_ref(), exact_twenty);
 
-        // 25% (1 / 4 > 20%): triggers dense circuit breaker
         let twenty_five = "abc\u{FFFD}";
         let safe_twenty_five = sanitize_for_font_atlas(twenty_five);
         assert!(matches!(safe_twenty_five, Cow::Owned(_)));
         assert_eq!(safe_twenty_five.as_ref(), "abc·");
 
-        // High-density U+FFFD mixed with CJK and tab: only printable ASCII and '\t' survive
         let dense_mixed = "温度\u{FFFD}\u{FFFD}\tOK";
         let safe_mixed = sanitize_for_font_atlas(dense_mixed);
         assert!(matches!(safe_mixed, Cow::Owned(_)));
@@ -706,8 +947,6 @@ mod tests {
 
     #[test]
     fn test_sanitizer_filters_private_use_bidi_and_control_chars_preserving_valid_cjk() {
-        // Includes BMP PUA, Supplementary PUA, CJK compat, CJK tail (> U+9FA5),
-        // non-tab control chars (NUL, BEL, ESC, CR, LF, DEL), and bidi/format controls.
         let mixed = "传感器\u{E000}\u{F8FF}\u{F0000}\u{F900}\u{9FA6}\u{202E}\u{200F}\u{2066}\u{FEFF}\x00\x07\x1B\r\n\x7F\t正常OK";
         let safe = sanitize_for_font_atlas(mixed);
         assert!(matches!(safe, Cow::Owned(_)));
@@ -730,31 +969,79 @@ mod tests {
     }
 
     #[test]
-    fn test_install_fonts_and_theme_configures_visuals_spacing_and_monospace_order() {
+    fn test_install_fonts_and_dual_theme_switching_updates_visuals_spacing_and_dock_style() {
         let ctx = egui::Context::default();
-        install_fonts_and_theme(&ctx);
+        install_fonts_and_theme(&ctx, ThemeMode::Light);
 
+        // Default startup: crisp Light mode
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let light_palette = ThemePalette::for_mode(ThemeMode::Light);
+        let light_style = ctx.global_style();
+        assert!(!light_style.visuals.dark_mode);
+        assert_eq!(light_style.visuals.panel_fill, light_palette.bg_panel);
+        assert_eq!(light_style.visuals.window_fill, light_palette.bg_panel);
+        assert_eq!(
+            light_style.visuals.window_stroke.color,
+            light_palette.border
+        );
+        assert_eq!(light_style.visuals.hyperlink_color, light_palette.accent);
+        assert_eq!(
+            light_style.visuals.selection.bg_fill,
+            light_palette.selection_bg
+        );
+        assert_eq!(light_style.visuals.text_color(), light_palette.text_primary);
+        assert_eq!(
+            light_style.visuals.weak_text_color(),
+            light_palette.text_muted
+        );
+        assert_eq!(light_style.spacing.item_spacing, Vec2::splat(GRID_UNIT));
+        assert_eq!(light_style.spacing.button_padding, Vec2::new(12.0, 6.0));
+        assert_eq!(
+            light_style.spacing.window_margin,
+            Margin::same(GRID_UNIT as i8)
+        );
+        assert_eq!(
+            light_style.spacing.menu_margin,
+            Margin::same(GRID_UNIT as i8)
+        );
+
+        let light_dock = dock_style_for_mode(light_style.as_ref(), ThemeMode::Light);
+        assert_eq!(light_dock.tab_bar.bg_fill, light_palette.bg_base);
+        assert_eq!(light_dock.tab.tab_body.bg_fill, light_palette.bg_panel);
+        assert_eq!(light_dock.tab.focused.outline_color, light_palette.accent);
+        assert_eq!(light_dock.separator.color_idle, light_palette.border);
+
+        // Runtime switch to Dark mode
+        apply_theme(&ctx, ThemeMode::Dark);
         assert_eq!(ctx.theme(), egui::Theme::Dark);
+        let dark_palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let dark_style = ctx.global_style();
+        assert!(dark_style.visuals.dark_mode);
+        assert_eq!(dark_style.visuals.extreme_bg_color, dark_palette.bg_base);
+        assert_eq!(dark_style.visuals.panel_fill, dark_palette.bg_panel);
+        assert_eq!(dark_style.visuals.window_fill, dark_palette.bg_panel);
+        assert_eq!(dark_style.visuals.window_stroke.color, dark_palette.border);
+        assert_eq!(dark_style.visuals.hyperlink_color, dark_palette.accent);
+        assert_eq!(
+            dark_style.visuals.selection.bg_fill,
+            dark_palette.selection_bg
+        );
+        assert_eq!(dark_style.visuals.warn_fg_color, dark_palette.tx_amber);
+        assert_eq!(dark_style.visuals.error_fg_color, dark_palette.alert_red);
+        assert_eq!(dark_style.visuals.text_color(), dark_palette.text_primary);
+        assert_eq!(
+            dark_style.visuals.weak_text_color(),
+            dark_palette.text_muted
+        );
 
-        let style = ctx.global_style();
-        let visuals = &style.visuals;
-        assert!(visuals.dark_mode);
-        assert_eq!(visuals.extreme_bg_color, BG_BASE);
-        assert_eq!(visuals.panel_fill, BG_PANEL);
-        assert_eq!(visuals.window_fill, BG_PANEL);
-        assert_eq!(visuals.window_stroke.color, BORDER);
-        assert_eq!(visuals.hyperlink_color, ACCENT_CYAN);
-        assert_eq!(visuals.selection.bg_fill, SELECTION_BG);
-        assert_eq!(visuals.selection.stroke.color, ACCENT_CYAN);
-        assert_eq!(visuals.warn_fg_color, TX_AMBER);
-        assert_eq!(visuals.error_fg_color, ALERT_RED);
-        assert_eq!(visuals.text_color(), TEXT_PRIMARY);
-        assert_eq!(visuals.weak_text_color(), TEXT_MUTED);
+        let dark_dock = dock_style_for_mode(dark_style.as_ref(), ThemeMode::Dark);
+        assert_eq!(dark_dock.tab_bar.bg_fill, dark_palette.bg_base);
+        assert_eq!(dark_dock.tab.tab_body.bg_fill, dark_palette.bg_panel);
+        assert_eq!(dark_dock.tab.focused.outline_color, dark_palette.accent);
+        assert_eq!(dark_dock.separator.color_idle, dark_palette.border);
+        assert_eq!(dark_dock.separator.color_hovered, dark_palette.accent);
 
-        assert_eq!(style.spacing.item_spacing, Vec2::splat(GRID_UNIT));
-        assert_eq!(style.spacing.window_margin, Margin::same(GRID_UNIT as i8));
-        assert_eq!(style.spacing.menu_margin, Margin::same(GRID_UNIT as i8));
-
+        // Verify monospace CJK fallback ordering remains intact
         let defs = ctx.fonts(|fonts| fonts.definitions().clone());
         let mono = defs
             .families
@@ -764,8 +1051,6 @@ mod tests {
             .families
             .get(&FontFamily::Proportional)
             .expect("Proportional family must be configured");
-
-        // English monospace must remain first so Hex view stays strictly column-aligned
         assert_eq!(mono.first().map(String::as_str), Some("Hack"));
 
         let any_windows_cjk_present = WINDOWS_CJK_FONT_CANDIDATES
@@ -785,12 +1070,5 @@ mod tests {
                 "CJK font must be appended as fallback in Proportional"
             );
         }
-
-        let dock_style = industrial_dark_dock_style(style.as_ref());
-        assert_eq!(dock_style.tab_bar.bg_fill, BG_BASE);
-        assert_eq!(dock_style.tab.tab_body.bg_fill, BG_PANEL);
-        assert_eq!(dock_style.tab.focused.outline_color, ACCENT_CYAN);
-        assert_eq!(dock_style.separator.color_idle, BORDER);
-        assert_eq!(dock_style.separator.color_hovered, ACCENT_CYAN);
     }
 }

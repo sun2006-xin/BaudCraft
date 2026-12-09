@@ -5,6 +5,7 @@
 mod app;
 mod theme;
 mod ui;
+mod win_dwm;
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
+        centered: true,
         ..eframe::NativeOptions::default()
     };
 
