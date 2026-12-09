@@ -176,9 +176,33 @@ impl ProtocolCodec for FireWaterCodec {
     }
 }
 
+const MAX_WARNING_PREVIEW_ESCAPED_BYTES: usize = 48;
+
 #[inline]
 fn find_newline(bytes: &[u8]) -> Option<usize> {
     bytes.iter().position(|&b| b == b'\n')
+}
+
+/// Formats an untrusted token into an `O(1)` bounded, debug-escaped preview on valid UTF-8
+/// character boundaries so malformed 64 KiB lines cannot amplify `CodecWarning` allocations.
+fn format_token_preview(token: &str) -> String {
+    let mut escaped = String::with_capacity(token.len().min(MAX_WARNING_PREVIEW_ESCAPED_BYTES));
+    let mut truncated = false;
+
+    for ch in token.chars() {
+        let esc_len: usize = ch.escape_debug().map(char::len_utf8).sum();
+        if escaped.len().saturating_add(esc_len) > MAX_WARNING_PREVIEW_ESCAPED_BYTES {
+            truncated = true;
+            break;
+        }
+        escaped.extend(ch.escape_debug());
+    }
+
+    if truncated {
+        format!("\"{escaped}...\" ({} bytes)", token.len())
+    } else {
+        format!("\"{escaped}\"")
+    }
 }
 
 fn decode_line(
@@ -219,8 +243,9 @@ fn decode_line(
         }
         let trimmed = token.trim();
         let Ok(value) = trimmed.parse::<f64>() else {
+            let preview = format_token_preview(trimmed);
             out.push(DecodedEvent::CodecWarning(format!(
-                "FireWater failed to parse float token {trimmed:?}; dropped line"
+                "FireWater failed to parse float token {preview}; dropped line"
             )));
             return;
         };
@@ -490,6 +515,65 @@ mod tests {
             2
         );
         assert_eq!(codec.remainder_len(), 0);
+    }
+
+    #[test]
+    fn test_firewater_parse_warning_bounds_64kb_control_chars_and_multibyte_utf8() {
+        let mut codec = FireWaterCodec::default();
+        let mut out = Vec::new();
+
+        // 1) 64 KiB line of ESC (0x1B) control characters without commas:
+        //    naive `{trimmed:?}` would allocate ~384 KiB (`\u{1b}` * 65536).
+        let mut esc_line = vec![0x1B; MAX_REMAINDER_BYTES];
+        esc_line.push(b'\n');
+        codec.decode(&esc_line, 1_000, &mut out);
+
+        assert_eq!(out.len(), 1);
+        let DecodedEvent::CodecWarning(ref esc_msg) = out[0] else {
+            panic!("expected CodecWarning for 64 KiB ESC control-char line");
+        };
+        assert!(
+            esc_msg.len() <= 256,
+            "ESC warning exceeded 256 bytes: {} bytes",
+            esc_msg.len()
+        );
+        assert!(esc_msg.contains("..."));
+        assert!(esc_msg.contains(&format!("({MAX_REMAINDER_BYTES} bytes)")));
+
+        // 2) Long multibyte UTF-8 tokens (Chinese + Emoji) at different byte offsets around
+        //    the 48-byte escaped cap to verify UTF-8 char-boundary safety (zero panic).
+        for prefix in ["", "a", "ab", "abc"] {
+            out.clear();
+            let mut utf8_line = String::from(prefix);
+            for _ in 0..40 {
+                utf8_line.push_str("中文波形🚀");
+            }
+            let expected_token_bytes = utf8_line.len();
+            utf8_line.push('\n');
+            codec.decode(utf8_line.as_bytes(), 2_000, &mut out);
+
+            assert_eq!(out.len(), 1);
+            let DecodedEvent::CodecWarning(ref utf8_msg) = out[0] else {
+                panic!("expected CodecWarning for multibyte UTF-8 token");
+            };
+            assert!(
+                utf8_msg.len() <= 256,
+                "UTF-8 warning exceeded 256 bytes: {} bytes",
+                utf8_msg.len()
+            );
+            assert!(utf8_msg.contains("..."));
+            assert!(utf8_msg.contains(&format!("({expected_token_bytes} bytes)")));
+        }
+
+        // 3) Short invalid token stays intact without truncation marker
+        out.clear();
+        codec.decode(b"bad_tok\n", 3_000, &mut out);
+        assert_eq!(out.len(), 1);
+        let DecodedEvent::CodecWarning(ref short_msg) = out[0] else {
+            panic!("expected CodecWarning for short invalid token");
+        };
+        assert!(short_msg.contains("\"bad_tok\""));
+        assert!(!short_msg.contains("..."));
     }
 
     #[test]
