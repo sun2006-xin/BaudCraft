@@ -184,6 +184,25 @@ impl WaveformStore {
         self.range_min_max(ch, range)
     }
 
+    /// Downsamples channel `ch` within `[x_min, x_max]` into `pixel_width` Min-Max buckets,
+    /// clearing and reusing `out` without heap reallocation when `out` has sufficient capacity.
+    ///
+    /// # Capacity Contract (Zero-Allocation Guarantee)
+    ///
+    /// Because up to two boundary anchor samples (one immediately preceding `x_min` and one
+    /// immediately following `x_max`) may be emitted outside the bucketed `[x_min, x_max]` span
+    /// to keep polyline segments unbroken at viewport edges, this method writes at most
+    /// `pixel_width.saturating_mul(2).saturating_add(2)` points (`2 * pixel_width + 2`).
+    /// Callers aiming for zero reallocation on hot render loops should pre-allocate `out` with
+    /// at least `2 * pixel_width + 2` capacity.
+    ///
+    /// # Boundary Semantics
+    ///
+    /// - Leaves `out` empty when `pixel_width == 0`, `ch` is out of bounds, `x_min`/`x_max`/span
+    ///   is non-finite, or `x_max < x_min`. Pass `pixel_width = usize::MAX` to request raw
+    ///   un-downsampled finite output over a finite positive span.
+    /// - When `x_max == x_min`, all samples in `lo..hi` are folded into a single Min-Max bucket
+    ///   (at most 2 extrema plus up to 2 boundary anchors = 4 points).
     pub fn downsample_minmax(
         &self,
         ch: usize,
@@ -194,11 +213,16 @@ impl WaveformStore {
     ) {
         out.clear();
 
+        if pixel_width == 0 {
+            return;
+        }
         let Some(channel) = self.channels.get(ch) else {
             return;
         };
         let n = self.timestamps_sec.len();
-        if n == 0 || x_min.is_nan() || x_max.is_nan() || x_max < x_min {
+        let span = x_max - x_min;
+        if n == 0 || !x_min.is_finite() || !x_max.is_finite() || !span.is_finite() || x_max < x_min
+        {
             return;
         }
 
@@ -210,13 +234,8 @@ impl WaveformStore {
 
         let start = lo.saturating_sub(1);
         let end = (hi + 1).min(n);
-        let span = x_max - x_min;
 
-        if pixel_width == 0
-            || x_max <= x_min
-            || !span.is_finite()
-            || (end - start) <= pixel_width.saturating_mul(2)
-        {
+        if span > 0.0 && (hi - lo) <= pixel_width.saturating_mul(2) {
             for idx in start..end {
                 let v = channel[idx];
                 if v.is_finite() {
@@ -246,9 +265,13 @@ impl WaveformStore {
             if !v.is_finite() {
                 continue;
             }
-            let t = self.timestamps_sec[idx];
-            let norm = ((t - x_min) / span).clamp(0.0, 1.0);
-            let bucket = ((norm * width_f64) as usize).min(last_bucket);
+            let bucket = if span == 0.0 {
+                0
+            } else {
+                let t = self.timestamps_sec[idx];
+                let norm = ((t - x_min) / span).clamp(0.0, 1.0);
+                ((norm * width_f64) as usize).min(last_bucket)
+            };
 
             match current_bucket {
                 Some(b) if b == bucket => {
@@ -704,17 +727,89 @@ mod tests {
         assert!((out[0][0] - 0.010).abs() < 1e-12);
         assert!((out[1][0] - 0.011).abs() < 1e-12);
 
-        // pixel_width == 0 emits raw finite points in range (plus anchors)
+        // pixel_width == 0 returns empty (never dumps raw points when panel is collapsed)
         store.downsample_minmax(0, 0.010, 0.012, 0, &mut out);
+        assert!(out.is_empty());
+
+        // Non-finite x_min / x_max / span returns empty
+        store.downsample_minmax(0, f64::NEG_INFINITY, 1.0, 10, &mut out);
+        assert!(out.is_empty());
+        store.downsample_minmax(0, 0.0, f64::INFINITY, 10, &mut out);
+        assert!(out.is_empty());
+        store.downsample_minmax(0, f64::NEG_INFINITY, f64::INFINITY, 10, &mut out);
+        assert!(out.is_empty());
+        store.downsample_minmax(0, -f64::MAX, f64::MAX, 10, &mut out);
+        assert!(out.is_empty());
+
+        // Explicit full un-downsampled output via pixel_width = usize::MAX
+        store.downsample_minmax(0, 0.010, 0.012, usize::MAX, &mut out);
         assert_eq!(out.len(), 5); // 0.009, 0.010, 0.011, 0.012, 0.013
 
-        // x_min == x_max emits point at x_min plus anchors without div-by-zero
+        // x_min == x_max single point folds into 1 bucket plus left/right anchors
         store.downsample_minmax(0, 0.010, 0.010, 10, &mut out);
         assert_eq!(out.len(), 3); // 0.009, 0.010, 0.011
 
         // Invalid channel index clears `out`
         store.downsample_minmax(99, 0.0, 1.0, 10, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_downsample_zero_span_massive_duplicate_timestamps_and_strict_output_cap() {
+        let mut store = WaveformStore::new(12_000);
+        // Preceding anchor at 0.004s
+        store.push_sample(4_000_000, &[0.5]);
+        // 10,000 samples clamped to the exact same timestamp 0.005s
+        for i in 0..10_000u64 {
+            let v = match i {
+                2_500 => 123.5,
+                7_500 => -98.25,
+                _ => (i % 10) as f64,
+            };
+            store.push_sample(5_000_000, &[v]);
+        }
+        // Trailing anchor at 0.006s
+        store.push_sample(6_000_000, &[1.5]);
+
+        let mut out = Vec::with_capacity(4);
+        let ptr = out.as_ptr();
+        let cap = out.capacity();
+        store.downsample_minmax(0, 0.005, 0.005, 100, &mut out);
+        assert!(out.len() <= 4);
+        assert_eq!(out.len(), 4); // left anchor, max (+123.5), min (-98.25), right anchor
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.capacity(), cap);
+        assert!((out[0][0] - 0.004).abs() < 1e-12);
+        assert!((out[1][1] - 123.5).abs() < 1e-12);
+        assert!((out[2][1] + 98.25).abs() < 1e-12);
+        assert!((out[3][0] - 0.006).abs() < 1e-12);
+
+        // Strict output upper bound invariant: out.len() <= 2 * pixel_width + 2 across
+        // both direct passthrough ((hi - lo) <= 2 * pixel_width) and bucketed paths.
+        let mut wave = WaveformStore::new(500);
+        for i in 0..300u64 {
+            let v = if i % 2 == 0 {
+                (i as f64) + 10.0
+            } else {
+                -(i as f64) - 10.0
+            };
+            wave.push_sample(i * 1_000_000, &[v]);
+        }
+        for pixel_width in [1usize, 2, 5, 10, 50, 100, 150] {
+            let max_expected = pixel_width.saturating_mul(2).saturating_add(2);
+            let mut buf = Vec::with_capacity(max_expected);
+            let init_ptr = buf.as_ptr();
+            let init_cap = buf.capacity();
+            wave.downsample_minmax(0, 0.050, 0.250, pixel_width, &mut buf);
+            assert!(
+                buf.len() <= max_expected,
+                "pixel_width={pixel_width}: got {} > {max_expected}",
+                buf.len()
+            );
+            assert_eq!(buf.as_ptr(), init_ptr);
+            assert_eq!(buf.capacity(), init_cap);
+            assert!(buf.windows(2).all(|w| w[0][0] <= w[1][0]));
+        }
     }
 
     #[test]
