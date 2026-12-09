@@ -392,6 +392,38 @@ pub fn render_toolbar(
     theme_mode: ThemeMode,
     palette: &ThemePalette,
 ) -> Vec<ToolbarAction> {
+    render_toolbar_inner(
+        ui,
+        state,
+        config,
+        transport_state,
+        theme_mode,
+        palette,
+        None,
+    )
+}
+
+#[derive(Default)]
+struct ToolbarLayoutProbe {
+    controls: Vec<(&'static str, egui::Rect)>,
+    used_right_align: bool,
+}
+
+impl ToolbarLayoutProbe {
+    fn record(&mut self, name: &'static str, rect: egui::Rect) {
+        self.controls.push((name, rect));
+    }
+}
+
+fn render_toolbar_inner(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    config: &mut SerialConfig,
+    transport_state: &TransportState,
+    theme_mode: ThemeMode,
+    palette: &ThemePalette,
+    mut probe: Option<&mut ToolbarLayoutProbe>,
+) -> Vec<ToolbarAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
     let is_connecting = matches!(transport_state, TransportState::Connecting);
@@ -462,6 +494,9 @@ pub fn render_toolbar(
                     .corner_radius(control_radius),
             )
             .on_hover_text("重新扫描系统串口列表 (F5)");
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("refresh", refresh_btn.rect);
+        }
         if refresh_btn.clicked() {
             actions.push(ToolbarAction::RefreshPorts);
         }
@@ -639,6 +674,9 @@ pub fn render_toolbar(
             } else {
                 "打开串口时的初始 DTR 电平（防误触发 MCU 复位）"
             });
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("dtr", dtr_resp.rect);
+        }
         if dtr_resp.changed() {
             if is_connected {
                 actions.push(ToolbarAction::SetDtr(dtr_val));
@@ -666,6 +704,9 @@ pub fn render_toolbar(
             } else {
                 "连接建立中，暂不可修改 RTS"
             });
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("rts", rts_resp.rect);
+        }
         if rts_resp.changed() && rts_allowed {
             if is_connected {
                 actions.push(ToolbarAction::SetRts(rts_val));
@@ -684,21 +725,24 @@ pub fn render_toolbar(
                     .fill(palette.error_surface_bg())
                     .stroke(Stroke::new(1.0, palette.alert_red))
                     .corner_radius(control_radius);
-            if ui
-                .add(btn)
-                .on_hover_text("断开当前串口会话并释放系统句柄")
-                .clicked()
-            {
+            let resp = ui.add(btn).on_hover_text("断开当前串口会话并释放系统句柄");
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("primary_cta", resp.rect);
+            }
+            if resp.clicked() {
                 actions.push(ToolbarAction::Disconnect);
             }
         } else if is_connecting {
-            ui.add_enabled(
+            let resp = ui.add_enabled(
                 false,
                 egui::Button::new(RichText::new("连接中...").color(palette.tx_amber))
                     .fill(palette.warning_surface_bg())
                     .stroke(Stroke::new(1.0, palette.tx_amber))
                     .corner_radius(control_radius),
             );
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("primary_cta", resp.rect);
+            }
         } else {
             let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
             let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
@@ -728,6 +772,9 @@ pub fn render_toolbar(
                         .unwrap_or("请修正波特率后再打开串口")
                 },
             );
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("primary_cta", resp.rect);
+            }
             if resp.clicked() {
                 actions.push(ToolbarAction::Connect);
             }
@@ -735,45 +782,60 @@ pub fn render_toolbar(
 
         // Utility controls: right-align only when remaining width is guaranteed not to overlap
         // preceding widgets; otherwise emit inline so `horizontal_wrapped` wraps cleanly.
-        let render_reset_btn = |ui: &mut egui::Ui, actions: &mut Vec<ToolbarAction>| {
-            let reset_btn = egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
+        let render_reset_btn =
+            |ui: &mut egui::Ui,
+             actions: &mut Vec<ToolbarAction>,
+             probe: &mut Option<&mut ToolbarLayoutProbe>| {
+                let reset_btn =
+                    egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius);
+                let resp = ui
+                    .add(reset_btn)
+                    .on_hover_text("恢复默认停靠布局并收回独立窗口");
+                if let Some(p) = probe.as_deref_mut() {
+                    p.record("reset_layout", resp.rect);
+                }
+                if resp.clicked() {
+                    actions.push(ToolbarAction::ResetLayout);
+                }
+            };
+        let render_theme_btn =
+            |ui: &mut egui::Ui,
+             actions: &mut Vec<ToolbarAction>,
+             probe: &mut Option<&mut ToolbarLayoutProbe>| {
+                let theme_btn = egui::Button::new(
+                    RichText::new(theme_mode.toggle_button_label())
+                        .strong()
+                        .color(palette.text_primary),
+                )
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0, palette.border))
                 .corner_radius(control_radius);
-            if ui
-                .add(reset_btn)
-                .on_hover_text("恢复默认停靠布局并收回独立窗口")
-                .clicked()
-            {
-                actions.push(ToolbarAction::ResetLayout);
-            }
-        };
-        let render_theme_btn = |ui: &mut egui::Ui, actions: &mut Vec<ToolbarAction>| {
-            let theme_btn = egui::Button::new(
-                RichText::new(theme_mode.toggle_button_label())
-                    .strong()
-                    .color(palette.text_primary),
-            )
-            .fill(palette.bg_elevated)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(control_radius);
-            if ui
-                .add(theme_btn)
-                .on_hover_text(theme_mode.toggle_hover_text())
-                .clicked()
-            {
-                actions.push(ToolbarAction::ToggleTheme);
-            }
-        };
+                let resp = ui
+                    .add(theme_btn)
+                    .on_hover_text(theme_mode.toggle_hover_text());
+                if let Some(p) = probe.as_deref_mut() {
+                    p.record("theme_toggle", resp.rect);
+                }
+                if resp.clicked() {
+                    actions.push(ToolbarAction::ToggleTheme);
+                }
+            };
 
-        if should_right_align_utility_controls(ui.available_width()) {
+        let right_align = should_right_align_utility_controls(ui.available_size_before_wrap().x);
+        if let Some(p) = probe.as_deref_mut() {
+            p.used_right_align = right_align;
+        }
+        if right_align {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_theme_btn(ui, &mut actions);
-                render_reset_btn(ui, &mut actions);
+                render_theme_btn(ui, &mut actions, &mut probe);
+                render_reset_btn(ui, &mut actions, &mut probe);
             });
         } else {
-            render_reset_btn(ui, &mut actions);
-            render_theme_btn(ui, &mut actions);
+            render_reset_btn(ui, &mut actions, &mut probe);
+            render_theme_btn(ui, &mut actions, &mut probe);
         }
     });
 
@@ -1074,5 +1136,153 @@ mod tests {
             RIGHT_CONTROLS_MIN_WIDTH
         ));
         assert!(should_right_align_utility_controls(320.0));
+    }
+
+    #[test]
+    fn test_toolbar_headless_layout_has_zero_overlap_at_narrow_default_and_custom_baud_widths() {
+        let scenarios = [
+            (
+                "narrow_900_preset",
+                900.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
+            (
+                "narrow_900_custom_connected",
+                900.0_f32,
+                true,
+                TransportState::Connected,
+            ),
+            (
+                "default_1280_preset",
+                1280.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
+            (
+                "default_1280_custom_disconnected",
+                1280.0_f32,
+                true,
+                TransportState::Disconnected,
+            ),
+            (
+                "default_1280_custom_connected",
+                1280.0_f32,
+                true,
+                TransportState::Connected,
+            ),
+            (
+                "wide_1600_preset",
+                1600.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
+        ];
+
+        for (label, viewport_width, custom_baud, transport_state) in scenarios {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+            let palette = ThemePalette::for_mode(ThemeMode::Light);
+
+            let mut state = ToolbarState {
+                ports: vec![usb_port(
+                    "COM3",
+                    "CP2102 USB to UART",
+                    0x10C4,
+                    0xEA60,
+                    Some("SN-1"),
+                )],
+                ..ToolbarState::default()
+            };
+            let mut config = SerialConfig {
+                port_name: "COM3".to_string(),
+                ..SerialConfig::default()
+            };
+            if custom_baud {
+                state.enter_custom_baud_mode();
+                state.baud_input = "250000".to_string();
+                config.baud_rate = 250_000;
+            }
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(viewport_width, 820.0),
+                )),
+                ..Default::default()
+            };
+
+            let mut probe = ToolbarLayoutProbe::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                let panel_resp = egui::Panel::top("test_toolbar_panel")
+                    .frame(
+                        egui::Frame::side_top_panel(ui.style())
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ui, |ui| {
+                        render_toolbar_inner(
+                            ui,
+                            &mut state,
+                            &mut config,
+                            &transport_state,
+                            ThemeMode::Light,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                panel_rect = panel_resp.response.rect;
+            });
+            output.textures_delta.clear();
+
+            assert!(
+                probe.controls.len() >= 4,
+                "{label}: expected toolbar control rects to be recorded"
+            );
+
+            // Every control must stay strictly inside the horizontal panel bounds
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5,
+                    "{label}: control '{name}' overflowed left bound: rect={rect:?}, panel={panel_rect:?}"
+                );
+                assert!(
+                    rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: control '{name}' overflowed right bound: rect={rect:?}, panel={panel_rect:?}"
+                );
+            }
+
+            // Every pair of recorded controls must have zero overlap
+            for i in 0..probe.controls.len() {
+                for j in (i + 1)..probe.controls.len() {
+                    let (name_a, rect_a) = probe.controls[i];
+                    let (name_b, rect_b) = probe.controls[j];
+                    assert!(
+                        !rect_a.intersects(rect_b),
+                        "{label}: controls '{name_a}' ({rect_a:?}) and '{name_b}' ({rect_b:?}) overlap! (used_right_align={})",
+                        probe.used_right_align
+                    );
+                }
+            }
+
+            // Explicitly assert both layout branches are exercised cleanly:
+            // - wide 1600px right-aligns utility controls on the single toolbar row
+            // - 1280px preset (with < RIGHT_CONTROLS_MIN_WIDTH remaining on row 1) falls back to
+            //   inline wrapping instead of overlapping 'primary_cta'
+            if label == "wide_1600_preset" {
+                assert!(
+                    probe.used_right_align,
+                    "{label}: expected right-aligned utility controls on wide viewport"
+                );
+            } else if label == "default_1280_preset" {
+                assert!(
+                    !probe.used_right_align,
+                    "{label}: expected inline wrap fallback when remaining width < {RIGHT_CONTROLS_MIN_WIDTH}"
+                );
+            }
+        }
     }
 }
