@@ -21,6 +21,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+baudcraft-protocols = { path = "../protocols" }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",

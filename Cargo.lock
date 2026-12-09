@@ -444,6 +444,7 @@ name = "baudcraft-transports"
 version = "0.1.1"
 dependencies = [
  "baudcraft-core",
+ "baudcraft-protocols",
  "crossbeam-channel",
  "serialport",
  "spin_sleep",

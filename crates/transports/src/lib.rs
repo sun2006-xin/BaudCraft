@@ -8,15 +8,15 @@ pub mod win_serial;
 use std::sync::Arc;
 
 pub use baudcraft_core::{
-    PortInfo, SerialConfig, SerialControl, TransportCanceller, TransportError, TransportReader,
-    TransportState, TransportWriter,
+    DecodedEvent, PortInfo, ProtocolCodec, ProtocolKind, SerialConfig, SerialControl,
+    TransportCanceller, TransportError, TransportReader, TransportState, TransportWriter,
 };
 pub use enumerate::enumerate_serial_ports;
 pub use mock::{MockHarness, MockTransport};
 pub use session::{
-    DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, LogSinkConfig, MAX_PERIODIC_TX_INTERVAL,
-    MIN_PERIODIC_TX_INTERVAL, RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot,
-    TxTimerHandle,
+    DEFAULT_DECODER_IN_CAP, DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, DEFAULT_WAVEFORM_CAP,
+    LogSinkConfig, MAX_PERIODIC_TX_INTERVAL, MIN_PERIODIC_TX_INTERVAL, RepaintHook,
+    SessionCapacities, SessionEngine, SessionStatsSnapshot, TxTimerHandle,
 };
 pub use win_serial::{classify_win32_serial_error, normalize_com_path};
 

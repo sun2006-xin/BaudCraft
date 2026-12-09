@@ -11,8 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baudcraft_core::{
-    Direction, RawChunk, SerialControl, TransportCanceller, TransportError, TransportReader,
-    TransportState, TransportWriter, format_timestamp_prefix,
+    DecodedEvent, Direction, ProtocolCodec, ProtocolKind, RawChunk, SerialControl,
+    TransportCanceller, TransportError, TransportReader, TransportState, TransportWriter,
+    format_timestamp_prefix,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use spin_sleep::SpinSleeper;
@@ -25,6 +26,10 @@ pub const DEFAULT_RX_CAP: usize = 4096;
 pub const DEFAULT_TX_CAP: usize = 256;
 /// Default bounded capacity for the reader-to-disk logging channel.
 pub const DEFAULT_LOG_CAP: usize = 4096;
+/// Default bounded capacity for the reader-to-decoder byte-chunk channel.
+pub const DEFAULT_DECODER_IN_CAP: usize = 4096;
+/// Default bounded capacity for the decoded waveform event channel toward UI.
+pub const DEFAULT_WAVEFORM_CAP: usize = 4096;
 /// Minimum permitted periodic transmission interval (`1 ms`).
 pub const MIN_PERIODIC_TX_INTERVAL: Duration = Duration::from_millis(1);
 /// Maximum permitted periodic transmission interval (`24 hours` / `86_400_000 ms`).
@@ -34,6 +39,8 @@ const READER_BUF_SIZE: usize = 4096;
 /// Final precision trim window handed to `SpinSleeper` after kernel-parked coarse wait.
 const TIMER_SPIN_TAIL: Duration = Duration::from_millis(2);
 const LOG_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(5);
+const CODEC_SWITCH_TIMEOUT: Duration = Duration::from_millis(500);
+const DECODER_EVENT_BUF_INITIAL_CAP: usize = 64;
 const RATE_WINDOW_BUCKETS: usize = 10;
 const RATE_BUCKET_MS: u64 = 100;
 
@@ -50,6 +57,8 @@ pub struct SessionCapacities {
     pub rx_cap: usize,
     pub tx_cap: usize,
     pub log_cap: usize,
+    pub decoder_in_cap: usize,
+    pub waveform_cap: usize,
 }
 
 impl Default for SessionCapacities {
@@ -58,6 +67,8 @@ impl Default for SessionCapacities {
             rx_cap: DEFAULT_RX_CAP,
             tx_cap: DEFAULT_TX_CAP,
             log_cap: DEFAULT_LOG_CAP,
+            decoder_in_cap: DEFAULT_DECODER_IN_CAP,
+            waveform_cap: DEFAULT_WAVEFORM_CAP,
         }
     }
 }
@@ -88,6 +99,8 @@ pub struct SessionStatsSnapshot {
     pub tx_bps: f64,
     pub rx_dropped: u64,
     pub tx_dropped: u64,
+    pub waveform_dropped: u64,
+    pub decode_errors: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +234,18 @@ enum LogMsg {
     FlushAndShutdown,
 }
 
+enum DecoderMsg {
+    Chunk {
+        timestamp_ns: u64,
+        data: Vec<u8>,
+    },
+    SwitchCodec {
+        kind: ProtocolKind,
+        codec: Option<Box<dyn ProtocolCodec>>,
+    },
+    Shutdown,
+}
+
 /// Fixed-size 1-second sliding window throughput tracker (`10 x 100ms` buckets).
 struct SlidingRateWindow {
     epoch: Instant,
@@ -274,12 +299,15 @@ struct SessionShared {
     tx_bytes: AtomicU64,
     rx_dropped: AtomicU64,
     tx_dropped: AtomicU64,
+    waveform_dropped: AtomicU64,
+    decode_errors: AtomicU64,
     log_dropped: AtomicU64,
     log_errors: AtomicU64,
     state_dropped: AtomicU64,
     rx_rate: Mutex<SlidingRateWindow>,
     tx_rate: Mutex<SlidingRateWindow>,
     log_mode: AtomicU8,
+    active_protocol: AtomicU8,
     shutting_down: AtomicBool,
     terminal_state_emitted: AtomicBool,
     state_tx: Sender<TransportState>,
@@ -305,12 +333,15 @@ impl SessionShared {
             tx_bytes: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
             tx_dropped: AtomicU64::new(0),
+            waveform_dropped: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
             log_dropped: AtomicU64::new(0),
             log_errors: AtomicU64::new(0),
             state_dropped: AtomicU64::new(0),
             rx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             tx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             log_mode: AtomicU8::new(initial_log_mode),
+            active_protocol: AtomicU8::new(ProtocolKind::Raw.as_u8()),
             shutting_down: AtomicBool::new(false),
             terminal_state_emitted: AtomicBool::new(false),
             state_tx,
@@ -326,6 +357,14 @@ impl SessionShared {
 
     fn set_log_mode(&self, mode: u8) {
         self.log_mode.store(mode, Ordering::Release);
+    }
+
+    fn active_protocol(&self) -> ProtocolKind {
+        ProtocolKind::from_u8(self.active_protocol.load(Ordering::Acquire))
+    }
+
+    fn set_active_protocol(&self, kind: ProtocolKind) {
+        self.active_protocol.store(kind.as_u8(), Ordering::Release);
     }
 
     fn wake_periodic_timers(&self) {
@@ -616,6 +655,7 @@ impl Drop for TxTimerHandle {
 struct SessionThreads {
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    decoder: Option<JoinHandle<()>>,
     logger: Option<JoinHandle<()>>,
 }
 
@@ -623,14 +663,18 @@ struct SessionThreads {
 ///
 /// Isolates high-priority control-plane state transitions (`unbounded` channel) from bounded
 /// UI RX data delivery (`try_send` drop-on-full), reader-side direct disk logging (`BufWriter`),
-/// and generation-guarded TX transmission.
+/// dedicated protocol waveform decoding (`baudcraft-decoder`), and generation-guarded TX
+/// transmission.
 pub struct SessionEngine {
     shared: Arc<SessionShared>,
     control: Arc<dyn SerialControl>,
     canceller: Arc<dyn TransportCanceller>,
     rx_rx: Receiver<RawChunk>,
+    waveform_rx: Receiver<DecodedEvent>,
     state_rx: Receiver<TransportState>,
     tx_cmd_tx: RwLock<Option<Sender<TxEnvelope>>>,
+    decoder_tx: RwLock<Option<Sender<DecoderMsg>>>,
+    codec_switch_lock: Mutex<()>,
     log_tx: RwLock<Option<Sender<LogMsg>>>,
     periodic_tx: Mutex<Option<TxTimerHandle>>,
     threads: Mutex<SessionThreads>,
@@ -663,11 +707,15 @@ impl SessionEngine {
         let rx_cap = caps.rx_cap.max(1);
         let tx_cap = caps.tx_cap.max(1);
         let log_cap = caps.log_cap.max(1);
+        let decoder_in_cap = caps.decoder_in_cap.max(1);
+        let waveform_cap = caps.waveform_cap.max(1);
 
         let (state_tx, state_rx) = crossbeam_channel::unbounded::<TransportState>();
         let (rx_tx, rx_rx) = crossbeam_channel::bounded::<RawChunk>(rx_cap);
         let (tx_cmd_tx, tx_cmd_rx) = crossbeam_channel::bounded::<TxEnvelope>(tx_cap);
         let (log_tx, log_rx) = crossbeam_channel::bounded::<LogMsg>(log_cap);
+        let (decoder_tx, decoder_rx) = crossbeam_channel::bounded::<DecoderMsg>(decoder_in_cap);
+        let (waveform_tx, waveform_rx) = crossbeam_channel::bounded::<DecodedEvent>(waveform_cap);
 
         let mut initial_sink = None;
         let mut initial_open_error = None;
@@ -686,8 +734,14 @@ impl SessionEngine {
         }
 
         let logger_handle = spawn_logger_thread(log_rx, initial_sink, Arc::clone(&shared));
-        let reader_handle =
-            spawn_reader_thread(reader, rx_tx.clone(), log_tx.clone(), Arc::clone(&shared));
+        let decoder_handle = spawn_decoder_thread(decoder_rx, waveform_tx, Arc::clone(&shared));
+        let reader_handle = spawn_reader_thread(
+            reader,
+            rx_tx.clone(),
+            log_tx.clone(),
+            decoder_tx.clone(),
+            Arc::clone(&shared),
+        );
         let writer_handle = spawn_writer_thread(
             writer,
             tx_cmd_rx,
@@ -701,13 +755,17 @@ impl SessionEngine {
             control,
             canceller,
             rx_rx,
+            waveform_rx,
             state_rx,
             tx_cmd_tx: RwLock::new(Some(tx_cmd_tx)),
+            decoder_tx: RwLock::new(Some(decoder_tx)),
+            codec_switch_lock: Mutex::new(()),
             log_tx: RwLock::new(Some(log_tx)),
             periodic_tx: Mutex::new(None),
             threads: Mutex::new(SessionThreads {
                 reader: Some(reader_handle),
                 writer: Some(writer_handle),
+                decoder: Some(decoder_handle),
                 logger: Some(logger_handle),
             }),
         }
@@ -745,6 +803,156 @@ impl SessionEngine {
             }
         }
         drained
+    }
+
+    /// Hot-switches the active streaming protocol codec on the dedicated `baudcraft-decoder`
+    /// thread without disconnecting the underlying serial transport.
+    ///
+    /// # Contract
+    /// - [`ProtocolKind::Raw`] MUST be paired with `None` (bypasses decoding with zero RX cloning).
+    /// - Non-`Raw` protocols (`FireWater`, `JustFloat`) MUST be paired with `Some(codec)`.
+    /// - Mismatched `(kind, codec)` combinations return `Err(TransportError::Io(_))` without
+    ///   mutating session state.
+    /// - Calling after session shutdown returns `Err(TransportError::Disconnected(_))`.
+    pub fn set_codec(
+        &self,
+        kind: ProtocolKind,
+        codec: Option<Box<dyn ProtocolCodec>>,
+    ) -> Result<(), TransportError> {
+        match (kind, codec.is_some()) {
+            (ProtocolKind::Raw, false) => {}
+            (ProtocolKind::Raw, true) => {
+                return Err(TransportError::Io(
+                    "ProtocolKind::Raw must be paired with None codec".to_string(),
+                ));
+            }
+            (ProtocolKind::FireWater | ProtocolKind::JustFloat, false) => {
+                return Err(TransportError::Io(format!(
+                    "protocol {kind:?} requires a Some(Box<dyn ProtocolCodec>) instance"
+                )));
+            }
+            (ProtocolKind::FireWater | ProtocolKind::JustFloat, true) => {}
+        }
+
+        let _switch_guard = self
+            .codec_switch_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(TransportError::Disconnected(
+                "cannot switch protocol codec on a shut-down session".to_string(),
+            ));
+        }
+
+        let decoder_tx = {
+            let guard = self
+                .decoder_tx
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone().ok_or_else(|| {
+                TransportError::Disconnected(
+                    "protocol decoder channel is already closed".to_string(),
+                )
+            })?
+        };
+
+        if kind == ProtocolKind::Raw {
+            // Stop Reader cloning/forwarding immediately BEFORE asking decoder to drop old state.
+            self.shared.set_active_protocol(ProtocolKind::Raw);
+            decoder_tx
+                .send_timeout(
+                    DecoderMsg::SwitchCodec { kind, codec: None },
+                    CODEC_SWITCH_TIMEOUT,
+                )
+                .map_err(|err| match err {
+                    SendTimeoutError::Timeout(_) => TransportError::Io(
+                        "timed out waiting for protocol decoder thread to switch to Raw"
+                            .to_string(),
+                    ),
+                    SendTimeoutError::Disconnected(_) => TransportError::Disconnected(
+                        "protocol decoder thread has exited".to_string(),
+                    ),
+                })?;
+            return Ok(());
+        }
+
+        // Enqueue `SwitchCodec` BEFORE publishing the non-Raw `active_protocol` (Release) so all
+        // subsequent Reader byte chunks enter the FIFO decoder queue strictly after the switch.
+        decoder_tx
+            .send_timeout(
+                DecoderMsg::SwitchCodec { kind, codec },
+                CODEC_SWITCH_TIMEOUT,
+            )
+            .map_err(|err| match err {
+                SendTimeoutError::Timeout(_) => TransportError::Io(format!(
+                    "timed out waiting for protocol decoder thread to switch to {kind:?}"
+                )),
+                SendTimeoutError::Disconnected(_) => {
+                    TransportError::Disconnected("protocol decoder thread has exited".to_string())
+                }
+            })?;
+        self.shared.set_active_protocol(kind);
+        Ok(())
+    }
+
+    /// Returns the currently active decoding protocol mode.
+    #[must_use]
+    pub fn active_protocol(&self) -> ProtocolKind {
+        self.shared.active_protocol()
+    }
+
+    /// Non-blockingly pops the next queued [`DecodedEvent`] from the bounded waveform channel.
+    #[must_use]
+    pub fn try_recv_waveform(&self) -> Option<DecodedEvent> {
+        self.waveform_rx.try_recv().ok()
+    }
+
+    /// Returns `true` if at least one [`DecodedEvent`] is queued for UI waveform consumption.
+    #[must_use]
+    pub fn has_pending_waveform(&self) -> bool {
+        !self.waveform_rx.is_empty()
+    }
+
+    /// Drains queued waveform [`DecodedEvent`] items into `on_event` within a per-frame time
+    /// `budget`.
+    ///
+    /// Always processes at least one queued event (when available) before checking the deadline so
+    /// even a tight or zero budget guarantees forward progress without starvation. Returns the
+    /// number of drained events.
+    pub fn drain_waveform_with_budget(
+        &self,
+        budget: Duration,
+        mut on_event: impl FnMut(DecodedEvent),
+    ) -> usize {
+        let start = Instant::now();
+        let mut drained = 0usize;
+        while let Some(event) = self.try_recv_waveform() {
+            on_event(event);
+            drained += 1;
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        drained
+    }
+
+    /// Waits up to `timeout` for the next [`DecodedEvent::WaveformBatch`] event on the waveform
+    /// channel.
+    ///
+    /// Auxiliary non-batch events (such as [`DecodedEvent::ChannelTopologyChanged`]) are skipped
+    /// while waiting, mirroring [`Self::wait_for_error_timeout`]. Use [`Self::try_recv_waveform`]
+    /// or [`Self::drain_waveform_with_budget`] to observe every event in exact FIFO order.
+    #[must_use]
+    pub fn wait_for_waveform_timeout(&self, timeout: Duration) -> Option<DecodedEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.waveform_rx.recv_deadline(deadline) {
+                Ok(event @ DecodedEvent::WaveformBatch { .. }) => return Some(event),
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+            }
+        }
     }
 
     /// Non-blockingly pops the next control-plane [`TransportState`] event.
@@ -802,6 +1010,8 @@ impl SessionEngine {
             tx_bps,
             rx_dropped: self.shared.rx_dropped.load(Ordering::Relaxed),
             tx_dropped: self.shared.tx_dropped.load(Ordering::Relaxed),
+            waveform_dropped: self.shared.waveform_dropped.load(Ordering::Relaxed),
+            decode_errors: self.shared.decode_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -1076,6 +1286,34 @@ impl SessionEngine {
             )));
         }
 
+        // Reader has exited (dropping its `decoder_tx` clone); now close the session's
+        // `decoder_tx` sender and join `baudcraft-decoder` without risk of dangling senders.
+        let taken_decoder_tx = {
+            let mut guard = self
+                .decoder_tx
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(decoder_tx) = taken_decoder_tx {
+            match decoder_tx.try_send(DecoderMsg::Shutdown) {
+                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    // Full: decoder is actively draining and will exit on `shutting_down`.
+                    // Disconnected: decoder already exited (any panic is caught on `join()`).
+                }
+            }
+            drop(decoder_tx);
+        }
+
+        if let Some(decoder_handle) = threads.decoder.take()
+            && let Err(payload) = decoder_handle.join()
+        {
+            let detail = panic_payload_message(payload);
+            self.shared.emit_terminal_error(TransportError::Io(format!(
+                "session decoder thread panicked: {detail}"
+            )));
+        }
+
         // Reader and writer have exited; no further chunks can be enqueued to the logger.
         let taken_log_tx = {
             let mut guard = self.log_tx.write().unwrap_or_else(PoisonError::into_inner);
@@ -1113,6 +1351,7 @@ fn spawn_reader_thread(
     mut reader: Box<dyn TransportReader>,
     rx_tx: Sender<RawChunk>,
     log_tx: Sender<LogMsg>,
+    decoder_tx: Sender<DecoderMsg>,
     shared: Arc<SessionShared>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
@@ -1128,8 +1367,9 @@ fn spawn_reader_thread(
                     }
                     Ok(n) => {
                         let data = buf[..n].to_vec();
+                        let timestamp_ns = shared.now_timestamp_ns();
                         let chunk = RawChunk {
-                            timestamp_ns: shared.now_timestamp_ns(),
+                            timestamp_ns,
                             direction: Direction::Rx,
                             data,
                         };
@@ -1138,6 +1378,15 @@ fn spawn_reader_thread(
                             shared.forward_to_logger(&log_tx, chunk.clone());
                         }
 
+                        // Zero-overhead Raw bypass: only clone payload when a protocol decoder is active.
+                        let decoder_payload = if shared.active_protocol() != ProtocolKind::Raw {
+                            Some(chunk.data.clone())
+                        } else {
+                            None
+                        };
+
+                        // Deliver to Raw bypass channel BEFORE forwarding to decoder so any observer
+                        // waking on a decoded waveform event is guaranteed to see the raw chunk too.
                         match rx_tx.try_send(chunk) {
                             Ok(()) => shared.notify_repaint(),
                             Err(TrySendError::Full(_)) => {
@@ -1155,6 +1404,31 @@ fn spawn_reader_thread(
                             }
                         }
 
+                        if let Some(data) = decoder_payload {
+                            match decoder_tx.try_send(DecoderMsg::Chunk { timestamp_ns, data }) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    shared.waveform_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(TrySendError::Disconnected(_)) => {
+                                    shared.waveform_dropped.fetch_add(1, Ordering::Relaxed);
+                                    if !shared.shutting_down.load(Ordering::Acquire) {
+                                        let prev = shared
+                                            .active_protocol
+                                            .swap(ProtocolKind::Raw.as_u8(), Ordering::AcqRel);
+                                        if prev != ProtocolKind::Raw.as_u8() {
+                                            shared.emit_state(TransportState::Error(
+                                                TransportError::Io(
+                                                    "protocol decoder channel disconnected unexpectedly"
+                                                        .to_string(),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         shared.record_rx_bytes(n as u64);
                     }
                     Err(err) => {
@@ -1167,6 +1441,100 @@ fn spawn_reader_thread(
             }
         })
         .expect("failed to spawn baudcraft-reader thread")
+}
+
+fn spawn_decoder_thread(
+    decoder_rx: Receiver<DecoderMsg>,
+    waveform_tx: Sender<DecodedEvent>,
+    shared: Arc<SessionShared>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("baudcraft-decoder".to_string())
+        .spawn(move || {
+            let mut active_codec: Option<Box<dyn ProtocolCodec>> = None;
+            let mut events: Vec<DecodedEvent> = Vec::with_capacity(DECODER_EVENT_BUF_INITIAL_CAP);
+
+            while let Ok(msg) = decoder_rx.recv() {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                match msg {
+                    DecoderMsg::SwitchCodec { kind, codec } => {
+                        active_codec = match (kind, codec) {
+                            (ProtocolKind::Raw, None) => None,
+                            (ProtocolKind::FireWater | ProtocolKind::JustFloat, Some(new_codec)) => {
+                                Some(new_codec)
+                            }
+                            (invalid_kind, invalid_codec) => {
+                                shared.emit_state(TransportState::Error(TransportError::Io(
+                                    format!(
+                                        "decoder received mismatched codec switch ({invalid_kind:?}, has_codec={})",
+                                        invalid_codec.is_some()
+                                    ),
+                                )));
+                                None
+                            }
+                        };
+                    }
+                    DecoderMsg::Chunk { timestamp_ns, data } => {
+                        let Some(codec) = active_codec.as_mut() else {
+                            continue;
+                        };
+                        events.clear();
+                        codec.decode(&data, timestamp_ns, &mut events);
+
+                        let mut emitted_any = false;
+                        let mut channel_disconnected = false;
+                        for event in events.drain(..) {
+                            match event {
+                                DecodedEvent::WaveformBatch { .. }
+                                | DecodedEvent::ChannelTopologyChanged { .. } => {
+                                    match waveform_tx.try_send(event) {
+                                        Ok(()) => {
+                                            emitted_any = true;
+                                        }
+                                        Err(TrySendError::Full(_)) => {
+                                            shared
+                                                .waveform_dropped
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(TrySendError::Disconnected(_)) => {
+                                            shared
+                                                .waveform_dropped
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if !shared.shutting_down.load(Ordering::Acquire) {
+                                                shared.emit_terminal_error(TransportError::Io(
+                                                    "UI waveform channel disconnected unexpectedly"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            channel_disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                DecodedEvent::CodecWarning(_warning) => {
+                                    shared.decode_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+
+                        if emitted_any {
+                            shared.notify_repaint();
+                        }
+                        if channel_disconnected {
+                            break;
+                        }
+                    }
+                    DecoderMsg::Shutdown => {
+                        break;
+                    }
+                }
+            }
+
+            shared.set_active_protocol(ProtocolKind::Raw);
+        })
+        .expect("failed to spawn baudcraft-decoder thread")
 }
 
 fn spawn_writer_thread(
@@ -1398,6 +1766,7 @@ mod tests {
                 rx_cap: 4,
                 tx_cap: 16,
                 log_cap: 16,
+                ..SessionCapacities::default()
             },
             None,
         );
@@ -1425,6 +1794,7 @@ mod tests {
                 rx_cap: 2,
                 tx_cap: 16,
                 log_cap: 4096,
+                ..SessionCapacities::default()
             },
             Some(LogSinkConfig::RawBinary(temp_log.clone())),
         );
@@ -1549,6 +1919,7 @@ mod tests {
                 rx_cap: 32,
                 tx_cap: 4,
                 log_cap: 16,
+                ..SessionCapacities::default()
             },
             None,
         );
@@ -1757,6 +2128,7 @@ mod tests {
                 rx_cap: 4096,
                 tx_cap: 256,
                 log_cap: 2,
+                ..SessionCapacities::default()
             },
             Some(LogSinkConfig::RawBinary(bin_path.clone())),
         );
@@ -1995,5 +2367,537 @@ mod tests {
         session.stop_periodic_tx();
         assert!(!session.is_periodic_tx_running());
         assert!(stop_start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_runtime_protocol_hot_switch_clears_state_without_disconnect() {
+        use baudcraft_core::{DecodedEvent, ProtocolKind};
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        assert_eq!(session.active_protocol(), ProtocolKind::FireWater);
+
+        harness.inject_rx(b"1.0,2.0\n");
+        // Wait until waveform event arrives and raw chunk also arrived on Raw bypass
+        let wf = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .unwrap();
+        assert!(
+            matches!(wf, DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[1.0, 2.0])
+        );
+        assert!(session.try_recv_rx().is_some());
+
+        // Inject an incomplete FireWater partial line so the FireWater codec holds residual state,
+        // then wait for reader to ingest it before hot-switching to JustFloat.
+        let before_partial = session.stats().rx_bytes;
+        let partial = b"99.0,100.";
+        harness.inject_rx(partial);
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes >= before_partial + partial.len() as u64
+        }));
+
+        // Hot switch to JustFloat mid-session without disconnecting; old partial remainder MUST be discarded.
+        session
+            .set_codec(
+                ProtocolKind::JustFloat,
+                create_codec(ProtocolKind::JustFloat),
+            )
+            .unwrap();
+        assert_eq!(session.active_protocol(), ProtocolKind::JustFloat);
+
+        let mut jf = Vec::new();
+        jf.extend_from_slice(&3.5f32.to_le_bytes());
+        jf.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        harness.inject_rx(&jf);
+        let wf2 = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .unwrap();
+        assert!(
+            matches!(wf2, DecodedEvent::WaveformBatch { ref channels, .. } if channels.len() == 1 && (channels[0] - 3.5).abs() < 1e-6),
+            "expected clean JustFloat [3.5] after hot-switch, got {wf2:?}"
+        );
+        // Verify Raw bypass also delivered the JustFloat bytes without disconnecting.
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = session.try_recv_rx() {
+            raw_bytes.extend_from_slice(&chunk.data);
+        }
+        assert!(raw_bytes.ends_with(&jf));
+        assert_eq!(
+            session.wait_for_error_timeout(Duration::from_millis(20)),
+            None
+        );
+
+        session.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_raw_mode_zero_forwarding_and_switching_back_to_raw_stops_waveforms() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+
+        // In initial Raw mode, FireWater-looking data must pass to Raw RX bypass ONLY,
+        // producing zero waveform events and zero decode errors.
+        harness.inject_rx(b"1.0,2.0\nnot_a_number\n");
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == 21
+        }));
+        assert_eq!(
+            session.wait_for_waveform_timeout(Duration::from_millis(40)),
+            None
+        );
+        assert!(!session.has_pending_waveform());
+        assert_eq!(session.stats().decode_errors, 0);
+        assert_eq!(session.stats().waveform_dropped, 0);
+        assert!(session.try_recv_rx().is_some());
+
+        // Enable FireWater -> waveform arrives.
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        harness.inject_rx(b"4.5,5.5\n");
+        let wf = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .expect("FireWater waveform should arrive");
+        assert!(
+            matches!(wf, DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[4.5, 5.5])
+        );
+
+        // Switch back to Raw -> no further waveform events are emitted, Raw RX continues unaffected.
+        session.set_codec(ProtocolKind::Raw, None).unwrap();
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+        while session.try_recv_rx().is_some() {}
+
+        let bytes_before = session.stats().rx_bytes;
+        harness.inject_rx(b"9.0,10.0\n");
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes >= bytes_before + 9
+        }));
+        assert_eq!(
+            session.wait_for_waveform_timeout(Duration::from_millis(40)),
+            None
+        );
+        assert!(!session.has_pending_waveform());
+        let raw_chunk = session
+            .try_recv_rx()
+            .expect("Raw bypass must remain active after switching back to Raw");
+        assert_eq!(raw_chunk.data, b"9.0,10.0\n");
+
+        session.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_set_codec_rejects_mismatched_arguments_and_calls_after_shutdown() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+
+        // Raw + Some(_) must error and keep active_protocol == Raw
+        let raw_with_codec =
+            session.set_codec(ProtocolKind::Raw, create_codec(ProtocolKind::FireWater));
+        assert!(matches!(raw_with_codec, Err(TransportError::Io(_))));
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+
+        // FireWater + None must error and keep active_protocol == Raw
+        let fw_without_codec = session.set_codec(ProtocolKind::FireWater, None);
+        assert!(matches!(fw_without_codec, Err(TransportError::Io(_))));
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+
+        // JustFloat + None must error and keep active_protocol == Raw
+        let jf_without_codec = session.set_codec(ProtocolKind::JustFloat, None);
+        assert!(matches!(jf_without_codec, Err(TransportError::Io(_))));
+        assert_eq!(session.active_protocol(), ProtocolKind::Raw);
+
+        // Valid switch succeeds, then mismatched switch preserves FireWater
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        assert_eq!(session.active_protocol(), ProtocolKind::FireWater);
+        assert!(matches!(
+            session.set_codec(ProtocolKind::JustFloat, None),
+            Err(TransportError::Io(_))
+        ));
+        assert_eq!(session.active_protocol(), ProtocolKind::FireWater);
+
+        // Calling set_codec after shutdown returns Disconnected
+        session.shutdown_and_flush();
+        assert!(matches!(
+            session.set_codec(
+                ProtocolKind::JustFloat,
+                create_codec(ProtocolKind::JustFloat)
+            ),
+            Err(TransportError::Disconnected(_))
+        ));
+        assert!(matches!(
+            session.set_codec(ProtocolKind::Raw, None),
+            Err(TransportError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn test_waveform_queue_full_increments_waveform_dropped_without_blocking_reader() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_with_capacities(
+            parts,
+            SessionCapacities {
+                rx_cap: 256,
+                tx_cap: 16,
+                log_cap: 16,
+                decoder_in_cap: 4,
+                waveform_cap: 2,
+            },
+            None,
+        );
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+
+        // Inject 50 FireWater frames without consuming waveform_rx -> saturates waveform_cap=2.
+        let mut total_bytes = 0u64;
+        for i in 0..50u32 {
+            let line = format!("{i}.0,{i}.5\n");
+            total_bytes += line.len() as u64;
+            harness.inject_rx(line.as_bytes());
+        }
+
+        // Reader must NOT block even though waveform_rx is completely full.
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                session.stats().rx_bytes == total_bytes && session.stats().waveform_dropped > 0
+            }),
+            "reader must stay unblocked and waveform_dropped must increment; stats={:?}",
+            session.stats()
+        );
+        assert!(session.stats().waveform_dropped > 0);
+        assert!(session.has_pending_waveform());
+
+        // Raw bypass still delivered all bytes unimpeded.
+        let mut raw_total = 0u64;
+        while let Some(chunk) = session.try_recv_rx() {
+            raw_total += chunk.data.len() as u64;
+        }
+        assert_eq!(raw_total, total_bytes);
+
+        session.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_malformed_frames_increment_decode_errors_without_flooding_waveform_queue() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+
+        // 3 malformed FireWater lines (non-numeric, NaN, inf) followed by 1 valid line
+        harness.inject_rx(b"garble_abc\nNaN,1.0\ninf,2.0\n12.5,25.0\n");
+
+        let wf = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .expect("valid FireWater line after malformed lines must still decode");
+        assert!(
+            matches!(wf, DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[12.5, 25.0])
+        );
+        assert!(
+            wait_until(Duration::from_millis(200), || {
+                session.stats().decode_errors == 3
+            }),
+            "expected 3 FireWater decode_errors, got {}",
+            session.stats().decode_errors
+        );
+
+        // Hot-switch to JustFloat and inject 1 misaligned garbage frame + 1 valid frame
+        session
+            .set_codec(
+                ProtocolKind::JustFloat,
+                create_codec(ProtocolKind::JustFloat),
+            )
+            .unwrap();
+        let mut jf_payload = Vec::new();
+        jf_payload.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x80, 0x7F]); // misaligned
+        jf_payload.extend_from_slice(&(-7.25f32).to_le_bytes());
+        jf_payload.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        harness.inject_rx(&jf_payload);
+
+        let wf2 = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .expect("valid JustFloat frame after misaligned prefix must decode");
+        assert!(
+            matches!(wf2, DecodedEvent::WaveformBatch { ref channels, .. } if channels.len() == 1 && (channels[0] + 7.25).abs() < 1e-6)
+        );
+        assert!(
+            wait_until(Duration::from_millis(200), || {
+                session.stats().decode_errors == 4
+            }),
+            "expected cumulative 4 decode_errors, got {}",
+            session.stats().decode_errors
+        );
+
+        // CodecWarning events must NOT be pushed into waveform_rx.
+        while let Some(ev) = session.try_recv_waveform() {
+            assert!(
+                !matches!(ev, DecodedEvent::CodecWarning(_)),
+                "CodecWarning must not be sent into waveform_rx"
+            );
+        }
+
+        session.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_drain_waveform_with_budget_has_pending_and_topology_ordering() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let repaint_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&repaint_hits);
+        session.set_repaint_hook(Some(Arc::new(move || {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+
+        assert!(!session.has_pending_waveform());
+        // Single chunk containing 2-channel frames then a 3-channel frame (2 topology + 3 batches = 5 events)
+        harness.inject_rx(b"1.0,2.0\n3.0,4.0\n5.0,6.0,7.0\n");
+
+        assert!(wait_until(Duration::from_millis(500), || {
+            session.has_pending_waveform()
+        }));
+        // Give decoder a brief moment to push all 5 events from the single chunk
+        assert!(wait_until(Duration::from_millis(200), || {
+            session.stats().rx_bytes == 28
+        }));
+        // Wait until all 5 events are drained using both zero-budget and generous-budget calls.
+        let mut collected = Vec::new();
+        let first_drained = session.drain_waveform_with_budget(Duration::ZERO, |ev| {
+            collected.push(ev);
+        });
+        assert_eq!(
+            first_drained, 1,
+            "zero budget must still make forward progress with exactly 1 event"
+        );
+
+        assert!(wait_until(Duration::from_millis(500), || {
+            session.drain_waveform_with_budget(Duration::from_millis(50), |ev| {
+                collected.push(ev);
+            });
+            collected.len() == 5
+        }));
+        assert!(!session.has_pending_waveform());
+        assert_eq!(session.try_recv_waveform(), None);
+
+        assert_eq!(
+            collected[0],
+            DecodedEvent::ChannelTopologyChanged { channel_count: 2 }
+        );
+        assert!(matches!(
+            collected[1],
+            DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[1.0, 2.0]
+        ));
+        assert!(matches!(
+            collected[2],
+            DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[3.0, 4.0]
+        ));
+        assert_eq!(
+            collected[3],
+            DecodedEvent::ChannelTopologyChanged { channel_count: 3 }
+        );
+        assert!(matches!(
+            collected[4],
+            DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[5.0, 6.0, 7.0]
+        ));
+        assert!(repaint_hits.load(Ordering::Relaxed) >= 1);
+
+        session.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_decoder_thread_panic_surfaces_error_and_direct_drop_exits_without_deadlock() {
+        use baudcraft_protocols::create_codec;
+
+        // Part A: custom ProtocolCodec panicking inside decoder thread surfaces error on shutdown
+        struct PanickingCodec;
+        impl ProtocolCodec for PanickingCodec {
+            fn decode(&mut self, _data: &[u8], _ts_ns: u64, _out: &mut Vec<DecodedEvent>) {
+                panic!("simulated decoder panic");
+            }
+        }
+
+        let (parts_a, harness_a) = MockTransport::new_pair();
+        let session_a = SessionEngine::spawn_default(parts_a);
+        session_a
+            .set_codec(ProtocolKind::FireWater, Some(Box::new(PanickingCodec)))
+            .unwrap();
+        harness_a.inject_rx(b"TRIGGER_DECODER_PANIC\n");
+        std::thread::sleep(Duration::from_millis(30));
+        session_a.shutdown_and_flush();
+
+        let mut states = Vec::new();
+        while let Some(st) = session_a.try_recv_state() {
+            states.push(st);
+        }
+        assert!(
+            states.iter().any(|st| matches!(
+                st,
+                TransportState::Error(TransportError::Io(msg))
+                    if msg.contains("simulated decoder panic")
+            )),
+            "decoder panic must surface TransportState::Error with panic detail, got {states:?}"
+        );
+        assert!(
+            !states.contains(&TransportState::Disconnected),
+            "decoder panic must NOT be masked as clean TransportState::Disconnected, got {states:?}"
+        );
+
+        // Part B: direct Drop with active codec & saturated waveform queue never deadlocks
+        let (parts_b, harness_b) = MockTransport::new_pair();
+        let session_b = SessionEngine::spawn_with_capacities(
+            parts_b,
+            SessionCapacities {
+                rx_cap: 4,
+                tx_cap: 4,
+                log_cap: 4,
+                decoder_in_cap: 2,
+                waveform_cap: 1,
+            },
+            None,
+        );
+        session_b
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        for i in 0..40u32 {
+            harness_b.inject_rx(format!("{i}.0,{i}.0\n").as_bytes());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+
+        let drop_start = Instant::now();
+        drop(session_b);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(300),
+            "direct drop with active decoder and full waveform queue must exit cleanly without deadlock, took {drop_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_decoder_input_channel_full_increments_waveform_dropped_without_blocking_reader() {
+        use std::sync::mpsc;
+
+        struct BlockingOnceCodec {
+            entered_tx: Option<mpsc::Sender<()>>,
+            release_rx: mpsc::Receiver<()>,
+        }
+
+        impl ProtocolCodec for BlockingOnceCodec {
+            fn decode(&mut self, data: &[u8], ts_ns: u64, out: &mut Vec<DecodedEvent>) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let send_res = tx.send(());
+                    assert!(send_res.is_ok(), "test barrier receiver dropped early");
+                    let recv_res = self.release_rx.recv_timeout(Duration::from_secs(2));
+                    assert!(recv_res.is_ok(), "test barrier release timed out");
+                }
+                if !data.is_empty() {
+                    out.push(DecodedEvent::WaveformBatch {
+                        timestamp_ns: ts_ns,
+                        channels: vec![f64::from(data[0])],
+                    });
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let codec = BlockingOnceCodec {
+            entered_tx: Some(entered_tx),
+            release_rx,
+        };
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_with_capacities(
+            parts,
+            SessionCapacities {
+                rx_cap: 128,
+                tx_cap: 16,
+                log_cap: 16,
+                decoder_in_cap: 1,
+                waveform_cap: 64,
+            },
+            None,
+        );
+        session
+            .set_codec(ProtocolKind::FireWater, Some(Box::new(codec)))
+            .unwrap();
+
+        // First chunk parks the decoder thread inside `decode()`.
+        harness.inject_rx(b"A");
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("decoder thread must enter blocking decode");
+
+        // While decoder is parked, inject 20 more chunks (each 4 bytes); decoder_in_cap=1
+        // overflows immediately, incrementing `waveform_dropped`, while Reader stays unblocked.
+        for _ in 0..20 {
+            harness.inject_rx(b"BCDE");
+            // Brief yield so MockReader delivers distinct chunks to exercise decoder_tx saturation
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let expected_bytes = 1 + 20 * 4;
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                session.stats().rx_bytes == expected_bytes && session.stats().waveform_dropped > 0
+            }),
+            "reader must remain unblocked and record waveform_dropped on decoder_tx full; stats={:?}",
+            session.stats()
+        );
+
+        // Release the decoder barrier and verify clean shutdown without deadlock.
+        release_tx.send(()).unwrap();
+        let wf = session
+            .wait_for_waveform_timeout(Duration::from_millis(500))
+            .expect("unblocked decoder must emit waveform event");
+        assert!(matches!(
+            wf,
+            DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[f64::from(b'A')]
+        ));
+        session.shutdown_and_flush();
     }
 }
