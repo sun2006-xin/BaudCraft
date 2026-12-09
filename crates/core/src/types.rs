@@ -174,6 +174,40 @@ pub struct RawChunk {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProtocolKind {
+    #[default]
+    Raw,
+    FireWater,
+    JustFloat,
+}
+
+impl ProtocolKind {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Raw => 0,
+            Self::FireWater => 1,
+            Self::JustFloat => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::FireWater,
+            2 => Self::JustFloat,
+            _ => Self::Raw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveformSample {
+    pub timestamp_ns: u64,
+    pub values: Vec<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedEvent {
     WaveformBatch {
@@ -265,5 +299,28 @@ mod tests {
             let dyn_err: &dyn std::error::Error = err;
             assert!(dyn_err.source().is_none());
         }
+    }
+
+    #[test]
+    fn test_protocol_kind_defaults_and_u8_roundtrip() {
+        assert_eq!(ProtocolKind::default(), ProtocolKind::Raw);
+        for kind in [
+            ProtocolKind::Raw,
+            ProtocolKind::FireWater,
+            ProtocolKind::JustFloat,
+        ] {
+            assert_eq!(ProtocolKind::from_u8(kind.as_u8()), kind);
+        }
+        assert_eq!(ProtocolKind::from_u8(0), ProtocolKind::Raw);
+        assert_eq!(ProtocolKind::from_u8(1), ProtocolKind::FireWater);
+        assert_eq!(ProtocolKind::from_u8(2), ProtocolKind::JustFloat);
+        assert_eq!(ProtocolKind::from_u8(99), ProtocolKind::Raw);
+
+        let sample = WaveformSample {
+            timestamp_ns: 1_500_000,
+            values: vec![1.0, -2.5],
+        };
+        assert_eq!(sample.timestamp_ns, 1_500_000);
+        assert_eq!(sample.values, vec![1.0, -2.5]);
     }
 }

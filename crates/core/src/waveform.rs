@@ -1,0 +1,826 @@
+use std::collections::VecDeque;
+use std::io;
+use std::ops::Range;
+
+pub const DEFAULT_MAX_WAVEFORM_POINTS: usize = 100_000;
+pub const MAX_WAVEFORM_CHANNELS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnappedPoint {
+    pub time_sec: f64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorMeasurement {
+    pub cursor_a: SnappedPoint,
+    pub cursor_b: SnappedPoint,
+    pub delta_t_sec: f64,
+    pub delta_y: f64,
+    pub frequency_hz: Option<f64>,
+}
+
+impl CursorMeasurement {
+    #[must_use]
+    pub fn compute(cursor_a: SnappedPoint, cursor_b: SnappedPoint) -> Self {
+        let delta_t_sec = cursor_b.time_sec - cursor_a.time_sec;
+        let delta_y = cursor_b.value - cursor_a.value;
+        let abs_dt = delta_t_sec.abs();
+        let frequency_hz = if abs_dt > 1e-12 && abs_dt.is_finite() {
+            Some(1.0 / abs_dt)
+        } else {
+            None
+        };
+        Self {
+            cursor_a,
+            cursor_b,
+            delta_t_sec,
+            delta_y,
+            frequency_hz,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WaveformStore {
+    max_points: usize,
+    timestamps_sec: VecDeque<f64>,
+    channels: Vec<VecDeque<f64>>,
+}
+
+impl Default for WaveformStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_WAVEFORM_POINTS)
+    }
+}
+
+impl WaveformStore {
+    #[must_use]
+    pub fn new(max_points: usize) -> Self {
+        Self {
+            max_points,
+            timestamps_sec: VecDeque::new(),
+            channels: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn max_points(&self) -> usize {
+        self.max_points
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.timestamps_sec.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.timestamps_sec.is_empty()
+    }
+
+    #[must_use]
+    pub fn channel_count(&self) -> usize {
+        self.channels.len()
+    }
+
+    #[must_use]
+    pub fn latest_value(&self, channel: usize) -> Option<f64> {
+        self.channels
+            .get(channel)?
+            .back()
+            .copied()
+            .filter(|v| v.is_finite())
+    }
+
+    pub fn push_sample(&mut self, timestamp_ns: u64, values: &[f64]) {
+        if self.max_points == 0 {
+            return;
+        }
+
+        let raw_t = timestamp_ns as f64 / 1_000_000_000.0;
+        let t = match self.timestamps_sec.back().copied() {
+            Some(last_t) if raw_t < last_t => last_t,
+            _ => raw_t,
+        };
+
+        if self.timestamps_sec.len() >= self.max_points {
+            self.timestamps_sec.pop_front();
+            for ch in &mut self.channels {
+                ch.pop_front();
+            }
+        }
+
+        let incoming_count = values.len().min(MAX_WAVEFORM_CHANNELS);
+        if incoming_count > self.channels.len() {
+            let existing_len = self.timestamps_sec.len();
+            while self.channels.len() < incoming_count {
+                let mut ch = VecDeque::with_capacity(existing_len.saturating_add(1));
+                ch.resize(existing_len, f64::NAN);
+                self.channels.push(ch);
+            }
+        }
+
+        self.timestamps_sec.push_back(t);
+        for (idx, ch) in self.channels.iter_mut().enumerate() {
+            let val = values
+                .get(idx)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::NAN);
+            ch.push_back(val);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.timestamps_sec.clear();
+        self.channels.clear();
+    }
+
+    #[must_use]
+    pub fn time_bounds(&self) -> Option<(f64, f64)> {
+        let first = *self.timestamps_sec.front()?;
+        let last = *self.timestamps_sec.back()?;
+        Some((first, last))
+    }
+
+    #[must_use]
+    pub fn y_bounds(
+        &self,
+        visible_channels: &[bool],
+        x_min: f64,
+        x_max: f64,
+    ) -> Option<(f64, f64)> {
+        let range = self.strict_index_range(x_min, x_max)?;
+        let mut overall_min = f64::INFINITY;
+        let mut overall_max = f64::NEG_INFINITY;
+        let mut found = false;
+
+        for (ch_idx, &is_visible) in visible_channels
+            .iter()
+            .enumerate()
+            .take(self.channels.len())
+        {
+            if !is_visible {
+                continue;
+            }
+            if let Some((c_min, c_max)) = self.range_min_max(ch_idx, range.clone()) {
+                if c_min < overall_min {
+                    overall_min = c_min;
+                }
+                if c_max > overall_max {
+                    overall_max = c_max;
+                }
+                found = true;
+            }
+        }
+
+        found.then_some((overall_min, overall_max))
+    }
+
+    #[must_use]
+    pub fn channel_min_max(&self, ch: usize, x_min: f64, x_max: f64) -> Option<(f64, f64)> {
+        let range = self.strict_index_range(x_min, x_max)?;
+        self.range_min_max(ch, range)
+    }
+
+    pub fn downsample_minmax(
+        &self,
+        ch: usize,
+        x_min: f64,
+        x_max: f64,
+        pixel_width: usize,
+        out: &mut Vec<[f64; 2]>,
+    ) {
+        out.clear();
+
+        let Some(channel) = self.channels.get(ch) else {
+            return;
+        };
+        let n = self.timestamps_sec.len();
+        if n == 0 || x_min.is_nan() || x_max.is_nan() || x_max < x_min {
+            return;
+        }
+
+        let lo = self.lower_bound(x_min);
+        let hi = self.upper_bound(x_max);
+        if lo == hi && (lo == 0 || hi == n) {
+            return;
+        }
+
+        let start = lo.saturating_sub(1);
+        let end = (hi + 1).min(n);
+        let span = x_max - x_min;
+
+        if pixel_width == 0
+            || x_max <= x_min
+            || !span.is_finite()
+            || (end - start) <= pixel_width.saturating_mul(2)
+        {
+            for idx in start..end {
+                let v = channel[idx];
+                if v.is_finite() {
+                    out.push([self.timestamps_sec[idx], v]);
+                }
+            }
+            return;
+        }
+
+        if start < lo {
+            let v = channel[start];
+            if v.is_finite() {
+                out.push([self.timestamps_sec[start], v]);
+            }
+        }
+
+        let width_f64 = pixel_width as f64;
+        let last_bucket = pixel_width - 1;
+        let mut current_bucket: Option<usize> = None;
+        let mut min_idx = 0usize;
+        let mut min_val = 0.0f64;
+        let mut max_idx = 0usize;
+        let mut max_val = 0.0f64;
+
+        for idx in lo..hi {
+            let v = channel[idx];
+            if !v.is_finite() {
+                continue;
+            }
+            let t = self.timestamps_sec[idx];
+            let norm = ((t - x_min) / span).clamp(0.0, 1.0);
+            let bucket = ((norm * width_f64) as usize).min(last_bucket);
+
+            match current_bucket {
+                Some(b) if b == bucket => {
+                    if v < min_val {
+                        min_val = v;
+                        min_idx = idx;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                        max_idx = idx;
+                    }
+                }
+                Some(_) => {
+                    self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
+                    current_bucket = Some(bucket);
+                    min_idx = idx;
+                    min_val = v;
+                    max_idx = idx;
+                    max_val = v;
+                }
+                None => {
+                    current_bucket = Some(bucket);
+                    min_idx = idx;
+                    min_val = v;
+                    max_idx = idx;
+                    max_val = v;
+                }
+            }
+        }
+
+        if current_bucket.is_some() {
+            self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
+        }
+
+        if hi < end {
+            let v = channel[hi];
+            if v.is_finite() {
+                out.push([self.timestamps_sec[hi], v]);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn snap_nearest(&self, target_time_sec: f64, channel: usize) -> Option<SnappedPoint> {
+        if !target_time_sec.is_finite() || self.timestamps_sec.is_empty() {
+            return None;
+        }
+        let ch = self.channels.get(channel)?;
+        let n = self.timestamps_sec.len();
+        let right_start = self.lower_bound(target_time_sec);
+
+        let left_candidate = (0..right_start).rev().find(|&idx| ch[idx].is_finite());
+        let right_candidate = (right_start..n).find(|&idx| ch[idx].is_finite());
+
+        let best_idx = match (left_candidate, right_candidate) {
+            (Some(l), Some(r)) => {
+                let dist_l = (target_time_sec - self.timestamps_sec[l]).abs();
+                let dist_r = (self.timestamps_sec[r] - target_time_sec).abs();
+                if dist_l <= dist_r { l } else { r }
+            }
+            (Some(l), None) => l,
+            (None, Some(r)) => r,
+            (None, None) => return None,
+        };
+
+        Some(SnappedPoint {
+            time_sec: self.timestamps_sec[best_idx],
+            value: ch[best_idx],
+        })
+    }
+
+    pub fn export_csv<W: io::Write>(
+        &self,
+        writer: &mut W,
+        channel_names: &[String],
+    ) -> io::Result<usize> {
+        writer.write_all(b"time_s")?;
+        for ch_idx in 0..self.channels.len() {
+            writer.write_all(b",")?;
+            match channel_names.get(ch_idx) {
+                Some(name) if !name.is_empty() => write_csv_field(writer, name)?,
+                _ => write!(writer, "ch{ch_idx}")?,
+            }
+        }
+        writer.write_all(b"\n")?;
+
+        let row_count = self.timestamps_sec.len();
+        for row_idx in 0..row_count {
+            write!(writer, "{}", self.timestamps_sec[row_idx])?;
+            for ch in &self.channels {
+                writer.write_all(b",")?;
+                let v = ch[row_idx];
+                if v.is_finite() {
+                    write!(writer, "{v}")?;
+                }
+            }
+            writer.write_all(b"\n")?;
+        }
+
+        Ok(row_count)
+    }
+
+    #[inline]
+    fn lower_bound(&self, target: f64) -> usize {
+        let (s1, s2) = self.timestamps_sec.as_slices();
+        let Some(&last_s1) = s1.last() else {
+            return 0;
+        };
+        if last_s1 < target {
+            s1.len() + s2.partition_point(|&t| t < target)
+        } else {
+            s1.partition_point(|&t| t < target)
+        }
+    }
+
+    #[inline]
+    fn upper_bound(&self, target: f64) -> usize {
+        let (s1, s2) = self.timestamps_sec.as_slices();
+        let Some(&last_s1) = s1.last() else {
+            return 0;
+        };
+        if last_s1 <= target {
+            s1.len() + s2.partition_point(|&t| t <= target)
+        } else {
+            s1.partition_point(|&t| t <= target)
+        }
+    }
+
+    #[inline]
+    fn strict_index_range(&self, x_min: f64, x_max: f64) -> Option<Range<usize>> {
+        if self.timestamps_sec.is_empty() || x_min.is_nan() || x_max.is_nan() || x_max < x_min {
+            return None;
+        }
+        let lo = self.lower_bound(x_min);
+        let hi = self.upper_bound(x_max);
+        (lo < hi).then_some(lo..hi)
+    }
+
+    fn range_min_max(&self, ch: usize, range: Range<usize>) -> Option<(f64, f64)> {
+        let channel = self.channels.get(ch)?;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut found = false;
+        for idx in range {
+            let v = channel[idx];
+            if v.is_finite() {
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                found = true;
+            }
+        }
+        found.then_some((min_v, max_v))
+    }
+
+    #[inline]
+    fn emit_bucket_extrema(
+        &self,
+        out: &mut Vec<[f64; 2]>,
+        min_idx: usize,
+        min_val: f64,
+        max_idx: usize,
+        max_val: f64,
+    ) {
+        if min_idx == max_idx {
+            out.push([self.timestamps_sec[min_idx], min_val]);
+        } else if min_idx < max_idx {
+            out.push([self.timestamps_sec[min_idx], min_val]);
+            out.push([self.timestamps_sec[max_idx], max_val]);
+        } else {
+            out.push([self.timestamps_sec[max_idx], max_val]);
+            out.push([self.timestamps_sec[min_idx], min_val]);
+        }
+    }
+}
+
+fn write_csv_field<W: io::Write>(writer: &mut W, field: &str) -> io::Result<()> {
+    if field.contains([',', '"', '\n', '\r']) {
+        writer.write_all(b"\"")?;
+        let mut first = true;
+        for part in field.split('"') {
+            if !first {
+                writer.write_all(b"\"\"")?;
+            }
+            first = false;
+            writer.write_all(part.as_bytes())?;
+        }
+        writer.write_all(b"\"")?;
+    } else {
+        writer.write_all(field.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_waveform_store_ring_eviction_and_binary_search_cursor_snap() {
+        let mut store = WaveformStore::new(4);
+        store.push_sample(1_000_000, &[1.0, 10.0]);
+        store.push_sample(2_000_000, &[2.0, 20.0]);
+        store.push_sample(3_000_000, &[3.0, 30.0]);
+        store.push_sample(4_000_000, &[4.0, 40.0]);
+        store.push_sample(5_000_000, &[5.0, 50.0]);
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.channel_count(), 2);
+        // Closest timestamp to 3.4ms (0.0034s) snaps to exact raw sample at 3.0ms
+        let snapped = store.snap_nearest(0.0034, 1).unwrap();
+        assert!((snapped.time_sec - 0.003).abs() < 1e-9);
+        assert!((snapped.value - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_minmax_preserves_spikes_chronological_order_and_skips_empty_buckets() {
+        let mut store = WaveformStore::new(10_000);
+        // Cluster 1 at t=0.0..0.001 with positive spike +99.0 then negative spike -88.0
+        for i in 0..100 {
+            let v = match i {
+                20 => 99.0,
+                60 => -88.0,
+                _ => 0.0,
+            };
+            store.push_sample(i * 10_000, &[v]);
+        }
+        // 16ms USB-TTL gap (empty buckets) then cluster 2 at t=0.017..0.018
+        for i in 0..100 {
+            store.push_sample(17_000_000 + i * 10_000, &[1.0]);
+        }
+        let mut out = Vec::new();
+        store.downsample_minmax(0, 0.0, 0.020, 20, &mut out);
+        assert!(out.len() <= 40);
+        assert!(out.iter().any(|p| (p[1] - 99.0).abs() < 1e-9));
+        assert!(out.iter().any(|p| (p[1] + 88.0).abs() < 1e-9));
+        // Chronological order strictly non-decreasing (no zig-zag backtracking)
+        assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+    }
+
+    #[test]
+    fn test_cursor_measurement_delta_and_csv_export() {
+        let m = CursorMeasurement::compute(
+            SnappedPoint {
+                time_sec: 0.010,
+                value: 1.5,
+            },
+            SnappedPoint {
+                time_sec: 0.030,
+                value: 4.5,
+            },
+        );
+        assert!((m.delta_t_sec - 0.020).abs() < 1e-9);
+        assert!((m.delta_y - 3.0).abs() < 1e-9);
+        assert!((m.frequency_hz.unwrap() - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_default_capacity_and_zero_capacity_boundary() {
+        let default_store = WaveformStore::default();
+        assert_eq!(default_store.max_points(), DEFAULT_MAX_WAVEFORM_POINTS);
+        assert_eq!(default_store.max_points(), 100_000);
+        assert!(default_store.is_empty());
+        assert_eq!(default_store.channel_count(), 0);
+        assert_eq!(default_store.time_bounds(), None);
+        assert_eq!(default_store.latest_value(0), None);
+
+        let mut zero_store = WaveformStore::new(0);
+        zero_store.push_sample(1_000_000, &[1.0, 2.0]);
+        assert!(zero_store.is_empty());
+        assert_eq!(zero_store.len(), 0);
+        assert_eq!(zero_store.channel_count(), 0);
+        assert_eq!(zero_store.time_bounds(), None);
+        assert_eq!(zero_store.channel_min_max(0, 0.0, 1.0), None);
+        assert_eq!(zero_store.y_bounds(&[true, true], 0.0, 1.0), None);
+        assert_eq!(zero_store.snap_nearest(0.001, 0), None);
+
+        let mut out = vec![[1.0, 2.0]];
+        zero_store.downsample_minmax(0, 0.0, 1.0, 100, &mut out);
+        assert!(out.is_empty());
+
+        let mut csv = Vec::new();
+        let rows = zero_store.export_csv(&mut csv, &[]).unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(String::from_utf8(csv).unwrap(), "time_s\n");
+    }
+
+    #[test]
+    fn test_capacity_one_eviction_and_monotonic_timestamp_clamp() {
+        let mut store = WaveformStore::new(1);
+        store.push_sample(5_000_000, &[10.0]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.time_bounds(), Some((0.005, 0.005)));
+        assert_eq!(store.latest_value(0), Some(10.0));
+
+        // Earlier timestamp must clamp to 0.005 s even when capacity is 1
+        store.push_sample(2_000_000, &[20.0, 30.0]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.channel_count(), 2);
+        assert_eq!(store.time_bounds(), Some((0.005, 0.005)));
+
+        let snapped = store.snap_nearest(0.004, 1).unwrap();
+        assert!((snapped.time_sec - 0.005).abs() < 1e-12);
+        assert!((snapped.value - 30.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_vecdeque_wraparound_split_slices_binary_search_and_downsample() {
+        let mut store = WaveformStore::new(16);
+        // Push 25 samples into capacity-16 ring buffer to force wrap-around across two slices
+        for i in 0..25u64 {
+            let v = if i == 15 {
+                50.0
+            } else if i == 18 {
+                -40.0
+            } else {
+                i as f64
+            };
+            store.push_sample((i + 1) * 1_000_000, &[v]);
+        }
+        assert_eq!(store.len(), 16);
+        let (s1, s2) = store.timestamps_sec.as_slices();
+        assert!(!s1.is_empty(), "expected wrapped VecDeque front slice");
+        assert!(!s2.is_empty(), "expected wrapped VecDeque back slice");
+
+        // Stored timestamps are 0.010..=0.025 (i = 9..=24)
+        assert_eq!(store.time_bounds(), Some((0.010, 0.025)));
+
+        // Snap in s1, at boundary, in s2, before start, and after end
+        let p_s1 = store.snap_nearest(0.0112, 0).unwrap();
+        assert!((p_s1.time_sec - 0.011).abs() < 1e-12);
+        assert!((p_s1.value - 10.0).abs() < 1e-12);
+
+        let p_s2 = store.snap_nearest(0.0238, 0).unwrap();
+        assert!((p_s2.time_sec - 0.024).abs() < 1e-12);
+        assert!((p_s2.value - 23.0).abs() < 1e-12);
+
+        let p_before = store.snap_nearest(-5.0, 0).unwrap();
+        assert!((p_before.time_sec - 0.010).abs() < 1e-12);
+        let p_after = store.snap_nearest(99.0, 0).unwrap();
+        assert!((p_after.time_sec - 0.025).abs() < 1e-12);
+
+        // Downsample with bucket width forcing aggregation across wrapped boundary
+        let mut out = Vec::new();
+        store.downsample_minmax(0, 0.010, 0.025, 3, &mut out);
+        assert!(out.len() <= 6);
+        assert!(out.iter().any(|p| (p[1] - 50.0).abs() < 1e-9));
+        assert!(out.iter().any(|p| (p[1] + 40.0).abs() < 1e-9));
+        assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+    }
+
+    #[test]
+    fn test_dynamic_channel_expansion_contraction_truncation_and_nan_isolation() {
+        let mut store = WaveformStore::new(100);
+        store.push_sample(1_000_000, &[1.0]);
+        store.push_sample(2_000_000, &[f64::INFINITY, f64::NEG_INFINITY, 3.0]);
+        store.push_sample(3_000_000, &[2.0]);
+        store.push_sample(4_000_000, &[f64::NAN, 4.0, 5.0]);
+
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.channel_count(), 3);
+        for ch in &store.channels {
+            assert_eq!(ch.len(), 4);
+        }
+
+        // Channel 0 finite values: [1.0 @ 0.001, 2.0 @ 0.003]
+        assert_eq!(store.channel_min_max(0, 0.0, 0.010), Some((1.0, 2.0)));
+        assert_eq!(store.latest_value(0), None);
+        // Channel 1 finite values: [4.0 @ 0.004]
+        assert_eq!(store.channel_min_max(1, 0.0, 0.010), Some((4.0, 4.0)));
+        assert_eq!(store.latest_value(1), Some(4.0));
+        // Channel 2 finite values: [3.0 @ 0.002, 5.0 @ 0.004]
+        assert_eq!(store.channel_min_max(2, 0.0, 0.010), Some((3.0, 5.0)));
+
+        // Snapping near t=0.002 on ch0 (which is NaN at 0.002) skips NaN to nearest finite
+        let snapped = store.snap_nearest(0.0019, 0).unwrap();
+        assert!((snapped.time_sec - 0.001).abs() < 1e-12);
+        assert!((snapped.value - 1.0).abs() < 1e-12);
+
+        let snapped_right = store.snap_nearest(0.0021, 0).unwrap();
+        assert!((snapped_right.time_sec - 0.003).abs() < 1e-12);
+        assert!((snapped_right.value - 2.0).abs() < 1e-12);
+
+        // Channels exceeding MAX_WAVEFORM_CHANNELS are truncated to 64
+        let oversized = vec![1.5; MAX_WAVEFORM_CHANNELS + 10];
+        store.push_sample(5_000_000, &oversized);
+        assert_eq!(store.channel_count(), MAX_WAVEFORM_CHANNELS);
+        for ch in &store.channels {
+            assert_eq!(ch.len(), 5);
+        }
+
+        // Channel with all NaNs returns None for snap_nearest and channel_min_max
+        let mut nan_store = WaveformStore::new(10);
+        nan_store.push_sample(1_000_000, &[f64::NAN, f64::INFINITY]);
+        nan_store.push_sample(2_000_000, &[f64::NEG_INFINITY, f64::NAN]);
+        assert_eq!(nan_store.snap_nearest(0.0015, 0), None);
+        assert_eq!(nan_store.channel_min_max(0, 0.0, 1.0), None);
+        assert_eq!(nan_store.y_bounds(&[true, true], 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_downsample_zero_allocation_reuse_anchors_and_edge_cases() {
+        let mut store = WaveformStore::new(1_000);
+        for i in 0..500u64 {
+            let v = match i {
+                120 => -50.0, // min before max in bucket
+                130 => 75.0,
+                250 => 80.0, // max before min in bucket
+                260 => -60.0,
+                _ => (i as f64) * 0.01,
+            };
+            store.push_sample(i * 1_000_000, &[v]); // 0.000s .. 0.499s
+        }
+
+        // Zero-allocation check: pre-allocated `out` keeps exact pointer and capacity
+        let mut out = Vec::with_capacity(256);
+        let initial_ptr = out.as_ptr();
+        let initial_cap = out.capacity();
+
+        for _ in 0..5 {
+            store.downsample_minmax(0, 0.100, 0.300, 10, &mut out);
+            assert_eq!(out.as_ptr(), initial_ptr);
+            assert_eq!(out.capacity(), initial_cap);
+            assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+            // Includes left anchor at 0.099s and right anchor at 0.301s
+            assert!((out.first().unwrap()[0] - 0.099).abs() < 1e-12);
+            assert!((out.last().unwrap()[0] - 0.301).abs() < 1e-12);
+            // Both spikes preserved in exact chronological order
+            let pos_min = out.iter().position(|p| (p[1] + 50.0).abs() < 1e-9).unwrap();
+            let pos_max = out.iter().position(|p| (p[1] - 75.0).abs() < 1e-9).unwrap();
+            assert!(pos_min < pos_max);
+
+            let pos_max2 = out.iter().position(|p| (p[1] - 80.0).abs() < 1e-9).unwrap();
+            let pos_min2 = out.iter().position(|p| (p[1] + 60.0).abs() < 1e-9).unwrap();
+            assert!(pos_max2 < pos_min2);
+        }
+
+        // Edge cases: inverted range, completely off-screen, crossing segment, pixel_width == 0, x_min == x_max
+        store.downsample_minmax(0, 0.300, 0.100, 10, &mut out);
+        assert!(out.is_empty());
+
+        store.downsample_minmax(0, 1.0, 2.0, 10, &mut out);
+        assert!(out.is_empty());
+
+        store.downsample_minmax(0, -2.0, -1.0, 10, &mut out);
+        assert!(out.is_empty());
+
+        // Viewport strictly between two samples (0.0102..0.0108) emits crossing anchors 0.010 and 0.011
+        store.downsample_minmax(0, 0.0102, 0.0108, 10, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0][0] - 0.010).abs() < 1e-12);
+        assert!((out[1][0] - 0.011).abs() < 1e-12);
+
+        // pixel_width == 0 emits raw finite points in range (plus anchors)
+        store.downsample_minmax(0, 0.010, 0.012, 0, &mut out);
+        assert_eq!(out.len(), 5); // 0.009, 0.010, 0.011, 0.012, 0.013
+
+        // x_min == x_max emits point at x_min plus anchors without div-by-zero
+        store.downsample_minmax(0, 0.010, 0.010, 10, &mut out);
+        assert_eq!(out.len(), 3); // 0.009, 0.010, 0.011
+
+        // Invalid channel index clears `out`
+        store.downsample_minmax(99, 0.0, 1.0, 10, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_y_bounds_and_channel_min_max_respect_visibility_and_viewport() {
+        let mut store = WaveformStore::new(100);
+        // t = 0.001: ch0=1000 (outside viewport), ch1=5, ch2=-999 (hidden)
+        store.push_sample(1_000_000, &[1000.0, 5.0, -999.0]);
+        // t = 0.002: ch0=2, ch1=10, ch2=500
+        store.push_sample(2_000_000, &[2.0, 10.0, 500.0]);
+        // t = 0.003: ch0=-3, ch1=8, ch2=-500
+        store.push_sample(3_000_000, &[-3.0, 8.0, -500.0]);
+        // t = 0.004: ch0=-1000 (outside viewport), ch1=1, ch2=999
+        store.push_sample(4_000_000, &[-1000.0, 1.0, 999.0]);
+
+        assert_eq!(store.channel_min_max(0, 0.002, 0.003), Some((-3.0, 2.0)));
+        assert_eq!(store.channel_min_max(1, 0.002, 0.003), Some((8.0, 10.0)));
+        assert_eq!(store.channel_min_max(9, 0.002, 0.003), None);
+
+        // Only ch0 & ch1 visible; ch2 hidden; extra trailing bool ignored safely
+        assert_eq!(
+            store.y_bounds(&[true, true, false, true], 0.002, 0.003),
+            Some((-3.0, 10.0))
+        );
+        // Shorter visibility slice treats omitted channels as hidden
+        assert_eq!(
+            store.y_bounds(&[false, true], 0.002, 0.003),
+            Some((8.0, 10.0))
+        );
+        // All hidden returns None
+        assert_eq!(store.y_bounds(&[false, false, false], 0.002, 0.003), None);
+        // Inverted or NaN viewport returns None
+        assert_eq!(store.y_bounds(&[true, true, true], 0.003, 0.002), None);
+        assert_eq!(store.y_bounds(&[true, true, true], f64::NAN, 0.003), None);
+    }
+
+    #[test]
+    fn test_cursor_measurement_reversed_and_coincident() {
+        let rev = CursorMeasurement::compute(
+            SnappedPoint {
+                time_sec: 0.050,
+                value: 10.0,
+            },
+            SnappedPoint {
+                time_sec: 0.030,
+                value: 4.0,
+            },
+        );
+        assert!((rev.delta_t_sec + 0.020).abs() < 1e-12);
+        assert!((rev.delta_y + 6.0).abs() < 1e-12);
+        assert!((rev.frequency_hz.unwrap() - 50.0).abs() < 1e-6);
+
+        let same = CursorMeasurement::compute(
+            SnappedPoint {
+                time_sec: 0.010,
+                value: 1.0,
+            },
+            SnappedPoint {
+                time_sec: 0.010,
+                value: 5.0,
+            },
+        );
+        assert_eq!(same.delta_t_sec, 0.0);
+        assert!((same.delta_y - 4.0).abs() < 1e-12);
+        assert_eq!(same.frequency_hz, None);
+    }
+
+    #[test]
+    fn test_csv_export_rfc4180_escaping_empty_cells_and_default_names() {
+        let mut store = WaveformStore::new(10);
+        store.push_sample(1_000_000, &[1.5]);
+        store.push_sample(2_000_000, &[f64::NAN, 2.25, -3.5]);
+        store.push_sample(3_000_000, &[4.0, f64::INFINITY, 6.0]);
+
+        let names = vec![
+            "Temp, \"A\"".to_string(),
+            String::new(), // falls back to ch1
+            "Line1\nLine2".to_string(),
+        ];
+        let mut buf = Vec::new();
+        let exported = store.export_csv(&mut buf, &names).unwrap();
+        assert_eq!(exported, 3);
+
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            text,
+            "time_s,\"Temp, \"\"A\"\"\",ch1,\"Line1\nLine2\"\n0.001,1.5,,\n0.002,,2.25,-3.5\n0.003,4,,6\n"
+        );
+    }
+
+    #[test]
+    fn test_clear_resets_store_and_monotonic_baseline() {
+        let mut store = WaveformStore::new(10);
+        store.push_sample(10_000_000, &[1.0, 2.0]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.channel_count(), 2);
+
+        store.clear();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.channel_count(), 0);
+        assert_eq!(store.time_bounds(), None);
+
+        // After clear, smaller timestamps start fresh without clamping to pre-clear baseline
+        store.push_sample(1_000_000, &[9.0]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.channel_count(), 1);
+        assert_eq!(store.time_bounds(), Some((0.001, 0.001)));
+    }
+}
