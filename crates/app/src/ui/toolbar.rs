@@ -9,6 +9,18 @@ use egui::{CornerRadius, RichText, Stroke, Vec2};
 
 use crate::theme::{self, ThemeMode, ThemePalette};
 
+/// Minimum remaining horizontal width required to right-align the utility controls
+/// (`重置布局` + theme toggle) on the current toolbar row without overlapping preceding widgets.
+pub const RIGHT_CONTROLS_MIN_WIDTH: f32 = 188.0;
+
+/// Returns `true` when `available_width` on the current toolbar row is wide enough to safely
+/// right-align the utility controls; otherwise callers must emit them inline so
+/// `horizontal_wrapped` wraps cleanly without overlap.
+#[must_use]
+pub fn should_right_align_utility_controls(available_width: f32) -> bool {
+    available_width.is_finite() && available_width >= RIGHT_CONTROLS_MIN_WIDTH
+}
+
 /// User-triggered actions emitted by the top toolbar for the application controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolbarAction {
@@ -416,7 +428,7 @@ pub fn render_toolbar(
         ui.add_enabled_ui(params_editable, |ui| {
             egui::ComboBox::from_id_salt("toolbar_port_combo")
                 .selected_text(selected_label)
-                .width(208.0)
+                .width(186.0)
                 .show_ui(ui, |ui| {
                     if state.ports.is_empty() {
                         ui.label(
@@ -473,7 +485,7 @@ pub fn render_toolbar(
         ui.add_enabled_ui(!is_connecting, |ui| {
             egui::ComboBox::from_id_salt("toolbar_baud_preset")
                 .selected_text(baud_combo_label)
-                .width(102.0)
+                .width(92.0)
                 .show_ui(ui, |ui| {
                     for &rate in PRESET_BAUD_RATES {
                         let selected = !state.custom_baud_mode
@@ -564,7 +576,7 @@ pub fn render_toolbar(
         ui.add_enabled_ui(params_editable, |ui| {
             egui::ComboBox::from_id_salt("toolbar_databits")
                 .selected_text(format!("{}位", data_bits_label(config.data_bits)))
-                .width(54.0)
+                .width(44.0)
                 .show_ui(ui, |ui| {
                     for bits in [
                         DataBits::Eight,
@@ -578,7 +590,7 @@ pub fn render_toolbar(
 
             egui::ComboBox::from_id_salt("toolbar_parity")
                 .selected_text(parity_label(config.parity))
-                .width(64.0)
+                .width(54.0)
                 .show_ui(ui, |ui| {
                     for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
                         ui.selectable_value(&mut config.parity, parity, parity_label(parity));
@@ -587,7 +599,7 @@ pub fn render_toolbar(
 
             egui::ComboBox::from_id_salt("toolbar_stopbits")
                 .selected_text(format!("{}停", stop_bits_label(config.stop_bits)))
-                .width(52.0)
+                .width(44.0)
                 .show_ui(ui, |ui| {
                     for stop in [StopBitsMode::One, StopBitsMode::Two] {
                         ui.selectable_value(&mut config.stop_bits, stop, stop_bits_label(stop));
@@ -596,7 +608,7 @@ pub fn render_toolbar(
 
             egui::ComboBox::from_id_salt("toolbar_flow")
                 .selected_text(flow_control_label(config.flow_control))
-                .width(108.0)
+                .width(96.0)
                 .show_ui(ui, |ui| {
                     for flow in [
                         FlowControlMode::None,
@@ -721,8 +733,22 @@ pub fn render_toolbar(
             }
         }
 
-        // Right-aligned utility controls: one-click Light/Dark theme switch & layout reset
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Utility controls: right-align only when remaining width is guaranteed not to overlap
+        // preceding widgets; otherwise emit inline so `horizontal_wrapped` wraps cleanly.
+        let render_reset_btn = |ui: &mut egui::Ui, actions: &mut Vec<ToolbarAction>| {
+            let reset_btn = egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius);
+            if ui
+                .add(reset_btn)
+                .on_hover_text("恢复默认停靠布局并收回独立窗口")
+                .clicked()
+            {
+                actions.push(ToolbarAction::ResetLayout);
+            }
+        };
+        let render_theme_btn = |ui: &mut egui::Ui, actions: &mut Vec<ToolbarAction>| {
             let theme_btn = egui::Button::new(
                 RichText::new(theme_mode.toggle_button_label())
                     .strong()
@@ -738,19 +764,17 @@ pub fn render_toolbar(
             {
                 actions.push(ToolbarAction::ToggleTheme);
             }
+        };
 
-            let reset_btn = egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
-                .fill(palette.bg_elevated)
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(control_radius);
-            if ui
-                .add(reset_btn)
-                .on_hover_text("恢复默认停靠布局并收回独立窗口")
-                .clicked()
-            {
-                actions.push(ToolbarAction::ResetLayout);
-            }
-        });
+        if should_right_align_utility_controls(ui.available_width()) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_theme_btn(ui, &mut actions);
+                render_reset_btn(ui, &mut actions);
+            });
+        } else {
+            render_reset_btn(ui, &mut actions);
+            render_theme_btn(ui, &mut actions);
+        }
     });
 
     // Inline error hint row whenever custom baud rate validation fails
@@ -1035,5 +1059,20 @@ mod tests {
         assert!(!state.custom_baud_mode);
         assert_eq!(state.baud_input, "921600");
         assert!(state.baud_error.is_none());
+    }
+
+    #[test]
+    fn test_should_right_align_utility_controls_guards_against_overlap() {
+        assert!(!should_right_align_utility_controls(0.0));
+        assert!(!should_right_align_utility_controls(-12.0));
+        assert!(!should_right_align_utility_controls(f32::NAN));
+        assert!(!should_right_align_utility_controls(f32::INFINITY));
+        assert!(!should_right_align_utility_controls(
+            RIGHT_CONTROLS_MIN_WIDTH - 0.1
+        ));
+        assert!(should_right_align_utility_controls(
+            RIGHT_CONTROLS_MIN_WIDTH
+        ));
+        assert!(should_right_align_utility_controls(320.0));
     }
 }

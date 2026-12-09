@@ -141,6 +141,7 @@ impl BaudCraftApp {
         if let Some(hwnd) = main_hwnd {
             win_dwm::sync_window_titlebar_theme(hwnd, theme_mode);
         }
+        win_dwm::sync_current_thread_windows_titlebar_theme(theme_mode);
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::SetTheme(
                 theme_mode.to_system_theme(),
@@ -176,15 +177,19 @@ impl BaudCraftApp {
         app
     }
 
-    /// Switches the active workbench theme, updating `egui` styles, native viewport theme command,
-    /// and Windows 11 DWM titlebar colors atomically.
+    /// Switches the active workbench theme, updating `egui` styles, native viewport theme commands
+    /// across all active viewports, and Windows 11 DWM titlebar colors atomically.
     pub fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
         self.theme_mode = mode;
         theme::apply_theme(ctx, mode);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(mode.to_system_theme()));
+        let sys_theme = mode.to_system_theme();
+        for viewport_id in self.active_viewports.snapshot() {
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::SetTheme(sys_theme));
+        }
         if let Some(hwnd) = self.main_hwnd {
             win_dwm::sync_window_titlebar_theme(hwnd, mode);
         }
+        win_dwm::sync_current_thread_windows_titlebar_theme(mode);
         self.dwm_sync_frames_remaining = 2;
         self.request_repaint_all_viewports(ctx);
     }
@@ -192,6 +197,22 @@ impl BaudCraftApp {
     /// Toggles between [`ThemeMode::Light`] and [`ThemeMode::Dark`].
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.set_theme_mode(ctx, self.theme_mode.toggled());
+    }
+
+    /// Detaches a dockable tab into a secondary OS viewport and schedules Win11 DWM titlebar sync
+    /// so the newly created native window receives attributes 20/34/35/36 immediately.
+    fn detach_tab(&mut self, ctx: &egui::Context, tab: DockTab) {
+        let is_new = self.detached_tabs.insert(tab);
+        let viewport_id = tab.secondary_viewport_id();
+        self.active_viewports.register(viewport_id);
+        if is_new {
+            ctx.send_viewport_cmd_to(
+                viewport_id,
+                egui::ViewportCommand::SetTheme(self.theme_mode.to_system_theme()),
+            );
+            self.dwm_sync_frames_remaining = self.dwm_sync_frames_remaining.max(2);
+            self.request_repaint_all_viewports(ctx);
+        }
     }
 
     fn build_repaint_hook(&self, ctx: &egui::Context) -> RepaintHook {
@@ -721,6 +742,7 @@ impl BaudCraftApp {
 
     fn render_detached_viewports(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         let detached: Vec<DockTab> = self.detached_tabs.iter().copied().collect();
+        let has_detached = !detached.is_empty();
         let mut reattach = Vec::new();
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
@@ -778,6 +800,10 @@ impl BaudCraftApp {
             });
         }
 
+        if has_detached && self.dwm_sync_frames_remaining > 0 {
+            win_dwm::sync_current_thread_windows_titlebar_theme(self.theme_mode);
+        }
+
         let state_changed = !reattach.is_empty()
             || detached_clear
             || detached_refresh
@@ -821,6 +847,7 @@ impl eframe::App for BaudCraftApp {
             if let Some(hwnd) = self.main_hwnd {
                 win_dwm::sync_window_titlebar_theme(hwnd, self.theme_mode);
             }
+            win_dwm::sync_current_thread_windows_titlebar_theme(self.theme_mode);
             if self.dwm_sync_frames_remaining > 0 {
                 ctx.request_repaint();
             }
@@ -920,8 +947,7 @@ impl eframe::App for BaudCraftApp {
             });
 
         for tab in detach_requests {
-            self.detached_tabs.insert(tab);
-            self.active_viewports.register(tab.secondary_viewport_id());
+            self.detach_tab(&ctx, tab);
         }
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
@@ -1397,6 +1423,25 @@ mod tests {
         app.toggle_theme(&ctx);
         assert_eq!(app.theme_mode, ThemeMode::Light);
         assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert_eq!(app.dwm_sync_frames_remaining, 2);
+    }
+
+    #[test]
+    fn test_detaching_tab_registers_viewport_and_arms_dwm_sync_for_secondary_window() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        assert_eq!(app.dwm_sync_frames_remaining, 0);
+        app.detach_tab(&ctx, DockTab::Terminal);
+
+        assert!(app.detached_tabs.contains(&DockTab::Terminal));
+        assert!(
+            app.active_viewports
+                .snapshot()
+                .contains(&DockTab::Terminal.secondary_viewport_id())
+        );
         assert_eq!(app.dwm_sync_frames_remaining, 2);
     }
 }
