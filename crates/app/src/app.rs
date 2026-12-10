@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use baudcraft_core::{PortInfo, SerialConfig, TerminalBuffer, TransportError, TransportState};
+use baudcraft_core::{
+    DecodedEvent, PortInfo, ProtocolKind, SerialConfig, TerminalBuffer, TransportError,
+    TransportState, WaveformStore,
+};
+use baudcraft_protocols::create_codec;
 use baudcraft_transports::{
     RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts, enumerate_serial_ports,
     open_serial_transport,
@@ -16,6 +20,9 @@ use egui::{ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
 use crate::theme::{self, ThemeMode, ThemePalette};
+use crate::ui::oscilloscope_panel::{
+    OscilloscopeAction, OscilloscopeState, export_waveform_csv, render_oscilloscope_panel,
+};
 use crate::ui::send_panel::{
     MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
 };
@@ -28,20 +35,24 @@ use crate::win_dwm;
 
 /// Maximum per-frame time budget spent draining queued RX chunks into [`TerminalBuffer`].
 pub const FRAME_RX_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Maximum per-frame time budget spent draining decoded waveform events into [`WaveformStore`].
+pub const FRAME_WAVEFORM_DRAIN_BUDGET: Duration = Duration::from_millis(4);
 
 /// Dockable workbench panel identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DockTab {
+pub enum PanelTab {
     Terminal,
     SendControl,
+    Oscilloscope,
 }
 
-impl DockTab {
+impl PanelTab {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Terminal => "收发终端",
             Self::SendControl => "发送控制",
+            Self::Oscilloscope => "实时示波器",
         }
     }
 
@@ -50,6 +61,31 @@ impl DockTab {
         match self {
             Self::Terminal => ViewportId::from_hash_of("baudcraft_detached_terminal_viewport"),
             Self::SendControl => ViewportId::from_hash_of("baudcraft_detached_send_viewport"),
+            Self::Oscilloscope => {
+                ViewportId::from_hash_of("baudcraft_detached_oscilloscope_viewport")
+            }
+        }
+    }
+}
+
+/// One-click dockable workbench layout presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkspacePreset {
+    SerialOnly,
+    Oscilloscope,
+    #[default]
+    Workbench,
+}
+
+impl WorkspacePreset {
+    pub const ALL: [Self; 3] = [Self::SerialOnly, Self::Oscilloscope, Self::Workbench];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SerialOnly => "纯串口",
+            Self::Oscilloscope => "示波器",
+            Self::Workbench => "全能分栏",
         }
     }
 }
@@ -107,22 +143,26 @@ struct PendingOpen {
 /// Main `eframe::App` state for the BaudCraft Serial Workbench.
 pub struct BaudCraftApp {
     config: SerialConfig,
+    protocol_kind: ProtocolKind,
+    workspace_preset: WorkspacePreset,
     transport_state: TransportState,
     session: Option<SessionEngine>,
     pending_open: Option<PendingOpen>,
     next_open_attempt_id: u64,
     terminal_buffer: TerminalBuffer,
+    waveform_store: WaveformStore,
     toolbar_state: ToolbarState,
     terminal_state: TerminalPanelState,
     send_state: SendPanelState,
+    oscilloscope_state: OscilloscopeState,
     status_state: StatusBarState,
     cached_stats: SessionStatsSnapshot,
     cached_log_dropped: u64,
     cached_log_errors: u64,
     cached_is_logging: bool,
     cached_periodic_running: bool,
-    dock_state: DockState<DockTab>,
-    detached_tabs: HashSet<DockTab>,
+    dock_state: DockState<PanelTab>,
+    detached_tabs: HashSet<PanelTab>,
     active_viewports: ViewportRegistry,
     theme_mode: ThemeMode,
     main_hwnd: Option<isize>,
@@ -147,23 +187,28 @@ impl BaudCraftApp {
                 theme_mode.to_system_theme(),
             ));
 
+        let workspace_preset = WorkspacePreset::default();
         let mut app = Self {
             config: SerialConfig::default(),
+            protocol_kind: ProtocolKind::default(),
+            workspace_preset,
             transport_state: TransportState::Disconnected,
             session: None,
             pending_open: None,
             next_open_attempt_id: 1,
             terminal_buffer: TerminalBuffer::default(),
+            waveform_store: WaveformStore::default(),
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
+            oscilloscope_state: OscilloscopeState::new(),
             status_state: StatusBarState::default(),
             cached_stats: SessionStatsSnapshot::default(),
             cached_log_dropped: 0,
             cached_log_errors: 0,
             cached_is_logging: false,
             cached_periodic_running: false,
-            dock_state: build_default_dock_state(),
+            dock_state: build_dock_preset(workspace_preset),
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
             theme_mode,
@@ -201,7 +246,7 @@ impl BaudCraftApp {
 
     /// Detaches a dockable tab into a secondary OS viewport and schedules Win11 DWM titlebar sync
     /// so the newly created native window receives attributes 20/34/35/36 immediately.
-    fn detach_tab(&mut self, ctx: &egui::Context, tab: DockTab) {
+    fn detach_tab(&mut self, ctx: &egui::Context, tab: PanelTab) {
         let is_new = self.detached_tabs.insert(tab);
         let viewport_id = tab.secondary_viewport_id();
         self.active_viewports.register(viewport_id);
@@ -212,6 +257,20 @@ impl BaudCraftApp {
             );
             self.dwm_sync_frames_remaining = self.dwm_sync_frames_remaining.max(2);
             self.request_repaint_all_viewports(ctx);
+        }
+    }
+
+    /// Returns a detached tab to the dock when its secondary viewport closes.
+    ///
+    /// Idempotent: if the user closed the placeholder tab inside the dock while the window was
+    /// detached, the tab is re-inserted into the focused leaf so it never silently disappears;
+    /// if it is still docked, no duplicate is created.
+    fn reattach_tab(&mut self, tab: PanelTab) {
+        self.detached_tabs.remove(&tab);
+        self.active_viewports
+            .unregister(tab.secondary_viewport_id());
+        if !dock_contains_tab(&self.dock_state, tab) {
+            self.dock_state.push_to_focused_leaf(tab);
         }
     }
 
@@ -412,7 +471,20 @@ impl BaudCraftApp {
                 let drained = session.drain_rx_with_budget(FRAME_RX_DRAIN_BUDGET, |chunk| {
                     self.terminal_buffer.push_chunk(&chunk);
                 });
-                if drained > 0 || session.has_pending_rx() {
+                let waveform_drained =
+                    session.drain_waveform_with_budget(FRAME_WAVEFORM_DRAIN_BUDGET, |event| {
+                        apply_decoded_event(
+                            event,
+                            &mut self.waveform_store,
+                            &mut self.oscilloscope_state,
+                            &mut self.status_state,
+                        );
+                    });
+                if drained > 0
+                    || session.has_pending_rx()
+                    || waveform_drained > 0
+                    || session.has_pending_waveform()
+                {
                     needs_immediate_repaint = true;
                 }
 
@@ -433,6 +505,14 @@ impl BaudCraftApp {
                 session.shutdown_and_flush();
                 while let Some(chunk) = session.try_recv_rx() {
                     self.terminal_buffer.push_chunk(&chunk);
+                }
+                while let Some(event) = session.try_recv_waveform() {
+                    apply_decoded_event(
+                        event,
+                        &mut self.waveform_store,
+                        &mut self.oscilloscope_state,
+                        &mut self.status_state,
+                    );
                 }
                 self.cached_stats = session.stats();
                 self.cached_log_dropped = session.log_dropped();
@@ -458,6 +538,14 @@ impl BaudCraftApp {
                     self.pending_open = None;
                     let session = SessionEngine::spawn_default(parts);
                     session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+                    let mut protocol_apply_err: Option<TransportError> = None;
+                    if self.protocol_kind != ProtocolKind::Raw
+                        && let Err(err) =
+                            session.set_codec(self.protocol_kind, create_codec(self.protocol_kind))
+                    {
+                        self.protocol_kind = session.active_protocol();
+                        protocol_apply_err = Some(err);
+                    }
                     self.config = opened_cfg;
                     self.toolbar_state
                         .sync_baud_from_config(self.config.baud_rate);
@@ -470,10 +558,17 @@ impl BaudCraftApp {
                     self.cached_log_errors = 0;
                     self.cached_is_logging = false;
                     self.cached_periodic_running = false;
-                    self.status_state.notice = Some(StatusNotice::info(format!(
-                        "串口 {} 已打开 ({} bps)",
-                        self.config.port_name, self.config.baud_rate
-                    )));
+                    self.status_state.notice = if let Some(err) = protocol_apply_err {
+                        Some(StatusNotice::error(format!(
+                            "串口 {} 已打开，但应用协议失败: {err}",
+                            self.config.port_name
+                        )))
+                    } else {
+                        Some(StatusNotice::info(format!(
+                            "串口 {} 已打开 ({} bps)",
+                            self.config.port_name, self.config.baud_rate
+                        )))
+                    };
                     self.request_repaint_all_viewports(ctx);
                 }
                 Ok(Err(err)) => {
@@ -567,11 +662,85 @@ impl BaudCraftApp {
                         }
                     }
                 }
+                ToolbarAction::SetProtocol(kind) => {
+                    self.apply_protocol_selection(kind);
+                }
+                ToolbarAction::SetWorkspacePreset(preset) => {
+                    self.apply_workspace_preset(preset);
+                }
                 ToolbarAction::ResetLayout => {
                     self.reset_dock_layout();
                 }
                 ToolbarAction::ToggleTheme => {
                     self.toggle_theme(ctx);
+                }
+            }
+        }
+    }
+
+    fn apply_protocol_selection(&mut self, kind: ProtocolKind) {
+        if let Some(ref session) = self.session {
+            match session.set_codec(kind, create_codec(kind)) {
+                Ok(()) => {
+                    self.protocol_kind = kind;
+                    self.status_state.notice = Some(StatusNotice::info(format!(
+                        "解码协议已热切换为 {}",
+                        protocol_kind_label(kind)
+                    )));
+                }
+                Err(err) => {
+                    self.protocol_kind = session.active_protocol();
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "切换解码协议至 {} 失败: {err}",
+                        protocol_kind_label(kind)
+                    )));
+                }
+            }
+        } else {
+            self.protocol_kind = kind;
+            self.status_state.notice = Some(StatusNotice::info(format!(
+                "已预设解码协议为 {}（打开串口后自动生效）",
+                protocol_kind_label(kind)
+            )));
+        }
+    }
+
+    fn apply_workspace_preset(&mut self, preset: WorkspacePreset) {
+        self.workspace_preset = preset;
+        for tab in self.detached_tabs.drain() {
+            self.active_viewports
+                .unregister(tab.secondary_viewport_id());
+        }
+        self.dock_state = build_dock_preset(preset);
+    }
+
+    fn handle_oscilloscope_actions(&mut self, actions: Vec<OscilloscopeAction>) {
+        for action in actions {
+            match action {
+                OscilloscopeAction::ClearWaveform => {
+                    self.waveform_store.clear();
+                    self.oscilloscope_state.on_waveform_cleared();
+                    self.status_state.notice = Some(StatusNotice::info("已清空示波器波形缓冲"));
+                }
+                OscilloscopeAction::ExportCsv(path) => {
+                    match export_waveform_csv(
+                        &self.waveform_store,
+                        &self.oscilloscope_state.channel_names,
+                        &path,
+                    ) {
+                        Ok(rows) => {
+                            self.status_state.notice = Some(StatusNotice::info(format!(
+                                "已导出 {rows} 行波形数据至 {}",
+                                path.display()
+                            )));
+                        }
+                        Err(err) => {
+                            self.status_state.notice = Some(StatusNotice::error(format!(
+                                "导出波形 CSV 至 {} 失败: {err}",
+                                path.display()
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -722,7 +891,7 @@ impl BaudCraftApp {
             self.active_viewports
                 .unregister(tab.secondary_viewport_id());
         }
-        self.dock_state = build_default_dock_state();
+        self.dock_state = build_dock_preset(self.workspace_preset);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
@@ -741,11 +910,12 @@ impl BaudCraftApp {
     }
 
     fn render_detached_viewports(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        let detached: Vec<DockTab> = self.detached_tabs.iter().copied().collect();
+        let detached: Vec<PanelTab> = self.detached_tabs.iter().copied().collect();
         let has_detached = !detached.is_empty();
         let mut reattach = Vec::new();
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
+        let mut oscilloscope_actions = Vec::new();
         let mut detached_clear = false;
         let mut detached_refresh = false;
 
@@ -754,8 +924,9 @@ impl BaudCraftApp {
             self.active_viewports.register(viewport_id);
 
             let default_size = match tab {
-                DockTab::Terminal => [960.0, 540.0],
-                DockTab::SendControl => [640.0, 260.0],
+                PanelTab::Terminal => [960.0, 540.0],
+                PanelTab::SendControl => [640.0, 260.0],
+                PanelTab::Oscilloscope => [1024.0, 620.0],
             };
             let builder = ViewportBuilder::default()
                 .with_title(format!("BaudCraft — {}", tab.title()))
@@ -774,7 +945,7 @@ impl BaudCraftApp {
                             .inner_margin(egui::Margin::same(10)),
                     )
                     .show(ui, |ui| match tab {
-                        DockTab::Terminal => {
+                        PanelTab::Terminal => {
                             terminal_actions.extend(render_terminal_panel(
                                 ui,
                                 &mut self.terminal_state,
@@ -784,12 +955,21 @@ impl BaudCraftApp {
                                 palette,
                             ));
                         }
-                        DockTab::SendControl => {
+                        PanelTab::SendControl => {
                             send_actions.extend(render_send_panel(
                                 ui,
                                 &mut self.send_state,
                                 &self.transport_state,
                                 self.cached_periodic_running,
+                                palette,
+                            ));
+                        }
+                        PanelTab::Oscilloscope => {
+                            oscilloscope_actions.extend(render_oscilloscope_panel(
+                                ui,
+                                &mut self.oscilloscope_state,
+                                &self.waveform_store,
+                                self.protocol_kind,
                                 palette,
                             ));
                         }
@@ -808,16 +988,16 @@ impl BaudCraftApp {
             || detached_clear
             || detached_refresh
             || !terminal_actions.is_empty()
-            || !send_actions.is_empty();
+            || !send_actions.is_empty()
+            || !oscilloscope_actions.is_empty();
 
         for tab in reattach {
-            self.detached_tabs.remove(&tab);
-            self.active_viewports
-                .unregister(tab.secondary_viewport_id());
+            self.reattach_tab(tab);
         }
         self.apply_global_shortcuts(detached_clear, detached_refresh);
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
+        self.handle_oscilloscope_actions(oscilloscope_actions);
 
         if state_changed {
             self.request_repaint_all_viewports(ctx);
@@ -877,6 +1057,8 @@ impl eframe::App for BaudCraftApp {
                     &mut self.toolbar_state,
                     &mut self.config,
                     &self.transport_state,
+                    self.protocol_kind,
+                    self.workspace_preset,
                     self.theme_mode,
                     &palette,
                 )
@@ -914,6 +1096,7 @@ impl eframe::App for BaudCraftApp {
         // 3. Central dockable workbench area
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
+        let mut oscilloscope_actions = Vec::new();
         let mut detach_requests = Vec::new();
 
         egui::CentralPanel::default()
@@ -926,8 +1109,11 @@ impl eframe::App for BaudCraftApp {
                 let dock_style = theme::dock_style_for_mode(ui.style().as_ref(), self.theme_mode);
                 let mut viewer = WorkbenchTabViewer {
                     terminal_buffer: &mut self.terminal_buffer,
+                    waveform_store: &self.waveform_store,
                     terminal_state: &mut self.terminal_state,
                     send_state: &mut self.send_state,
+                    oscilloscope_state: &mut self.oscilloscope_state,
+                    protocol_kind: self.protocol_kind,
                     transport_state: &self.transport_state,
                     available_port_count: self.toolbar_state.ports.len(),
                     is_periodic_running: self.cached_periodic_running,
@@ -936,6 +1122,7 @@ impl eframe::App for BaudCraftApp {
                     palette: &palette,
                     terminal_actions: &mut terminal_actions,
                     send_actions: &mut send_actions,
+                    oscilloscope_actions: &mut oscilloscope_actions,
                     detach_requests: &mut detach_requests,
                 };
 
@@ -951,6 +1138,7 @@ impl eframe::App for BaudCraftApp {
         }
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
+        self.handle_oscilloscope_actions(oscilloscope_actions);
 
         // 4. Render any popped-out secondary OS monitor viewports
         self.render_detached_viewports(&ctx, &palette);
@@ -963,21 +1151,25 @@ impl eframe::App for BaudCraftApp {
 
 struct WorkbenchTabViewer<'a> {
     terminal_buffer: &'a mut TerminalBuffer,
+    waveform_store: &'a WaveformStore,
     terminal_state: &'a mut TerminalPanelState,
     send_state: &'a mut SendPanelState,
+    oscilloscope_state: &'a mut OscilloscopeState,
+    protocol_kind: ProtocolKind,
     transport_state: &'a TransportState,
     available_port_count: usize,
     is_periodic_running: bool,
-    detached_tabs: &'a HashSet<DockTab>,
+    detached_tabs: &'a HashSet<PanelTab>,
     active_viewports: &'a ViewportRegistry,
     palette: &'a ThemePalette,
     terminal_actions: &'a mut Vec<TerminalAction>,
     send_actions: &'a mut Vec<SendAction>,
-    detach_requests: &'a mut Vec<DockTab>,
+    oscilloscope_actions: &'a mut Vec<OscilloscopeAction>,
+    detach_requests: &'a mut Vec<PanelTab>,
 }
 
 impl TabViewer for WorkbenchTabViewer<'_> {
-    type Tab = DockTab;
+    type Tab = PanelTab;
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
         egui::Id::unique(*tab)
@@ -1004,7 +1196,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
         }
 
         match *tab {
-            DockTab::Terminal => {
+            PanelTab::Terminal => {
                 self.terminal_actions.extend(render_terminal_panel(
                     ui,
                     self.terminal_state,
@@ -1014,12 +1206,21 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.palette,
                 ));
             }
-            DockTab::SendControl => {
+            PanelTab::SendControl => {
                 self.send_actions.extend(render_send_panel(
                     ui,
                     self.send_state,
                     self.transport_state,
                     self.is_periodic_running,
+                    self.palette,
+                ));
+            }
+            PanelTab::Oscilloscope => {
+                self.oscilloscope_actions.extend(render_oscilloscope_panel(
+                    ui,
+                    self.oscilloscope_state,
+                    self.waveform_store,
+                    self.protocol_kind,
                     self.palette,
                 ));
             }
@@ -1035,11 +1236,63 @@ impl TabViewer for WorkbenchTabViewer<'_> {
     }
 }
 
-fn build_default_dock_state() -> DockState<DockTab> {
-    let mut dock_state = DockState::new(vec![DockTab::Terminal]);
-    let surface = dock_state.main_surface_mut();
-    surface.split_below(NodeIndex::root(), 0.72, vec![DockTab::SendControl]);
-    dock_state
+/// Builds a dockable [`DockState<PanelTab>`] matching the selected [`WorkspacePreset`].
+#[must_use]
+pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
+    match preset {
+        WorkspacePreset::SerialOnly => {
+            let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
+            let surface = dock_state.main_surface_mut();
+            surface.split_below(NodeIndex::root(), 0.72, vec![PanelTab::SendControl]);
+            dock_state
+        }
+        WorkspacePreset::Oscilloscope => DockState::new(vec![PanelTab::Oscilloscope]),
+        WorkspacePreset::Workbench => {
+            let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
+            let surface = dock_state.main_surface_mut();
+            let [left_node, _right_node] =
+                surface.split_right(NodeIndex::root(), 0.46, vec![PanelTab::Oscilloscope]);
+            surface.split_below(left_node, 0.72, vec![PanelTab::SendControl]);
+            dock_state
+        }
+    }
+}
+
+/// Returns `true` if `dock_state` contains `target` anywhere across its surfaces.
+#[must_use]
+pub fn dock_contains_tab(dock_state: &DockState<PanelTab>, target: PanelTab) -> bool {
+    dock_state.iter_all_tabs().any(|(_, tab)| *tab == target)
+}
+
+fn apply_decoded_event(
+    event: DecodedEvent,
+    waveform_store: &mut WaveformStore,
+    oscilloscope_state: &mut OscilloscopeState,
+    status_state: &mut StatusBarState,
+) {
+    match event {
+        DecodedEvent::WaveformBatch {
+            timestamp_ns,
+            channels,
+        } => {
+            waveform_store.push_sample(timestamp_ns, &channels);
+            oscilloscope_state.ensure_channels(waveform_store.channel_count());
+        }
+        DecodedEvent::ChannelTopologyChanged { channel_count } => {
+            oscilloscope_state.ensure_channels(channel_count);
+        }
+        DecodedEvent::CodecWarning(msg) => {
+            status_state.notice = Some(StatusNotice::warning(format!("协议解码警告: {msg}")));
+        }
+    }
+}
+
+fn protocol_kind_label(kind: ProtocolKind) -> &'static str {
+    match kind {
+        ProtocolKind::Raw => "Raw 透传",
+        ProtocolKind::FireWater => "FireWater CSV",
+        ProtocolKind::JustFloat => "JustFloat 二进制",
+    }
 }
 
 fn poll_global_shortcut_flags(ctx: &egui::Context) -> (bool, bool) {
@@ -1072,21 +1325,25 @@ mod tests {
                 port_name: "COM9".to_string(),
                 ..SerialConfig::default()
             },
+            protocol_kind: ProtocolKind::Raw,
+            workspace_preset: WorkspacePreset::Workbench,
             transport_state: TransportState::Connected,
             session: Some(session),
             pending_open: None,
             next_open_attempt_id: 1,
             terminal_buffer: TerminalBuffer::default(),
+            waveform_store: WaveformStore::default(),
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
+            oscilloscope_state: OscilloscopeState::new(),
             status_state: StatusBarState::default(),
             cached_stats: SessionStatsSnapshot::default(),
             cached_log_dropped: 0,
             cached_log_errors: 0,
             cached_is_logging: true,
             cached_periodic_running: true,
-            dock_state: build_default_dock_state(),
+            dock_state: build_dock_preset(WorkspacePreset::Workbench),
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
             theme_mode: ThemeMode::Light,
@@ -1179,10 +1436,13 @@ mod tests {
         assert_eq!(registry.snapshot().len(), 1);
         assert!(registry.snapshot().contains(&ViewportId::ROOT));
 
-        let term_vp = DockTab::Terminal.secondary_viewport_id();
-        let send_vp = DockTab::SendControl.secondary_viewport_id();
+        let term_vp = PanelTab::Terminal.secondary_viewport_id();
+        let send_vp = PanelTab::SendControl.secondary_viewport_id();
+        let scope_vp = PanelTab::Oscilloscope.secondary_viewport_id();
         assert_ne!(term_vp, ViewportId::ROOT);
         assert_ne!(term_vp, send_vp);
+        assert_ne!(scope_vp, term_vp);
+        assert_ne!(scope_vp, send_vp);
 
         registry.register(term_vp);
         registry.register(send_vp);
@@ -1200,12 +1460,70 @@ mod tests {
     }
 
     #[test]
-    fn test_default_dock_state_contains_both_core_m1_tabs() {
-        let dock_state = build_default_dock_state();
-        let tabs: Vec<DockTab> = dock_state.iter_all_tabs().map(|(_, tab)| *tab).collect();
-        assert!(tabs.contains(&DockTab::Terminal));
-        assert!(tabs.contains(&DockTab::SendControl));
-        assert_eq!(tabs.len(), 2);
+    fn test_layout_presets_construct_expected_dock_tabs() {
+        let serial_only = build_dock_preset(WorkspacePreset::SerialOnly);
+        let scope_only = build_dock_preset(WorkspacePreset::Oscilloscope);
+        let all_in_one = build_dock_preset(WorkspacePreset::Workbench);
+        assert!(dock_contains_tab(&serial_only, PanelTab::Terminal));
+        assert!(dock_contains_tab(&serial_only, PanelTab::SendControl));
+        assert!(!dock_contains_tab(&serial_only, PanelTab::Oscilloscope));
+        assert!(dock_contains_tab(&scope_only, PanelTab::Oscilloscope));
+        assert!(!dock_contains_tab(&scope_only, PanelTab::Terminal));
+        assert!(dock_contains_tab(&all_in_one, PanelTab::Terminal));
+        assert!(dock_contains_tab(&all_in_one, PanelTab::SendControl));
+        assert!(dock_contains_tab(&all_in_one, PanelTab::Oscilloscope));
+    }
+
+    #[test]
+    fn test_protocol_hot_switch_and_4ms_budget_waveform_drain() {
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        // Hot-switch active session to FireWater CSV via toolbar action
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::FireWater)],
+        );
+        assert_eq!(app.protocol_kind, ProtocolKind::FireWater);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .expect("active session")
+                .active_protocol(),
+            ProtocolKind::FireWater
+        );
+
+        // Inject FireWater frames and drain into WaveformStore via poll_active_session_events
+        harness.inject_rx(b"1.25,2.50,-3.75\n4.00,5.00,6.00\n");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() < 2 && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(app.waveform_store.len(), 2);
+        assert_eq!(app.waveform_store.channel_count(), 3);
+        assert_eq!(app.oscilloscope_state.visible_channels.len(), 3);
+        assert_eq!(app.waveform_store.latest_value(0), Some(4.0));
+        assert_eq!(app.waveform_store.latest_value(2), Some(6.0));
+
+        // Clear waveform action resets store cleanly
+        app.handle_oscilloscope_actions(vec![OscilloscopeAction::ClearWaveform]);
+        assert!(app.waveform_store.is_empty());
+
+        // Switching layout preset updates dock tabs immediately
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetWorkspacePreset(
+                WorkspacePreset::SerialOnly,
+            )],
+        );
+        assert_eq!(app.workspace_preset, WorkspacePreset::SerialOnly);
+        assert!(!dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
+        assert!(dock_contains_tab(&app.dock_state, PanelTab::Terminal));
     }
 
     #[test]
@@ -1434,14 +1752,43 @@ mod tests {
         let ctx = egui::Context::default();
 
         assert_eq!(app.dwm_sync_frames_remaining, 0);
-        app.detach_tab(&ctx, DockTab::Terminal);
+        app.detach_tab(&ctx, PanelTab::Terminal);
 
-        assert!(app.detached_tabs.contains(&DockTab::Terminal));
+        assert!(app.detached_tabs.contains(&PanelTab::Terminal));
         assert!(
             app.active_viewports
                 .snapshot()
-                .contains(&DockTab::Terminal.secondary_viewport_id())
+                .contains(&PanelTab::Terminal.secondary_viewport_id())
         );
         assert_eq!(app.dwm_sync_frames_remaining, 2);
+    }
+
+    #[test]
+    fn test_reattach_restores_closed_tab_without_duplicating_docked_tab() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+        let count_tab = |dock: &DockState<PanelTab>, target: PanelTab| {
+            dock.iter_all_tabs().filter(|(_, t)| **t == target).count()
+        };
+
+        // Still docked: reattach must not create a duplicate tab
+        app.detach_tab(&ctx, PanelTab::Oscilloscope);
+        app.reattach_tab(PanelTab::Oscilloscope);
+        assert!(!app.detached_tabs.contains(&PanelTab::Oscilloscope));
+        assert!(
+            !app.active_viewports
+                .snapshot()
+                .contains(&PanelTab::Oscilloscope.secondary_viewport_id())
+        );
+        assert_eq!(count_tab(&app.dock_state, PanelTab::Oscilloscope), 1);
+
+        // Placeholder closed inside the dock while detached: reattach must restore it
+        app.detach_tab(&ctx, PanelTab::Oscilloscope);
+        app.dock_state.retain_tabs(|t| *t != PanelTab::Oscilloscope);
+        assert!(!dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
+        app.reattach_tab(PanelTab::Oscilloscope);
+        assert_eq!(count_tab(&app.dock_state, PanelTab::Oscilloscope), 1);
     }
 }

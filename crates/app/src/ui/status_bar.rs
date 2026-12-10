@@ -372,6 +372,29 @@ pub fn render_status_bar(
         )
         .on_hover_text("发送队列满载背压丢弃帧数");
 
+        let decode_err_color = if snapshot.stats.decode_errors > 0 {
+            palette.tx_amber
+        } else {
+            palette.text_muted
+        };
+        let waveform_drop_color = if snapshot.stats.waveform_dropped > 0 {
+            palette.alert_red
+        } else {
+            palette.text_muted
+        };
+        ui.label(
+            RichText::new(format!("解码错: {}", snapshot.stats.decode_errors))
+                .monospace()
+                .color(decode_err_color),
+        )
+        .on_hover_text("协议解码器解析失败、超限或异常帧计数");
+        ui.label(
+            RichText::new(format!("波形丢帧: {}", snapshot.stats.waveform_dropped))
+                .monospace()
+                .color(waveform_drop_color),
+        )
+        .on_hover_text("波形 UI 消费通道满载背压丢弃帧数");
+
         if snapshot.log_dropped > 0 || snapshot.log_errors > 0 {
             ui.label(
                 RichText::new(format!(
@@ -492,5 +515,56 @@ mod tests {
 
         state.set_log_format(DiskLogFormat::RawBinary);
         assert_eq!(state.log_path_input, r"C:\logs\capture.bin");
+    }
+
+    #[test]
+    fn test_status_bar_headless_render_with_decode_errors_and_waveform_drops() {
+        for mode in [
+            crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Dark,
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, mode);
+            let palette = ThemePalette::for_mode(mode);
+            let mut state = StatusBarState::default();
+            let config = SerialConfig {
+                port_name: "COM5".to_string(),
+                ..SerialConfig::default()
+            };
+            let transport_state = TransportState::Connected;
+            let snapshot = StatusSnapshot {
+                transport_state: &transport_state,
+                config: &config,
+                available_port_count: 1,
+                stats: SessionStatsSnapshot {
+                    rx_bytes: 12_345,
+                    tx_bytes: 678,
+                    rx_bps: 4096.0,
+                    tx_bps: 128.0,
+                    rx_dropped: 0,
+                    tx_dropped: 0,
+                    waveform_dropped: 3,
+                    decode_errors: 7,
+                },
+                log_dropped: 0,
+                log_errors: 0,
+                is_logging: false,
+                has_session: true,
+            };
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::Panel::bottom("test_status_panel").show(ui, |ui| {
+                    let actions = render_status_bar(ui, &mut state, &snapshot, &palette);
+                    assert!(actions.is_empty());
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

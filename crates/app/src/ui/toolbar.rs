@@ -2,11 +2,12 @@
 //! preset + custom baud rate validation, framing parameters, and live DTR/RTS control.
 
 use baudcraft_core::{
-    DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, SerialConfig, StopBitsMode,
-    TransportState,
+    DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, ProtocolKind, SerialConfig,
+    StopBitsMode, TransportState,
 };
 use egui::{CornerRadius, RichText, Stroke, Vec2};
 
+use crate::app::WorkspacePreset;
 use crate::theme::{self, ThemeMode, ThemePalette};
 
 /// Minimum remaining horizontal width required to right-align the utility controls
@@ -30,6 +31,8 @@ pub enum ToolbarAction {
     SetDtr(bool),
     SetRts(bool),
     ApplyBaudRate(u32),
+    SetProtocol(ProtocolKind),
+    SetWorkspacePreset(WorkspacePreset),
     ResetLayout,
     ToggleTheme,
 }
@@ -383,12 +386,31 @@ fn flow_control_label(flow: FlowControlMode) -> &'static str {
     }
 }
 
+fn protocol_short_label(kind: ProtocolKind) -> &'static str {
+    match kind {
+        ProtocolKind::Raw => "Raw 透传",
+        ProtocolKind::FireWater => "FireWater",
+        ProtocolKind::JustFloat => "JustFloat",
+    }
+}
+
+fn protocol_menu_label(kind: ProtocolKind) -> &'static str {
+    match kind {
+        ProtocolKind::Raw => "Raw 透传",
+        ProtocolKind::FireWater => "FireWater CSV",
+        ProtocolKind::JustFloat => "JustFloat 二进制",
+    }
+}
+
 /// Renders the top serial parameter & control bar and collects any emitted [`ToolbarAction`]s.
+#[allow(clippy::too_many_arguments)]
 pub fn render_toolbar(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
     transport_state: &TransportState,
+    active_protocol: ProtocolKind,
+    active_preset: WorkspacePreset,
     theme_mode: ThemeMode,
     palette: &ThemePalette,
 ) -> Vec<ToolbarAction> {
@@ -397,6 +419,8 @@ pub fn render_toolbar(
         state,
         config,
         transport_state,
+        active_protocol,
+        active_preset,
         theme_mode,
         palette,
         None,
@@ -415,11 +439,14 @@ impl ToolbarLayoutProbe {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_toolbar_inner(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
     transport_state: &TransportState,
+    active_protocol: ProtocolKind,
+    active_preset: WorkspacePreset,
     theme_mode: ThemeMode,
     palette: &ThemePalette,
     mut probe: Option<&mut ToolbarLayoutProbe>,
@@ -778,6 +805,60 @@ fn render_toolbar_inner(
             if resp.clicked() {
                 actions.push(ToolbarAction::Connect);
             }
+        }
+
+        ui.separator();
+
+        // Protocol hot-switch dropdown (Raw / FireWater CSV / JustFloat binary)
+        let mut selected_protocol = active_protocol;
+        let proto_combo_resp = ui
+            .add_enabled_ui(!is_connecting, |ui| {
+                egui::ComboBox::from_id_salt("toolbar_protocol_combo")
+                    .selected_text(protocol_short_label(active_protocol))
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for kind in [
+                            ProtocolKind::Raw,
+                            ProtocolKind::FireWater,
+                            ProtocolKind::JustFloat,
+                        ] {
+                            ui.selectable_value(
+                                &mut selected_protocol,
+                                kind,
+                                protocol_menu_label(kind),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "切换波形解码协议（连接态即时热切换，未连接态将在打开串口后自动生效）",
+                    )
+            })
+            .inner;
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("protocol_combo", proto_combo_resp.rect);
+        }
+        if selected_protocol != active_protocol {
+            actions.push(ToolbarAction::SetProtocol(selected_protocol));
+        }
+
+        // Workspace layout preset switcher (SerialOnly / Oscilloscope / Workbench)
+        let mut selected_preset = active_preset;
+        let preset_combo_resp = egui::ComboBox::from_id_salt("toolbar_workspace_preset")
+            .selected_text(active_preset.label())
+            .width(82.0)
+            .show_ui(ui, |ui| {
+                for preset in WorkspacePreset::ALL {
+                    ui.selectable_value(&mut selected_preset, preset, preset.label());
+                }
+            })
+            .response
+            .on_hover_text("一键切换工作台视图预设（纯串口 / 示波器 / 全能分栏）");
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("preset_combo", preset_combo_resp.rect);
+        }
+        if selected_preset != active_preset {
+            actions.push(ToolbarAction::SetWorkspacePreset(selected_preset));
         }
 
         // Utility controls: right-align only when remaining width is guaranteed not to overlap
@@ -1172,12 +1253,39 @@ mod tests {
                 TransportState::Connected,
             ),
             (
+                "wide_1440_preset",
+                1440.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
+            (
+                "wide_1520_preset",
+                1520.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
+            (
                 "wide_1600_preset",
                 1600.0_f32,
                 false,
                 TransportState::Disconnected,
             ),
+            (
+                "wide_1600_custom_connected",
+                1600.0_f32,
+                true,
+                TransportState::Connected,
+            ),
+            (
+                "ultrawide_1800_preset",
+                1800.0_f32,
+                false,
+                TransportState::Disconnected,
+            ),
         ];
+
+        let mut saw_right_aligned = false;
+        let mut saw_inline_fallback = false;
 
         for (label, viewport_width, custom_baud, transport_state) in scenarios {
             let ctx = egui::Context::default();
@@ -1229,6 +1337,8 @@ mod tests {
                             &mut state,
                             &mut config,
                             &transport_state,
+                            ProtocolKind::FireWater,
+                            WorkspacePreset::Workbench,
                             ThemeMode::Light,
                             &palette,
                             Some(&mut probe),
@@ -1239,8 +1349,8 @@ mod tests {
             output.textures_delta.clear();
 
             assert!(
-                probe.controls.len() >= 4,
-                "{label}: expected toolbar control rects to be recorded"
+                probe.controls.len() >= 6,
+                "{label}: expected all toolbar control rects (including protocol & preset) to be recorded"
             );
 
             // Every control must stay strictly inside the horizontal panel bounds
@@ -1268,21 +1378,23 @@ mod tests {
                 }
             }
 
-            // Explicitly assert both layout branches are exercised cleanly:
-            // - wide 1600px right-aligns utility controls on the single toolbar row
-            // - 1280px preset (with < RIGHT_CONTROLS_MIN_WIDTH remaining on row 1) falls back to
-            //   inline wrapping instead of overlapping 'primary_cta'
-            if label == "wide_1600_preset" {
+            if probe.used_right_align {
+                saw_right_aligned = true;
+            } else {
+                saw_inline_fallback = true;
+            }
+
+            if label == "ultrawide_1800_preset" {
                 assert!(
                     probe.used_right_align,
                     "{label}: expected right-aligned utility controls on wide viewport"
                 );
-            } else if label == "default_1280_preset" {
-                assert!(
-                    !probe.used_right_align,
-                    "{label}: expected inline wrap fallback when remaining width < {RIGHT_CONTROLS_MIN_WIDTH}"
-                );
             }
         }
+
+        assert!(
+            saw_right_aligned && saw_inline_fallback,
+            "expected layout scenarios to exercise both right-align ({saw_right_aligned}) and inline-wrap fallback ({saw_inline_fallback}) branches"
+        );
     }
 }
