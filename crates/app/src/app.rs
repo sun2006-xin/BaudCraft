@@ -679,10 +679,18 @@ impl BaudCraftApp {
     }
 
     fn apply_protocol_selection(&mut self, kind: ProtocolKind) {
+        let prev = self.protocol_kind;
+        let switched_between_active_decoders =
+            prev != ProtocolKind::Raw && kind != ProtocolKind::Raw && prev != kind;
+
         if let Some(ref session) = self.session {
             match session.set_codec(kind, create_codec(kind)) {
                 Ok(()) => {
                     self.protocol_kind = kind;
+                    if switched_between_active_decoders {
+                        self.waveform_store.clear();
+                        self.oscilloscope_state.on_waveform_cleared();
+                    }
                     self.status_state.notice = Some(StatusNotice::info(format!(
                         "解码协议已热切换为 {}",
                         protocol_kind_label(kind)
@@ -698,6 +706,10 @@ impl BaudCraftApp {
             }
         } else {
             self.protocol_kind = kind;
+            if switched_between_active_decoders {
+                self.waveform_store.clear();
+                self.oscilloscope_state.on_waveform_cleared();
+            }
             self.status_state.notice = Some(StatusNotice::info(format!(
                 "已预设解码协议为 {}（打开串口后自动生效）",
                 protocol_kind_label(kind)
@@ -1790,5 +1802,81 @@ mod tests {
         assert!(!dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
         app.reattach_tab(PanelTab::Oscilloscope);
         assert_eq!(count_tab(&app.dock_state, PanelTab::Oscilloscope), 1);
+    }
+
+    #[test]
+    fn test_active_protocol_hot_switch_clears_waveform_and_resets_primary_while_raw_preserves() {
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        // 1. Start in FireWater and stream a 6-channel sample; select CH5 (index 4) as primary
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::FireWater)],
+        );
+        harness.inject_rx(b"1.0,2.0,3.0,4.0,5.0,6.0\n");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.is_empty() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+        app.oscilloscope_state.primary_channel = 4; // CH5
+
+        // 2. Switching to Raw must preserve existing waveform data and primary_channel (for analysis/CSV export)
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::SetProtocol(ProtocolKind::Raw)]);
+        assert_eq!(app.protocol_kind, ProtocolKind::Raw);
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+        assert_eq!(app.oscilloscope_state.primary_channel, 4);
+
+        // 3. Re-enter FireWater (Raw -> FireWater preserves existing data) then hot-switch directly
+        //    to JustFloat (FireWater -> JustFloat MUST clear store and reset primary_channel = 0)
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::FireWater)],
+        );
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.oscilloscope_state.primary_channel, 4);
+
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::JustFloat)],
+        );
+        assert_eq!(app.protocol_kind, ProtocolKind::JustFloat);
+        assert!(
+            app.waveform_store.is_empty(),
+            "hot-switching FireWater -> JustFloat must clear stale waveform samples"
+        );
+        assert_eq!(
+            app.waveform_store.channel_count(),
+            0,
+            "hot-switching FireWater -> JustFloat must clear stale channel topology"
+        );
+        assert_eq!(
+            app.oscilloscope_state.primary_channel, 0,
+            "on_waveform_cleared must reset primary_channel to 0"
+        );
+
+        // 4. Stream a 2-channel JustFloat frame and confirm clean 2-channel topology with no ghost channels
+        let mut jf_frame = Vec::with_capacity(12);
+        jf_frame.extend_from_slice(&1.5_f32.to_le_bytes());
+        jf_frame.extend_from_slice(&(-2.25_f32).to_le_bytes());
+        jf_frame.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        harness.inject_rx(&jf_frame);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.is_empty() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 2);
+        assert_eq!(app.oscilloscope_state.primary_channel, 0);
+        assert_eq!(app.waveform_store.latest_value(0), Some(1.5));
+        assert_eq!(app.waveform_store.latest_value(1), Some(-2.25));
     }
 }

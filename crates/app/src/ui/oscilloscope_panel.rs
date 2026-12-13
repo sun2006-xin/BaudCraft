@@ -10,8 +10,8 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Vec2, pos2,
 };
 use egui_plot::{
-    Line, LineStyle, MarkerShape, Plot, PlotBounds, PlotMemory, PlotPoint, PlotPoints, Points,
-    VLine,
+    Line, LineStyle, MarkerShape, Plot, PlotBounds, PlotMemory, PlotPoint, PlotPoints,
+    PlotTransform, Points, VLine,
 };
 
 use crate::theme::{self, ThemePalette};
@@ -158,6 +158,7 @@ impl OscilloscopeState {
     /// keeping user preferences (time window, normalization, cursor enablement).
     pub fn on_waveform_cleared(&mut self) {
         self.dragging_cursor = None;
+        self.primary_channel = 0;
         self.follow_latest = true;
         self.y_auto_fit = true;
         self.x_bounds = (
@@ -319,21 +320,21 @@ impl OscilloscopeState {
     /// Reconciles bounds returned by `egui_plot` after mouse pan/zoom interactions.
     ///
     /// When the user actively pans or zooms along X while in `follow_latest` mode, automatically
-    /// transitions to paused/history inspection without losing cursor positions.
-    pub fn sync_after_user_interaction(&mut self, applied: PlotBounds, actual: PlotBounds) {
+    /// transitions to paused/history inspection without losing cursor positions. Returns `true`
+    /// when any viewport bound or tracking flag changed.
+    pub fn sync_after_user_interaction(&mut self, applied: PlotBounds, actual: PlotBounds) -> bool {
         if !actual.is_valid() {
-            return;
+            return false;
         }
-        let applied_x_span = applied.width().abs().max(1.0);
-        let applied_y_span = applied.height().abs().max(1.0);
-        let x_eps = applied_x_span * 1e-6;
-        let y_eps = applied_y_span * 1e-6;
+        let x_eps = applied.width().abs().max(MIN_VIEWPORT_SPAN) * 1e-6;
+        let y_eps = applied.height().abs().max(MIN_VIEWPORT_SPAN) * 1e-6;
 
         let x_changed = (actual.min()[0] - applied.min()[0]).abs() > x_eps
             || (actual.max()[0] - applied.max()[0]).abs() > x_eps;
         let y_changed = (actual.min()[1] - applied.min()[1]).abs() > y_eps
             || (actual.max()[1] - applied.max()[1]).abs() > y_eps;
 
+        let mut changed = false;
         if x_changed {
             if self.follow_latest {
                 // Anchor cursors against the pre-drag viewport so they remain pinned in time
@@ -341,17 +342,26 @@ impl OscilloscopeState {
                 self.set_follow_latest(false);
             }
             self.x_bounds = (actual.min()[0], actual.max()[0]);
+            changed = true;
         }
 
         if y_changed && !self.normalized_overlay {
             self.y_auto_fit = false;
             self.y_bounds = (actual.min()[1], actual.max()[1]);
+            changed = true;
         }
+
+        changed
     }
 
     /// Downsamples channel `ch` into its pre-allocated reusable scratch buffers (ensuring
     /// capacity `>= 2 * pixel_width + 2` for zero steady-state heap reallocation) and optionally
     /// transforms values in-place into `[0.0, 1.0]` when `normalized_overlay` is active.
+    ///
+    /// Returns the prepared plot-point slice together with the exact `(min, max)` normalization
+    /// range used (when `normalized_overlay` is enabled and at least one finite point exists in
+    /// the downsampled/anchor buffer), so cursor snap markers stay aligned with rendered polylines
+    /// without re-scanning the raw store.
     pub fn prepare_channel_points(
         &mut self,
         store: &WaveformStore,
@@ -359,10 +369,10 @@ impl OscilloscopeState {
         x_min: f64,
         x_max: f64,
         pixel_width: usize,
-    ) -> &[PlotPoint] {
+    ) -> (&[PlotPoint], Option<(f64, f64)>) {
         if ch >= self.downsample_scratch.len() || ch >= self.plot_points_scratch.len() {
             // Channel was never registered via `ensure_channels` (or exceeds the cap): nothing to draw.
-            return &[];
+            return (&[], None);
         }
         let required_cap = pixel_width.saturating_mul(2).saturating_add(2);
         let raw_buf = &mut self.downsample_scratch[ch];
@@ -377,31 +387,21 @@ impl OscilloscopeState {
         }
         plot_buf.clear();
 
-        if self.normalized_overlay {
-            let range = store.channel_min_max(ch, x_min, x_max).or_else(|| {
-                let mut min_v = f64::INFINITY;
-                let mut max_v = f64::NEG_INFINITY;
-                let mut found = false;
-                for &[_, v] in raw_buf.iter() {
-                    if v.is_finite() {
-                        min_v = min_v.min(v);
-                        max_v = max_v.max(v);
-                        found = true;
-                    }
-                }
-                found.then_some((min_v, max_v))
-            });
+        let norm_range = if self.normalized_overlay {
+            let range = normalized_range_from_points(raw_buf, x_min, x_max);
             let (min_v, max_v) = range.unwrap_or((0.0, 0.0));
             for &[t, v] in raw_buf.iter() {
                 plot_buf.push(PlotPoint::new(t, normalize_value(v, min_v, max_v)));
             }
+            range
         } else {
             for &[t, v] in raw_buf.iter() {
                 plot_buf.push(PlotPoint::new(t, v));
             }
-        }
+            None
+        };
 
-        plot_buf.as_slice()
+        (plot_buf.as_slice(), norm_range)
     }
 }
 
@@ -418,6 +418,100 @@ pub fn normalize_value(value: f64, min: f64, max: f64) -> f64 {
         return 0.5;
     }
     (value - min) / span
+}
+
+/// Computes the normalization `(min, max)` range directly from a peak-preserving downsampled
+/// buffer (which may include up to two boundary anchor points outside `[x_min, x_max]`).
+///
+/// Prefers the exact min/max of finite samples inside `[x_min, x_max]` and falls back to the full
+/// `raw_buf` (including boundary anchors) when zoomed strictly between two adjacent samples.
+fn normalized_range_from_points(
+    raw_buf: &[[f64; 2]],
+    x_min: f64,
+    x_max: f64,
+) -> Option<(f64, f64)> {
+    let mut in_min = f64::INFINITY;
+    let mut in_max = f64::NEG_INFINITY;
+    let mut in_found = false;
+
+    let mut all_min = f64::INFINITY;
+    let mut all_max = f64::NEG_INFINITY;
+    let mut all_found = false;
+
+    for &[t, v] in raw_buf {
+        if !v.is_finite() {
+            continue;
+        }
+        all_min = all_min.min(v);
+        all_max = all_max.max(v);
+        all_found = true;
+
+        if t >= x_min && t <= x_max {
+            in_min = in_min.min(v);
+            in_max = in_max.max(v);
+            in_found = true;
+        }
+    }
+
+    if in_found {
+        Some((in_min, in_max))
+    } else if all_found {
+        Some((all_min, all_max))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CursorPointerContext {
+    pointer_pos: Option<Pos2>,
+    primary_pressed: bool,
+    primary_down: bool,
+    secondary_down: bool,
+    middle_down: bool,
+    pointer_on_plot_layer: bool,
+}
+
+/// Evaluates whether the pointer is eligible to hover or grab cursor A/B against the previous
+/// frame's rendered cursor screen coordinates.
+///
+/// Uses `prev_transform.bounds()` (the exact bounds drawn on screen last frame) so live follow
+/// shifts between frames never displace the 8px hit zone, and refuses to hijack ongoing canvas
+/// drags, secondary/middle-button gestures, or clicks occluded by popups/overlays on other layers.
+fn resolve_hovered_cursor(
+    state: &OscilloscopeState,
+    prev_transform: Option<&PlotTransform>,
+    input: CursorPointerContext,
+) -> Option<ActiveCursor> {
+    if !state.cursors_enabled
+        || state.dragging_cursor.is_some()
+        || !(!input.primary_down || input.primary_pressed)
+        || input.secondary_down
+        || input.middle_down
+        || !input.pointer_on_plot_layer
+    {
+        return None;
+    }
+
+    let (prev_tf, ptr) = (prev_transform?, input.pointer_pos?);
+    if !prev_tf.frame().contains(ptr) {
+        return None;
+    }
+
+    let pb = prev_tf.bounds();
+    let (prev_a_x, prev_b_x) = state.active_cursor_times(pb.min()[0], pb.max()[0]);
+    let sx_a = prev_tf.position_from_point_x(prev_a_x);
+    let sx_b = prev_tf.position_from_point_x(prev_b_x);
+    detect_cursor_hit(ptr.x, Some(sx_a), Some(sx_b), CURSOR_HIT_RADIUS_PX)
+}
+
+#[inline]
+fn cursor_snap_display_y(raw_y: f64, norm_range: Option<(f64, f64)>) -> f64 {
+    if let Some((min_v, max_v)) = norm_range {
+        normalize_value(raw_y, min_v, max_v)
+    } else {
+        raw_y
+    }
 }
 
 /// Tests whether `pointer_x` falls within `hot_zone_px` of cursor A or cursor B in screen space.
@@ -864,49 +958,66 @@ pub fn render_oscilloscope_panel(
     let target_bounds = state.compute_viewport_bounds(store);
     let view_x_min = target_bounds.min()[0];
     let view_x_max = target_bounds.max()[0];
-    let (cursor_a_x, cursor_b_x) = state.active_cursor_times(view_x_min, view_x_max);
 
-    let (pointer_pos, primary_pressed, primary_down) = ui.ctx().input(|i| {
-        (
-            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-            i.pointer.primary_pressed(),
-            i.pointer.primary_down(),
-        )
-    });
-
-    let hovered_cursor = if state.cursors_enabled {
-        if let (Some(prev_tf), Some(ptr)) = (prev_transform.as_ref(), pointer_pos) {
-            if prev_tf.frame().contains(ptr) {
-                let sx_a = prev_tf
-                    .position_from_point(&PlotPoint::new(cursor_a_x, 0.0))
-                    .x;
-                let sx_b = prev_tf
-                    .position_from_point(&PlotPoint::new(cursor_b_x, 0.0))
-                    .x;
-                detect_cursor_hit(ptr.x, Some(sx_a), Some(sx_b), CURSOR_HIT_RADIUS_PX)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    let (pointer_pos, primary_pressed, primary_down, secondary_down, middle_down) =
+        ui.ctx().input(|i| {
+            (
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
+                i.pointer.middle_down(),
+            )
+        });
+    let pointer_on_plot_layer =
+        pointer_pos.is_some_and(|ptr| ui.ctx().layer_id_at(ptr) == Some(ui.layer_id()));
+    let pointer_ctx = CursorPointerContext {
+        pointer_pos,
+        primary_pressed,
+        primary_down,
+        secondary_down,
+        middle_down,
+        pointer_on_plot_layer,
     };
 
-    if state.cursors_enabled {
-        if state.dragging_cursor.is_none() && primary_pressed && hovered_cursor.is_some() {
-            state.dragging_cursor = hovered_cursor;
-        }
-        if !primary_down {
-            state.dragging_cursor = None;
-        }
-    } else {
+    if !state.cursors_enabled || !pointer_ctx.primary_down {
         state.dragging_cursor = None;
     }
 
-    let cursor_owns_drag = state.dragging_cursor.is_some() || hovered_cursor.is_some();
-    let allow_canvas_drag = !cursor_owns_drag;
+    let hovered_cursor = resolve_hovered_cursor(state, prev_transform.as_ref(), pointer_ctx);
+
+    if state.cursors_enabled
+        && state.dragging_cursor.is_none()
+        && pointer_ctx.primary_pressed
+        && pointer_ctx.primary_down
+        && hovered_cursor.is_some()
+    {
+        state.dragging_cursor = hovered_cursor;
+    }
+
+    // Update dragged cursor position BEFORE computing readout, VLines, snap markers, and A/B tags
+    // so every visual element stays aligned within the exact same frame.
+    let mut pre_plot_drag_updated = false;
+    if let Some(active_cursor) = state.dragging_cursor {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        if pointer_ctx.primary_down
+            && let (Some(prev_tf), Some(pos)) = (prev_transform.as_ref(), pointer_ctx.pointer_pos)
+        {
+            let prev_frame = *prev_tf.frame();
+            if prev_frame.width() > 0.0 {
+                let pre_transform = PlotTransform::new(prev_frame, target_bounds, [false, false]);
+                let clamped_x = pos.x.clamp(prev_frame.left(), prev_frame.right());
+                let plot_x = pre_transform.value_from_position(pos2(clamped_x, pos.y)).x;
+                state.update_cursor_position(active_cursor, plot_x, view_x_min, view_x_max);
+                pre_plot_drag_updated = true;
+            }
+        }
+    }
+
+    let (cursor_a_x, cursor_b_x) = state.active_cursor_times(view_x_min, view_x_max);
+
+    let dragging_cursor = state.dragging_cursor.is_some();
+    let allow_canvas_drag = !dragging_cursor && hovered_cursor.is_none();
 
     // Raw-buffer cursor measurement (always displays physical units even when normalized)
     let measurement = if state.cursors_enabled {
@@ -922,20 +1033,36 @@ pub fn render_oscilloscope_panel(
     }
 
     // 6. Zero-allocation Min-Max downsampling into pre-allocated scratch buffers
+    let mut primary_norm_range = None;
     for ch in 0..channel_count {
-        if state.visible_channels.get(ch).copied().unwrap_or(false) {
-            // Fills the channel's reusable scratch buffer; the slice is borrowed again inside
-            // `plot.show` below, so the returned view is intentionally not retained here.
-            state.prepare_channel_points(store, ch, view_x_min, view_x_max, pixel_width);
+        let is_visible = state.visible_channels.get(ch).copied().unwrap_or(false);
+        let need_primary_norm =
+            state.normalized_overlay && state.cursors_enabled && ch == state.primary_channel;
+        if is_visible || need_primary_norm {
+            // Fills the channel's reusable scratch buffer (re-borrowed inside `plot.show` below)
+            // and returns the exact normalization range used for this channel.
+            let (_, norm_range) =
+                state.prepare_channel_points(store, ch, view_x_min, view_x_max, pixel_width);
+            if ch == state.primary_channel {
+                primary_norm_range = norm_range;
+            }
         }
     }
 
-    // Compute marker display Y coordinates (normalized when overlay is active)
-    let primary_norm_range = if state.normalized_overlay {
-        store.channel_min_max(state.primary_channel, view_x_min, view_x_max)
-    } else {
-        None
-    };
+    // Pre-build stack-allocated snap markers before `plot.show` so `PlotPoints::Borrowed` avoids
+    // per-frame heap allocation and reuses the exact same `primary_norm_range` as the polyline.
+    let cursor_snap_points = measurement.map(|m| {
+        (
+            [PlotPoint::new(
+                m.cursor_a.time_sec,
+                cursor_snap_display_y(m.cursor_a.value, primary_norm_range),
+            )],
+            [PlotPoint::new(
+                m.cursor_b.time_sec,
+                cursor_snap_display_y(m.cursor_b.value, primary_norm_range),
+            )],
+        )
+    });
 
     // 7. Render egui_plot::Plot with full bounds takeover and cursor drag interception
     let allow_y_nav = !state.normalized_overlay;
@@ -946,9 +1073,10 @@ pub fn render_oscilloscope_panel(
         .show_y(false)
         .show_crosshair(false)
         .allow_drag([allow_canvas_drag, allow_canvas_drag && allow_y_nav])
-        .allow_zoom([true, allow_y_nav])
-        .allow_scroll([true, allow_y_nav])
-        .allow_boxed_zoom(allow_canvas_drag)
+        .allow_zoom([!dragging_cursor, !dragging_cursor && allow_y_nav])
+        .allow_scroll([!dragging_cursor, !dragging_cursor && allow_y_nav])
+        .allow_boxed_zoom(!dragging_cursor)
+        .allow_axis_zoom_drag([!dragging_cursor, !dragging_cursor && allow_y_nav])
         .allow_double_click_reset(false)
         .grid_color(palette.border)
         .x_axis_label("时间 (s)")
@@ -1006,44 +1134,35 @@ pub fn render_oscilloscope_panel(
                     .allow_hover(false),
             );
 
-            if let Some(m) = measurement {
-                let display_y = |raw_y: f64| -> f64 {
-                    if let Some((min_v, max_v)) = primary_norm_range {
-                        normalize_value(raw_y, min_v, max_v)
-                    } else {
-                        raw_y
-                    }
-                };
+            if let Some((ref snap_a, ref snap_b)) = cursor_snap_points {
                 plot_ui.points(
-                    Points::new(
-                        "cursor_a_snap",
-                        vec![[m.cursor_a.time_sec, display_y(m.cursor_a.value)]],
-                    )
-                    .color(palette.accent)
-                    .radius(4.5)
-                    .shape(MarkerShape::Circle)
-                    .allow_hover(false),
+                    Points::new("cursor_a_snap", PlotPoints::Borrowed(snap_a))
+                        .color(palette.accent)
+                        .radius(4.5)
+                        .shape(MarkerShape::Circle)
+                        .allow_hover(false),
                 );
                 plot_ui.points(
-                    Points::new(
-                        "cursor_b_snap",
-                        vec![[m.cursor_b.time_sec, display_y(m.cursor_b.value)]],
-                    )
-                    .color(palette.tx_amber)
-                    .radius(4.5)
-                    .shape(MarkerShape::Diamond)
-                    .allow_hover(false),
+                    Points::new("cursor_b_snap", PlotPoints::Borrowed(snap_b))
+                        .color(palette.tx_amber)
+                        .radius(4.5)
+                        .shape(MarkerShape::Diamond)
+                        .allow_hover(false),
                 );
             }
         }
     });
 
-    // 8. Reconcile cursor dragging or user pan/zoom interaction
+    // 8. Reconcile fallback cursor dragging (e.g. frame resize mid-drag) or user pan/zoom interaction
     let plot_frame = *plot_resp.transform.frame();
     if let Some(active_cursor) = state.dragging_cursor {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        if primary_down
-            && let Some(pos) = pointer_pos
+        let frame_changed = prev_transform
+            .as_ref()
+            .is_none_or(|tf| *tf.frame() != plot_frame);
+        if pointer_ctx.primary_down
+            && (!pre_plot_drag_updated || frame_changed)
+            && let Some(pos) = pointer_ctx.pointer_pos
             && plot_frame.width() > 0.0
         {
             let clamped_x = pos.x.clamp(plot_frame.left(), plot_frame.right());
@@ -1053,8 +1172,10 @@ pub fn render_oscilloscope_panel(
                 .x;
             let bounds = plot_resp.transform.bounds();
             state.update_cursor_position(active_cursor, plot_x, bounds.min()[0], bounds.max()[0]);
-        } else if !primary_down {
+            ui.ctx().request_repaint();
+        } else if !pointer_ctx.primary_down {
             state.dragging_cursor = None;
+            ui.ctx().request_repaint();
         }
     } else {
         if hovered_cursor.is_some() {
@@ -1063,8 +1184,9 @@ pub fn render_oscilloscope_panel(
         if plot_resp.response.double_clicked() {
             state.set_follow_latest(true);
             state.y_auto_fit = true;
-        } else {
-            state.sync_after_user_interaction(target_bounds, *plot_resp.transform.bounds());
+            ui.ctx().request_repaint();
+        } else if state.sync_after_user_interaction(target_bounds, *plot_resp.transform.bounds()) {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -1413,9 +1535,10 @@ mod tests {
         // Steady-state calls (both normal and normalized) perform zero heap reallocations
         for step in 0..5 {
             state.normalized_overlay = step % 2 == 1;
-            let pts = state.prepare_channel_points(&store, 0, 0.5, 4.5, pixel_width);
+            let (pts, norm_range) = state.prepare_channel_points(&store, 0, 0.5, 4.5, pixel_width);
             assert!(!pts.is_empty());
             assert!(pts.len() <= 2 * pixel_width + 2);
+            assert_eq!(norm_range.is_some(), state.normalized_overlay);
             assert_eq!(state.downsample_scratch[0].as_ptr(), raw_ptr);
             assert_eq!(state.downsample_scratch[0].capacity(), raw_cap);
             assert_eq!(state.plot_points_scratch[0].as_ptr(), plot_ptr);
@@ -1423,11 +1546,10 @@ mod tests {
         }
 
         // Unregistered channel indices degrade to an empty slice instead of panicking
-        assert!(
-            state
-                .prepare_channel_points(&store, 7, 0.0, 5.0, pixel_width)
-                .is_empty()
-        );
+        let (unreg_pts, unreg_range) =
+            state.prepare_channel_points(&store, 7, 0.0, 5.0, pixel_width);
+        assert!(unreg_pts.is_empty());
+        assert_eq!(unreg_range, None);
     }
 
     #[test]
@@ -1512,5 +1634,913 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(state.visible_channels.len(), 2);
         }
+    }
+
+    fn run_headless_frame(
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        ui_fn: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw_input, ui_fn);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn collect_text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Pos2, String)> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(Pos2, String)>) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    out.push((text_shape.pos, text_shape.galley.text().to_string()));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_vertical_lines_with_color(
+        shapes: &[egui::epaint::ClippedShape],
+        color: Color32,
+    ) -> Vec<f32> {
+        let mut xs = Vec::new();
+        fn walk(shape: &egui::Shape, color: Color32, xs: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    if stroke.color == color
+                        && (points[0].x - points[1].x).abs() < 0.5
+                        && (points[0].y - points[1].y).abs() > 1.0
+                    {
+                        xs.push(points[0].x);
+                    }
+                }
+                egui::Shape::Path(path) => {
+                    if path.stroke.color == egui::epaint::ColorMode::Solid(color)
+                        && path.points.len() >= 2
+                    {
+                        let x0 = path.points[0].x;
+                        let all_same_x = path.points.iter().all(|p| (p.x - x0).abs() < 0.5);
+                        if all_same_x {
+                            xs.push(x0);
+                        }
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        walk(child, color, xs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            walk(&clipped.shape, color, &mut xs);
+        }
+        xs
+    }
+
+    #[test]
+    fn test_follow_mode_60fps_cursor_hit_test_uses_prev_frame_bounds() {
+        let mut store = WaveformStore::new(4_000);
+        // Populate 0.000s .. 1.000s (1s window)
+        for i in 0..=100u64 {
+            store.push_sample(i * 10_000_000, &[(i as f64 * 0.1).sin()]);
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut state = OscilloscopeState::new();
+        state.time_window = TimeWindow::Sec1;
+        state.follow_latest = true;
+        state.cursor_a_ratio = 0.25;
+        state.cursor_b_ratio = 0.75;
+        state.set_cursors_enabled(true);
+
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 560.0));
+        let mut plot_id = None;
+
+        // Frame 1: establish PlotMemory (prev_tf) and panel layer geometry
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    plot_id = Some(ui.make_persistent_id("baudcraft_oscilloscope_plot"));
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+
+        let plot_id = plot_id.expect("plot id recorded");
+        let prev_tf = PlotMemory::load(&ctx, plot_id)
+            .expect("PlotMemory stored on frame 1")
+            .transform();
+        let pb = prev_tf.bounds();
+        let (prev_a_x, _) = state.active_cursor_times(pb.min()[0], pb.max()[0]);
+        let rendered_a_sx = prev_tf.position_from_point_x(prev_a_x);
+        let click_pos = pos2(rendered_a_sx, prev_tf.frame().center().y);
+
+        // Advance live stream by one 60 FPS frame (+16.67 ms) so the 1s follow window shifts right
+        let next_t_ns = 1_000_000_000 + 16_666_667;
+        store.push_sample(next_t_ns, &[0.5]);
+
+        // Confirm the old buggy projection (new cursor X on prev_tf) would exceed the 8px hot zone
+        let mut probe_state = state.clone();
+        let next_bounds = probe_state.compute_viewport_bounds(&store);
+        let (new_a_x, _) =
+            probe_state.active_cursor_times(next_bounds.min()[0], next_bounds.max()[0]);
+        let buggy_sx_a = prev_tf.position_from_point_x(new_a_x);
+        assert!(
+            (buggy_sx_a - rendered_a_sx).abs() > CURSOR_HIT_RADIUS_PX,
+            "expected >8px drift under 1s @ 60fps to prove regression reproduction, got {:.2}px",
+            (buggy_sx_a - rendered_a_sx).abs()
+        );
+
+        // Frame 2: click directly on where cursor A was rendered on Frame 1
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(1.0 / 60.0),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+
+        assert_eq!(
+            state.dragging_cursor,
+            Some(ActiveCursor::A),
+            "clicking cursor A during 60 FPS follow-mode streaming must grab cursor A"
+        );
+        assert!(
+            state.follow_latest,
+            "grabbing cursor A must not leak into canvas pan and exit follow_latest"
+        );
+    }
+
+    #[test]
+    fn test_cursor_hot_zone_does_not_hijack_canvas_pan_secondary_zoom_or_popup_occlusion() {
+        let mut store = WaveformStore::new(2_000);
+        for i in 0..=200u64 {
+            store.push_sample(i * 25_000_000, &[(i as f64 * 0.05).sin()]);
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let mut state = OscilloscopeState::new();
+        state.time_window = TimeWindow::Sec5;
+        state.cursor_a_ratio = 0.25;
+        state.cursor_b_ratio = 0.75;
+        state.set_cursors_enabled(true);
+
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 560.0));
+        let mut plot_id = None;
+
+        // Frame 1: warm up PlotMemory and layer rects
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    plot_id = Some(ui.make_persistent_id("baudcraft_oscilloscope_plot"));
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        let plot_id = plot_id.expect("plot id");
+        let prev_tf = PlotMemory::load(&ctx, plot_id)
+            .expect("PlotMemory")
+            .transform();
+        let pb = prev_tf.bounds();
+        let (a_x, _) = state.active_cursor_times(pb.min()[0], pb.max()[0]);
+        let sx_a = prev_tf.position_from_point_x(a_x);
+        let mid_y = prev_tf.frame().center().y;
+        let cursor_a_pos = pos2(sx_a, mid_y);
+
+        // Direct unit verification of guard predicates
+        assert_eq!(
+            resolve_hovered_cursor(
+                &state,
+                Some(&prev_tf),
+                CursorPointerContext {
+                    pointer_pos: Some(cursor_a_pos),
+                    primary_pressed: false,
+                    primary_down: false,
+                    secondary_down: false,
+                    middle_down: false,
+                    pointer_on_plot_layer: true,
+                },
+            ),
+            Some(ActiveCursor::A)
+        );
+        // Sweeping across cursor with primary held (mid-canvas-pan) must not grab
+        assert_eq!(
+            resolve_hovered_cursor(
+                &state,
+                Some(&prev_tf),
+                CursorPointerContext {
+                    pointer_pos: Some(cursor_a_pos),
+                    primary_pressed: false,
+                    primary_down: true,
+                    secondary_down: false,
+                    middle_down: false,
+                    pointer_on_plot_layer: true,
+                },
+            ),
+            None
+        );
+        // Right-button or middle-button held must not trigger hover/grab
+        assert_eq!(
+            resolve_hovered_cursor(
+                &state,
+                Some(&prev_tf),
+                CursorPointerContext {
+                    pointer_pos: Some(cursor_a_pos),
+                    primary_pressed: false,
+                    primary_down: false,
+                    secondary_down: true,
+                    middle_down: false,
+                    pointer_on_plot_layer: true,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_hovered_cursor(
+                &state,
+                Some(&prev_tf),
+                CursorPointerContext {
+                    pointer_pos: Some(cursor_a_pos),
+                    primary_pressed: false,
+                    primary_down: false,
+                    secondary_down: false,
+                    middle_down: true,
+                    pointer_on_plot_layer: true,
+                },
+            ),
+            None
+        );
+        // Occluded by another layer (e.g. ComboBox popup) must not trigger hover/grab
+        assert_eq!(
+            resolve_hovered_cursor(
+                &state,
+                Some(&prev_tf),
+                CursorPointerContext {
+                    pointer_pos: Some(cursor_a_pos),
+                    primary_pressed: true,
+                    primary_down: true,
+                    secondary_down: false,
+                    middle_down: false,
+                    pointer_on_plot_layer: false,
+                },
+            ),
+            None
+        );
+
+        // Headless test A: pan starting in empty canvas and sweeping directly over cursor A
+        let pan_start = pos2(prev_tf.frame().center().x, mid_y);
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.05),
+                events: vec![
+                    egui::Event::PointerMoved(pan_start),
+                    egui::Event::PointerButton {
+                        pos: pan_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(state.dragging_cursor, None);
+
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.10),
+                events: vec![egui::Event::PointerMoved(cursor_a_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(
+            state.dragging_cursor, None,
+            "panning canvas across cursor A must not hijack into cursor drag"
+        );
+        assert!(
+            !state.follow_latest,
+            "canvas pan across cursor A must continue smoothly and update manual viewport"
+        );
+
+        // Release primary button
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.15),
+                events: vec![egui::Event::PointerButton {
+                    pos: cursor_a_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+
+        // Headless test B: Right-click boxed zoom ending right inside Cursor B's ±8px hot zone
+        // must complete cleanly because `allow_boxed_zoom` is decoupled from `hovered_cursor`.
+        let prev_tf_before_box = PlotMemory::load(&ctx, plot_id)
+            .expect("PlotMemory")
+            .transform();
+        let pre_box_span = prev_tf_before_box.bounds().width();
+        let pb_box = prev_tf_before_box.bounds();
+        let (_, b_x_box) = state.active_cursor_times(pb_box.min()[0], pb_box.max()[0]);
+        let box_end = pos2(
+            prev_tf_before_box.position_from_point_x(b_x_box),
+            mid_y + 40.0,
+        );
+        let box_start = pos2(
+            prev_tf_before_box.frame().left() + prev_tf_before_box.frame().width() * 0.2,
+            mid_y - 40.0,
+        );
+
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.17),
+                events: vec![
+                    egui::Event::PointerMoved(box_start),
+                    egui::Event::PointerButton {
+                        pos: box_start,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.175),
+                events: vec![egui::Event::PointerMoved(box_start + Vec2::new(12.0, 12.0))],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.18),
+                events: vec![egui::Event::PointerMoved(box_end)],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(state.dragging_cursor, None);
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.19),
+                events: vec![egui::Event::PointerButton {
+                    pos: box_end,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(state.dragging_cursor, None);
+        let post_box_span = state.x_bounds.1 - state.x_bounds.0;
+        assert!(
+            post_box_span < pre_box_span * 0.9,
+            "secondary boxed zoom released over cursor B must complete cleanly (pre={pre_box_span}, post={post_box_span})"
+        );
+
+        // Headless test C: Foreground popup occluding cursor B blocks click-through grab
+        let prev_tf_after_box = PlotMemory::load(&ctx, plot_id)
+            .expect("PlotMemory")
+            .transform();
+        let pb2 = prev_tf_after_box.bounds();
+        let (_, b_x2) = state.active_cursor_times(pb2.min()[0], pb2.max()[0]);
+        let occluded_pos = pos2(prev_tf_after_box.position_from_point_x(b_x2), mid_y);
+
+        // Frame with foreground popup rendered over `occluded_pos` so layer_id_at records popup layer
+        let paint_with_popup = |raw_input: egui::RawInput, state: &mut OscilloscopeState| {
+            let _ = run_headless_frame(&ctx, raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(ui, state, &store, ProtocolKind::FireWater, &palette);
+                });
+                egui::Area::new(ui.make_persistent_id("mock_dropdown_popup"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(occluded_pos - Vec2::splat(40.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.allocate_exact_size(Vec2::splat(80.0), egui::Sense::click());
+                        });
+                    });
+            });
+        };
+
+        // Two frames so egui's Area finishes its 1-frame sizing pass (`state.interactable = false`)
+        // and becomes an active Foreground layer (`state.interactable = true`), just as in live UI.
+        for t in [0.20, 0.22] {
+            paint_with_popup(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(occluded_pos)],
+                    ..Default::default()
+                },
+                &mut state,
+            );
+        }
+        assert_ne!(
+            ctx.layer_id_at(occluded_pos).map(|l| l.order),
+            Some(egui::Order::Background),
+            "foreground popup must be the top interactable layer at occluded_pos before clicking"
+        );
+        paint_with_popup(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.25),
+                events: vec![
+                    egui::Event::PointerMoved(occluded_pos),
+                    egui::Event::PointerButton {
+                        pos: occluded_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert_eq!(
+            state.dragging_cursor, None,
+            "clicking a foreground popup over cursor B must not penetrate to grab the cursor"
+        );
+    }
+
+    #[test]
+    fn test_sync_after_user_interaction_respects_microsecond_x_and_micro_amplitude_y_spans() {
+        let mut state = OscilloscopeState::new();
+        state.follow_latest = true;
+        state.y_auto_fit = true;
+
+        // 1. 50 µs X window: a 0.5 µs (5e-7 s) pan is smaller than old 1e-6 floor but 1% of span
+        let applied_x = PlotBounds::from_min_max([1.0, -1.0], [1.0 + 50e-6, 1.0]);
+        let nudged_x = PlotBounds::from_min_max([1.0 + 5e-7, -1.0], [1.0 + 50.5e-6, 1.0]);
+        assert!(
+            state.sync_after_user_interaction(applied_x, nudged_x),
+            "50 µs viewport pan of 0.5 µs must be recognized"
+        );
+        assert!(!state.follow_latest);
+        assert!((state.x_bounds.0 - (1.0 + 5e-7)).abs() < 1e-12);
+        assert!((state.x_bounds.1 - (1.0 + 50.5e-6)).abs() < 1e-12);
+        assert!(state.y_auto_fit);
+
+        // 2. 1e-5 micro-amplitude Y signal: a 1e-7 Y zoom must lock Y and update y_bounds
+        let applied_y = PlotBounds::from_min_max([0.0, 0.0], [5.0, 1e-5]);
+        let zoomed_y = PlotBounds::from_min_max([0.0, 1e-7], [5.0, 0.99e-5]);
+        assert!(
+            state.sync_after_user_interaction(applied_y, zoomed_y),
+            "1e-5 Y-span zoom of 1e-7 must be recognized"
+        );
+        assert!(!state.y_auto_fit);
+        assert!((state.y_bounds.0 - 1e-7).abs() < 1e-12);
+        assert!((state.y_bounds.1 - 0.99e-5).abs() < 1e-12);
+
+        // 3. Sub-epsilon floating-point noise must still be ignored
+        let mut clean_state = OscilloscopeState::new();
+        clean_state.follow_latest = true;
+        clean_state.y_auto_fit = true;
+        let tiny_noise = PlotBounds::from_min_max([1.0 + 1e-14, 0.0], [1.0 + 50e-6, 1e-5 + 1e-14]);
+        let baseline = PlotBounds::from_min_max([1.0, 0.0], [1.0 + 50e-6, 1e-5]);
+        assert!(!clean_state.sync_after_user_interaction(baseline, tiny_noise));
+        assert!(clean_state.follow_latest);
+        assert!(clean_state.y_auto_fit);
+    }
+
+    #[test]
+    fn test_cursor_drag_same_frame_alignment_and_double_click_reset_requests_repaint() {
+        let mut store = WaveformStore::new(1_000);
+        for i in 0..=50u64 {
+            let t_sec = i as f64 * 0.1;
+            store.push_sample(i * 100_000_000, &[t_sec * 10.0]);
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut state = OscilloscopeState::new();
+        state.ensure_channels(1);
+        state.follow_latest = false;
+        state.y_auto_fit = false;
+        state.x_bounds = (0.0, 5.0);
+        state.y_bounds = (-5.0, 55.0);
+        state.cursor_a_time = 1.0;
+        state.cursor_b_time = 4.0;
+        state.set_cursors_enabled(true);
+
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 560.0));
+        let mut plot_id = None;
+
+        // Warm up 2 frames so egui_plot converges axis label thickness in PlotMemory
+        for frame_idx in 0..2 {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(frame_idx as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        plot_id = Some(ui.make_persistent_id("baudcraft_oscilloscope_plot"));
+                        render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::FireWater,
+                            &palette,
+                        );
+                    });
+                },
+            );
+        }
+        let plot_id = plot_id.expect("plot id");
+        let prev_tf = PlotMemory::load(&ctx, plot_id)
+            .expect("PlotMemory")
+            .transform();
+        let mid_y = prev_tf.frame().center().y;
+        let start_pos = pos2(prev_tf.position_from_point_x(1.0), mid_y);
+        let target_x = prev_tf.position_from_point_x(2.5);
+        let drag_pos = pos2(target_x, mid_y);
+
+        // Frame 2: press primary button on cursor A (t = 1.0)
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.05),
+                events: vec![
+                    egui::Event::PointerMoved(start_pos),
+                    egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(state.dragging_cursor, Some(ActiveCursor::A));
+
+        // Frame 3: drag cursor A to t = 2.5 and verify VLine, readout strip, and "A" tag align
+        // within THIS EXACT FRAME (no 1-frame lag/tearing).
+        let out_drag = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.10),
+                events: vec![egui::Event::PointerMoved(drag_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+
+        assert!(
+            (state.cursor_a_time - 2.5).abs() < 0.02,
+            "expected cursor_a_time ~2.5, got {}",
+            state.cursor_a_time
+        );
+
+        let texts = collect_text_shapes(&out_drag.shapes);
+        assert!(
+            texts.iter().any(|(_, s)| s.starts_with("A: t=2.5000s")),
+            "readout strip must reflect updated cursor A (t=2.5000s) in the same drag frame; texts={texts:?}"
+        );
+        let tag_a_pos = texts
+            .iter()
+            .find(|(_, s)| s == "A")
+            .map(|(p, _)| p.x)
+            .expect("top cursor 'A' tag must be painted");
+        assert!(
+            (tag_a_pos - target_x).abs() < 12.0,
+            "cursor 'A' tag X ({tag_a_pos:.1}) must align with dragged X ({target_x:.1}) in the same frame"
+        );
+        let vline_xs = collect_vertical_lines_with_color(&out_drag.shapes, palette.accent);
+        assert!(
+            vline_xs.iter().any(|&x| (x - target_x).abs() < 2.0),
+            "cursor A VLine must be rendered at dragged X ({target_x:.1}) in the same frame; found xs={vline_xs:?}"
+        );
+
+        // Frame 4: release drag
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.15),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
+        assert_eq!(state.dragging_cursor, None);
+
+        // Frames 5-8: double-click empty plot area while paused/idle -> resets follow & y_auto_fit
+        // AND requests immediate repaint (repaint_delay == ZERO).
+        let empty_pos = pos2(prev_tf.position_from_point_x(0.5), mid_y);
+        let mut last_out = None;
+        for (idx, pressed) in [(0, true), (1, false), (2, true), (3, false)] {
+            let out = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.25 + idx as f64 * 0.03),
+                    events: vec![
+                        egui::Event::PointerMoved(empty_pos),
+                        egui::Event::PointerButton {
+                            pos: empty_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::FireWater,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            last_out = Some(out);
+        }
+
+        let out_dbl = last_out.expect("double click frame output");
+        assert!(
+            state.follow_latest,
+            "double-click on plot must re-enable follow_latest"
+        );
+        assert!(
+            state.y_auto_fit,
+            "double-click on plot must re-enable y_auto_fit"
+        );
+        let root_vp = out_dbl
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output");
+        assert_eq!(
+            root_vp.repaint_delay,
+            std::time::Duration::ZERO,
+            "double-click reset must call request_repaint() so idle/paused UI updates immediately"
+        );
+    }
+
+    #[test]
+    fn test_normalized_overlay_between_samples_shares_anchor_range_with_cursor_snap() {
+        let mut store = WaveformStore::new(64);
+        store.push_sample(0, &[100.0]);
+        store.push_sample(1_000_000_000, &[200.0]);
+
+        // Confirm no samples lie strictly inside [0.2, 0.8] (where raw channel_min_max returns None)
+        assert_eq!(store.channel_min_max(0, 0.2, 0.8), None);
+
+        let mut state = OscilloscopeState::new();
+        state.ensure_channels(1);
+        state.normalized_overlay = true;
+        state.follow_latest = false;
+        state.x_bounds = (0.2, 0.8);
+        state.cursor_a_time = 0.35;
+        state.cursor_b_time = 0.65;
+        state.set_cursors_enabled(true);
+
+        let (pts, norm_range) = state.prepare_channel_points(&store, 0, 0.2, 0.8, 400);
+        assert_eq!(
+            norm_range,
+            Some((100.0, 200.0)),
+            "normalized range must fall back to boundary anchor points in raw_buf"
+        );
+        assert_eq!(pts.len(), 2);
+        assert!((pts[0].x - 0.0).abs() < 1e-9 && (pts[0].y - 0.0).abs() < 1e-9);
+        assert!((pts[1].x - 1.0).abs() < 1e-9 && (pts[1].y - 1.0).abs() < 1e-9);
+
+        let m = measure_cursors(&store, 0, 0.35, 0.65).expect("must snap to boundary samples");
+        assert!((m.delta_y - 100.0).abs() < 1e-9);
+
+        let snap_a_y = cursor_snap_display_y(m.cursor_a.value, norm_range);
+        let snap_b_y = cursor_snap_display_y(m.cursor_b.value, norm_range);
+        assert!(
+            (0.0..=1.0).contains(&snap_a_y) && (snap_a_y - pts[0].y).abs() < 1e-9,
+            "cursor A snap marker must share polyline anchor range and lie in [0, 1], got {snap_a_y}"
+        );
+        assert!(
+            (0.0..=1.0).contains(&snap_b_y) && (snap_b_y - pts[1].y).abs() < 1e-9,
+            "cursor B snap marker must share polyline anchor range and lie in [0, 1], got {snap_b_y}"
+        );
+
+        // Also verify full headless render in this zoomed inter-sample normalized state
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let _ = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_oscilloscope_panel(
+                        ui,
+                        &mut state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        &palette,
+                    );
+                });
+            },
+        );
     }
 }
