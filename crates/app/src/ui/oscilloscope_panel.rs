@@ -1173,9 +1173,6 @@ pub fn render_oscilloscope_panel(
             let bounds = plot_resp.transform.bounds();
             state.update_cursor_position(active_cursor, plot_x, bounds.min()[0], bounds.max()[0]);
             ui.ctx().request_repaint();
-        } else if !pointer_ctx.primary_down {
-            state.dragging_cursor = None;
-            ui.ctx().request_repaint();
         }
     } else {
         if hovered_cursor.is_some() {

@@ -189,15 +189,28 @@ unsafe extern "system" fn enum_thread_window_proc(
 /// secondary viewport windows).
 #[cfg(windows)]
 pub fn sync_current_thread_windows_titlebar_theme(mode: ThemeMode) {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
 
-    // SAFETY: `GetCurrentThreadId` has no preconditions and returns the current OS thread ID.
+    // SAFETY: `GetCurrentThreadId` and `SetLastError` have no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
     let lparam = mode_to_lparam(mode);
+    // Reset the thread's last-error code so an empty window list (`GetLastError() == 0`)
+    // can be distinguished cleanly from an actual Win32 enumeration failure.
+    unsafe { SetLastError(0) };
     // SAFETY: `enum_thread_window_proc` is a valid `WNDENUMPROC` callback and `lparam` encodes
     // `ThemeMode` as an immediate integer (0 = Light, 1 = Dark), requiring no pointer dereference.
-    let _ = unsafe { EnumThreadWindows(thread_id, Some(enum_thread_window_proc), lparam) };
+    let ok = unsafe { EnumThreadWindows(thread_id, Some(enum_thread_window_proc), lparam) };
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's last-error code set by Win32.
+        let last_error = unsafe { GetLastError() };
+        if last_error != 0 {
+            eprintln!(
+                "[baudcraft-app][win_dwm] EnumThreadWindows(tid={thread_id}, mode={mode:?}) failed with Win32 error 0x{last_error:08X}"
+            );
+        }
+    }
 }
 
 /// Non-Windows no-op for [`sync_current_thread_windows_titlebar_theme`].

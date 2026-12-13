@@ -234,6 +234,12 @@ enum LogMsg {
     FlushAndShutdown,
 }
 
+#[derive(Debug, Clone)]
+struct WaveformEnvelope {
+    generation: u64,
+    event: DecodedEvent,
+}
+
 enum DecoderMsg {
     Chunk {
         timestamp_ns: u64,
@@ -242,6 +248,7 @@ enum DecoderMsg {
     SwitchCodec {
         kind: ProtocolKind,
         codec: Option<Box<dyn ProtocolCodec>>,
+        generation: u64,
     },
     Shutdown,
 }
@@ -308,6 +315,7 @@ struct SessionShared {
     tx_rate: Mutex<SlidingRateWindow>,
     log_mode: AtomicU8,
     active_protocol: AtomicU8,
+    active_codec_gen: AtomicU64,
     shutting_down: AtomicBool,
     terminal_state_emitted: AtomicBool,
     state_tx: Sender<TransportState>,
@@ -342,6 +350,7 @@ impl SessionShared {
             tx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             log_mode: AtomicU8::new(initial_log_mode),
             active_protocol: AtomicU8::new(ProtocolKind::Raw.as_u8()),
+            active_codec_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             terminal_state_emitted: AtomicBool::new(false),
             state_tx,
@@ -365,6 +374,14 @@ impl SessionShared {
 
     fn set_active_protocol(&self, kind: ProtocolKind) {
         self.active_protocol.store(kind.as_u8(), Ordering::Release);
+    }
+
+    fn active_codec_gen(&self) -> u64 {
+        self.active_codec_gen.load(Ordering::Acquire)
+    }
+
+    fn set_active_codec_gen(&self, generation: u64) {
+        self.active_codec_gen.store(generation, Ordering::Release);
     }
 
     fn wake_periodic_timers(&self) {
@@ -670,7 +687,7 @@ pub struct SessionEngine {
     control: Arc<dyn SerialControl>,
     canceller: Arc<dyn TransportCanceller>,
     rx_rx: Receiver<RawChunk>,
-    waveform_rx: Receiver<DecodedEvent>,
+    waveform_rx: Receiver<WaveformEnvelope>,
     state_rx: Receiver<TransportState>,
     tx_cmd_tx: RwLock<Option<Sender<TxEnvelope>>>,
     decoder_tx: RwLock<Option<Sender<DecoderMsg>>>,
@@ -715,7 +732,8 @@ impl SessionEngine {
         let (tx_cmd_tx, tx_cmd_rx) = crossbeam_channel::bounded::<TxEnvelope>(tx_cap);
         let (log_tx, log_rx) = crossbeam_channel::bounded::<LogMsg>(log_cap);
         let (decoder_tx, decoder_rx) = crossbeam_channel::bounded::<DecoderMsg>(decoder_in_cap);
-        let (waveform_tx, waveform_rx) = crossbeam_channel::bounded::<DecodedEvent>(waveform_cap);
+        let (waveform_tx, waveform_rx) =
+            crossbeam_channel::bounded::<WaveformEnvelope>(waveform_cap);
 
         let mut initial_sink = None;
         let mut initial_open_error = None;
@@ -857,13 +875,20 @@ impl SessionEngine {
             })?
         };
 
+        let prev_gen = self.shared.active_codec_gen();
+        let next_gen = prev_gen.wrapping_add(1);
+
         if kind == ProtocolKind::Raw {
             let prev_kind = self.shared.active_protocol();
             // Stop Reader cloning/forwarding immediately BEFORE asking decoder to drop old state.
             self.shared.set_active_protocol(ProtocolKind::Raw);
             decoder_tx
                 .send_timeout(
-                    DecoderMsg::SwitchCodec { kind, codec: None },
+                    DecoderMsg::SwitchCodec {
+                        kind,
+                        codec: None,
+                        generation: next_gen,
+                    },
                     CODEC_SWITCH_TIMEOUT,
                 )
                 .map_err(|err| match err {
@@ -880,6 +905,9 @@ impl SessionEngine {
                         "protocol decoder thread has exited".to_string(),
                     ),
                 })?;
+            if !self.shared.shutting_down.load(Ordering::Acquire) {
+                self.shared.set_active_codec_gen(next_gen);
+            }
             return Ok(());
         }
 
@@ -887,7 +915,11 @@ impl SessionEngine {
         // subsequent Reader byte chunks enter the FIFO decoder queue strictly after the switch.
         decoder_tx
             .send_timeout(
-                DecoderMsg::SwitchCodec { kind, codec },
+                DecoderMsg::SwitchCodec {
+                    kind,
+                    codec,
+                    generation: next_gen,
+                },
                 CODEC_SWITCH_TIMEOUT,
             )
             .map_err(|err| match err {
@@ -905,6 +937,7 @@ impl SessionEngine {
                 "cannot switch protocol codec on a shut-down session".to_string(),
             ));
         }
+        self.shared.set_active_codec_gen(next_gen);
         self.shared.set_active_protocol(kind);
         Ok(())
     }
@@ -915,10 +948,18 @@ impl SessionEngine {
         self.shared.active_protocol()
     }
 
-    /// Non-blockingly pops the next queued [`DecodedEvent`] from the bounded waveform channel.
+    /// Non-blockingly pops the next queued [`DecodedEvent`] from the bounded waveform channel,
+    /// discarding any stale envelopes tagged with a superseded codec generation.
     #[must_use]
     pub fn try_recv_waveform(&self) -> Option<DecodedEvent> {
-        self.waveform_rx.try_recv().ok()
+        let active_gen = self.shared.active_codec_gen();
+        loop {
+            match self.waveform_rx.try_recv() {
+                Ok(envelope) if envelope.generation == active_gen => return Some(envelope.event),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 
     /// Returns `true` if at least one [`DecodedEvent`] is queued for UI waveform consumption.
@@ -961,7 +1002,12 @@ impl SessionEngine {
         let deadline = Instant::now() + timeout;
         loop {
             match self.waveform_rx.recv_deadline(deadline) {
-                Ok(event @ DecodedEvent::WaveformBatch { .. }) => return Some(event),
+                Ok(envelope)
+                    if envelope.generation == self.shared.active_codec_gen()
+                        && matches!(envelope.event, DecodedEvent::WaveformBatch { .. }) =>
+                {
+                    return Some(envelope.event);
+                }
                 Ok(_) => continue,
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
             }
@@ -1469,13 +1515,14 @@ fn spawn_reader_thread(
 
 fn spawn_decoder_thread(
     decoder_rx: Receiver<DecoderMsg>,
-    waveform_tx: Sender<DecodedEvent>,
+    waveform_tx: Sender<WaveformEnvelope>,
     shared: Arc<SessionShared>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("baudcraft-decoder".to_string())
         .spawn(move || {
             let mut active_codec: Option<Box<dyn ProtocolCodec>> = None;
+            let mut active_generation: u64 = 0;
             let mut events: Vec<DecodedEvent> = Vec::with_capacity(DECODER_EVENT_BUF_INITIAL_CAP);
 
             while let Ok(msg) = decoder_rx.recv() {
@@ -1483,7 +1530,12 @@ fn spawn_decoder_thread(
                     break;
                 }
                 match msg {
-                    DecoderMsg::SwitchCodec { kind, codec } => {
+                    DecoderMsg::SwitchCodec {
+                        kind,
+                        codec,
+                        generation,
+                    } => {
+                        active_generation = generation;
                         active_codec = match (kind, codec) {
                             (ProtocolKind::Raw, None) => None,
                             (ProtocolKind::FireWater | ProtocolKind::JustFloat, Some(new_codec)) => {
@@ -1513,7 +1565,10 @@ fn spawn_decoder_thread(
                             match event {
                                 DecodedEvent::WaveformBatch { .. }
                                 | DecodedEvent::ChannelTopologyChanged { .. } => {
-                                    match waveform_tx.try_send(event) {
+                                    match waveform_tx.try_send(WaveformEnvelope {
+                                        generation: active_generation,
+                                        event,
+                                    }) {
                                         Ok(()) => {
                                             emitted_any = true;
                                         }
@@ -3104,26 +3159,36 @@ mod tests {
 
         // Part B: single-chunk decoder panic (Reader never sends a second chunk) -> `shutdown_and_flush`
         // must still surface the panic AND unconditionally reset `active_protocol()` to `Raw`.
-        struct PanickingCodec;
+        struct PanickingCodec {
+            entered_tx: Option<Sender<()>>,
+        }
         impl ProtocolCodec for PanickingCodec {
             fn decode(&mut self, _data: &[u8], _ts_ns: u64, _out: &mut Vec<DecodedEvent>) {
+                if let Some(tx) = self.entered_tx.take() {
+                    tx.send(()).expect("test panic-entry signal receiver alive");
+                }
                 panic!("simulated decoder panic for active_protocol reset");
             }
         }
 
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (parts_p, harness_p) = MockTransport::new_pair();
         let session_p = SessionEngine::spawn_default(parts_p);
         session_p
-            .set_codec(ProtocolKind::FireWater, Some(Box::new(PanickingCodec)))
+            .set_codec(
+                ProtocolKind::FireWater,
+                Some(Box::new(PanickingCodec {
+                    entered_tx: Some(entered_tx),
+                })),
+            )
             .unwrap();
         assert_eq!(session_p.active_protocol(), ProtocolKind::FireWater);
 
         // Inject strictly one chunk so Reader does not observe Disconnected on a second chunk.
         harness_p.inject_rx(b"PANIC_ONCE\n");
-        assert!(wait_until(Duration::from_millis(200), || {
-            session_p.stats().rx_bytes == 11
-        }));
-        thread::sleep(Duration::from_millis(20));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("decoder must enter PanickingCodec::decode before shutdown");
 
         session_p.shutdown_and_flush();
         assert_eq!(
@@ -3150,5 +3215,107 @@ mod tests {
                 if msg.contains("simulated decoder panic for active_protocol reset")
         )));
         assert!(!states.contains(&TransportState::Disconnected));
+    }
+
+    #[test]
+    fn test_hot_switch_filters_stale_queued_waveform_events_across_codec_generations() {
+        use baudcraft_protocols::create_codec;
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+
+        // 1. Enable FireWater and queue 6-channel waveform events in `waveform_rx` WITHOUT consuming them.
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        harness.inject_rx(b"1.0,2.0,3.0,4.0,5.0,6.0\n10.0,20.0,30.0,40.0,50.0,60.0\n");
+        assert!(
+            wait_until(Duration::from_secs(1), || session.has_pending_waveform()),
+            "FireWater events must be queued in waveform_rx prior to hot-switch"
+        );
+
+        // 2. Hot-switch to JustFloat while stale FireWater events remain unread in `waveform_rx`.
+        session
+            .set_codec(
+                ProtocolKind::JustFloat,
+                create_codec(ProtocolKind::JustFloat),
+            )
+            .unwrap();
+
+        // 3. Inject a 2-channel JustFloat frame and drain via both `drain_waveform_with_budget`
+        //    and `try_recv_waveform`: ZERO stale 6-channel FireWater events may leak through.
+        let mut jf_frame = Vec::with_capacity(12);
+        jf_frame.extend_from_slice(&1.5_f32.to_le_bytes());
+        jf_frame.extend_from_slice(&(-2.25_f32).to_le_bytes());
+        jf_frame.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        harness.inject_rx(&jf_frame);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            session.drain_waveform_with_budget(Duration::from_millis(5), |ev| {
+                received.push(ev);
+            });
+            if received
+                .iter()
+                .any(|ev| matches!(ev, DecodedEvent::WaveformBatch { .. }))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Confirm no stale 6-channel topology or batch events leaked through.
+        assert!(
+            !received.is_empty(),
+            "expected new JustFloat events after hot-switch"
+        );
+        for ev in &received {
+            match ev {
+                DecodedEvent::ChannelTopologyChanged { channel_count } => {
+                    assert_eq!(
+                        *channel_count, 2,
+                        "stale 6-channel FireWater topology event must be discarded"
+                    );
+                }
+                DecodedEvent::WaveformBatch { channels, .. } => {
+                    assert_eq!(
+                        channels.len(),
+                        2,
+                        "stale 6-channel FireWater batch must be discarded, got {channels:?}"
+                    );
+                    assert!((channels[0] - 1.5).abs() < 1e-6);
+                    assert!((channels[1] - (-2.25)).abs() < 1e-6);
+                }
+                DecodedEvent::CodecWarning(w) => panic!("unexpected warning: {w}"),
+            }
+        }
+        assert!(session.try_recv_waveform().is_none());
+        assert!(!session.has_pending_waveform());
+
+        // 4. Verify `wait_for_waveform_timeout` also filters stale envelopes across switches.
+        harness.inject_rx(&jf_frame);
+        assert!(wait_until(Duration::from_secs(1), || {
+            session.has_pending_waveform()
+        }));
+        session
+            .set_codec(
+                ProtocolKind::FireWater,
+                create_codec(ProtocolKind::FireWater),
+            )
+            .unwrap();
+        harness.inject_rx(b"7.5,8.5,9.5\n");
+        let wf = session
+            .wait_for_waveform_timeout(Duration::from_secs(1))
+            .expect("new FireWater frame must arrive");
+        assert!(
+            matches!(wf, DecodedEvent::WaveformBatch { ref channels, .. } if channels == &[7.5, 8.5, 9.5]),
+            "wait_for_waveform_timeout must skip stale JustFloat batch and return FireWater [7.5, 8.5, 9.5], got {wf:?}"
+        );
+
+        session.shutdown_and_flush();
     }
 }

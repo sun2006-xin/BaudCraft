@@ -258,13 +258,6 @@ fn decode_line(
         channels.push(value);
     }
 
-    if channels.is_empty() {
-        out.push(DecodedEvent::CodecWarning(
-            "FireWater line produced zero channels; dropped".to_string(),
-        ));
-        return;
-    }
-
     let channel_count = channels.len();
     if *last_channel_count != Some(channel_count) {
         *last_channel_count = Some(channel_count);

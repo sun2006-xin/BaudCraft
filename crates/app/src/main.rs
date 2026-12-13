@@ -24,14 +24,17 @@ fn main() -> eframe::Result {
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([900.0, 560.0]);
 
-    match load_app_icon() {
+    let app_icon = match load_app_icon() {
         Ok(icon) => {
-            viewport = viewport.with_icon(Arc::new(icon));
+            let shared = Arc::new(icon);
+            viewport = viewport.with_icon(Arc::clone(&shared));
+            Some(shared)
         }
         Err(err) => {
             eprintln!("[baudcraft-app][icon] {err}; falling back to default window icon");
+            None
         }
-    }
+    };
 
     let options = eframe::NativeOptions {
         viewport,
@@ -42,7 +45,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "BaudCraft",
         options,
-        Box::new(|cc| Ok(Box::new(BaudCraftApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(BaudCraftApp::new(cc, app_icon)))),
     )
 }
 

@@ -144,6 +144,8 @@ struct PendingOpen {
 pub struct BaudCraftApp {
     config: SerialConfig,
     protocol_kind: ProtocolKind,
+    last_waveform_protocol: Option<ProtocolKind>,
+    waveform_origin_ns: Option<u64>,
     workspace_preset: WorkspacePreset,
     transport_state: TransportState,
     session: Option<SessionEngine>,
@@ -165,6 +167,7 @@ pub struct BaudCraftApp {
     detached_tabs: HashSet<PanelTab>,
     active_viewports: ViewportRegistry,
     theme_mode: ThemeMode,
+    app_icon: Option<Arc<egui::IconData>>,
     main_hwnd: Option<isize>,
     dwm_sync_frames_remaining: u8,
 }
@@ -173,7 +176,7 @@ impl BaudCraftApp {
     /// Creates the workbench app, installs Windows CJK fallback fonts and default Light theme,
     /// synchronizes the Windows 11 DWM titlebar, and performs initial serial port discovery.
     #[must_use]
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, app_icon: Option<Arc<egui::IconData>>) -> Self {
         let theme_mode = ThemeMode::default();
         theme::install_from_creation_context(cc, theme_mode);
 
@@ -191,6 +194,8 @@ impl BaudCraftApp {
         let mut app = Self {
             config: SerialConfig::default(),
             protocol_kind: ProtocolKind::default(),
+            last_waveform_protocol: None,
+            waveform_origin_ns: None,
             workspace_preset,
             transport_state: TransportState::Disconnected,
             session: None,
@@ -212,6 +217,7 @@ impl BaudCraftApp {
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
             theme_mode,
+            app_icon,
             main_hwnd,
             // Re-sync DWM titlebar on the first two frames to guard against initial Win11 paint
             // or async `ViewportCommand::SetTheme` overwriting caption attributes.
@@ -475,6 +481,9 @@ impl BaudCraftApp {
                     session.drain_waveform_with_budget(FRAME_WAVEFORM_DRAIN_BUDGET, |event| {
                         apply_decoded_event(
                             event,
+                            self.protocol_kind,
+                            &mut self.waveform_origin_ns,
+                            &mut self.last_waveform_protocol,
                             &mut self.waveform_store,
                             &mut self.oscilloscope_state,
                             &mut self.status_state,
@@ -509,6 +518,9 @@ impl BaudCraftApp {
                 while let Some(event) = session.try_recv_waveform() {
                     apply_decoded_event(
                         event,
+                        self.protocol_kind,
+                        &mut self.waveform_origin_ns,
+                        &mut self.last_waveform_protocol,
                         &mut self.waveform_store,
                         &mut self.oscilloscope_state,
                         &mut self.status_state,
@@ -678,18 +690,23 @@ impl BaudCraftApp {
         }
     }
 
+    fn clear_waveform(&mut self) {
+        self.waveform_store.clear();
+        self.waveform_origin_ns = None;
+        self.last_waveform_protocol = None;
+        self.oscilloscope_state.on_waveform_cleared();
+    }
+
     fn apply_protocol_selection(&mut self, kind: ProtocolKind) {
-        let prev = self.protocol_kind;
-        let switched_between_active_decoders =
-            prev != ProtocolKind::Raw && kind != ProtocolKind::Raw && prev != kind;
+        let should_clear_waveform = kind != ProtocolKind::Raw
+            && self.last_waveform_protocol.is_some_and(|prev| prev != kind);
 
         if let Some(ref session) = self.session {
             match session.set_codec(kind, create_codec(kind)) {
                 Ok(()) => {
                     self.protocol_kind = kind;
-                    if switched_between_active_decoders {
-                        self.waveform_store.clear();
-                        self.oscilloscope_state.on_waveform_cleared();
+                    if should_clear_waveform {
+                        self.clear_waveform();
                     }
                     self.status_state.notice = Some(StatusNotice::info(format!(
                         "解码协议已热切换为 {}",
@@ -706,9 +723,8 @@ impl BaudCraftApp {
             }
         } else {
             self.protocol_kind = kind;
-            if switched_between_active_decoders {
-                self.waveform_store.clear();
-                self.oscilloscope_state.on_waveform_cleared();
+            if should_clear_waveform {
+                self.clear_waveform();
             }
             self.status_state.notice = Some(StatusNotice::info(format!(
                 "已预设解码协议为 {}（打开串口后自动生效）",
@@ -730,8 +746,7 @@ impl BaudCraftApp {
         for action in actions {
             match action {
                 OscilloscopeAction::ClearWaveform => {
-                    self.waveform_store.clear();
-                    self.oscilloscope_state.on_waveform_cleared();
+                    self.clear_waveform();
                     self.status_state.notice = Some(StatusNotice::info("已清空示波器波形缓冲"));
                 }
                 OscilloscopeAction::ExportCsv(path) => {
@@ -935,14 +950,7 @@ impl BaudCraftApp {
             let viewport_id = tab.secondary_viewport_id();
             self.active_viewports.register(viewport_id);
 
-            let default_size = match tab {
-                PanelTab::Terminal => [960.0, 540.0],
-                PanelTab::SendControl => [640.0, 260.0],
-                PanelTab::Oscilloscope => [1024.0, 620.0],
-            };
-            let builder = ViewportBuilder::default()
-                .with_title(format!("BaudCraft — {}", tab.title()))
-                .with_inner_size(default_size);
+            let builder = build_detached_viewport_builder(tab, self.app_icon.as_ref());
 
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let (clear, refresh) = poll_global_shortcut_flags(ui.ctx());
@@ -1053,6 +1061,7 @@ impl eframe::App for BaudCraftApp {
         self.active_viewports.register(ctx.viewport_id());
         self.handle_global_shortcuts(&ctx);
 
+        let prev_theme_mode = self.theme_mode;
         let palette = ThemePalette::for_mode(self.theme_mode);
 
         // 1. Top serial parameter toolbar
@@ -1078,7 +1087,11 @@ impl eframe::App for BaudCraftApp {
             .inner;
         self.handle_toolbar_actions(&ctx, toolbar_actions);
 
-        // Refresh palette immediately if the user toggled theme in the toolbar above
+        // Synchronize both the current frame's root `ui` style and local palette immediately if
+        // the user toggled theme in the toolbar above, eliminating the 1-frame stale style lag.
+        if self.theme_mode != prev_theme_mode {
+            ui.set_style(theme::style_for_mode(self.theme_mode));
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
 
         // 2. Bottom telemetry & disk logging status bar
@@ -1276,8 +1289,29 @@ pub fn dock_contains_tab(dock_state: &DockState<PanelTab>, target: PanelTab) -> 
     dock_state.iter_all_tabs().any(|(_, tab)| *tab == target)
 }
 
+fn build_detached_viewport_builder(
+    tab: PanelTab,
+    app_icon: Option<&Arc<egui::IconData>>,
+) -> ViewportBuilder {
+    let default_size = match tab {
+        PanelTab::Terminal => [960.0, 540.0],
+        PanelTab::SendControl => [640.0, 260.0],
+        PanelTab::Oscilloscope => [1024.0, 620.0],
+    };
+    let mut builder = ViewportBuilder::default()
+        .with_title(format!("BaudCraft — {}", tab.title()))
+        .with_inner_size(default_size);
+    if let Some(icon) = app_icon {
+        builder = builder.with_icon(Arc::clone(icon));
+    }
+    builder
+}
+
 fn apply_decoded_event(
     event: DecodedEvent,
+    active_protocol: ProtocolKind,
+    waveform_origin_ns: &mut Option<u64>,
+    last_waveform_protocol: &mut Option<ProtocolKind>,
     waveform_store: &mut WaveformStore,
     oscilloscope_state: &mut OscilloscopeState,
     status_state: &mut StatusBarState,
@@ -1287,11 +1321,19 @@ fn apply_decoded_event(
             timestamp_ns,
             channels,
         } => {
-            waveform_store.push_sample(timestamp_ns, &channels);
+            let origin_ns = *waveform_origin_ns.get_or_insert(timestamp_ns);
+            let rel_ts_ns = timestamp_ns.saturating_sub(origin_ns);
+            waveform_store.push_sample(rel_ts_ns, &channels);
             oscilloscope_state.ensure_channels(waveform_store.channel_count());
+            if active_protocol != ProtocolKind::Raw {
+                *last_waveform_protocol = Some(active_protocol);
+            }
         }
         DecodedEvent::ChannelTopologyChanged { channel_count } => {
             oscilloscope_state.ensure_channels(channel_count);
+            if active_protocol != ProtocolKind::Raw {
+                *last_waveform_protocol = Some(active_protocol);
+            }
         }
         DecodedEvent::CodecWarning(msg) => {
             status_state.notice = Some(StatusNotice::warning(format!("协议解码警告: {msg}")));
@@ -1338,6 +1380,8 @@ mod tests {
                 ..SerialConfig::default()
             },
             protocol_kind: ProtocolKind::Raw,
+            last_waveform_protocol: None,
+            waveform_origin_ns: None,
             workspace_preset: WorkspacePreset::Workbench,
             transport_state: TransportState::Connected,
             session: Some(session),
@@ -1359,6 +1403,7 @@ mod tests {
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
             theme_mode: ThemeMode::Light,
+            app_icon: None,
             main_hwnd: None,
             dwm_sync_frames_remaining: 0,
         }
@@ -1878,5 +1923,161 @@ mod tests {
         assert_eq!(app.oscilloscope_state.primary_channel, 0);
         assert_eq!(app.waveform_store.latest_value(0), Some(1.5));
         assert_eq!(app.waveform_store.latest_value(1), Some(-2.25));
+    }
+
+    #[test]
+    fn test_waveform_timestamps_anchor_unix_epoch_to_zero_preserving_sub_ms_precision() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::FireWater;
+
+        let base_unix_ns: u64 = 1_797_168_404_000_000_000;
+        for (offset_ns, val) in [(0_u64, 1.0), (500_000_u64, 2.0), (1_000_000_u64, 3.0)] {
+            apply_decoded_event(
+                DecodedEvent::WaveformBatch {
+                    timestamp_ns: base_unix_ns + offset_ns,
+                    channels: vec![val],
+                },
+                app.protocol_kind,
+                &mut app.waveform_origin_ns,
+                &mut app.last_waveform_protocol,
+                &mut app.waveform_store,
+                &mut app.oscilloscope_state,
+                &mut app.status_state,
+            );
+        }
+
+        assert_eq!(app.waveform_origin_ns, Some(base_unix_ns));
+        assert_eq!(app.waveform_store.len(), 3);
+        let mut pts = Vec::new();
+        app.waveform_store
+            .downsample_minmax(0, 0.0, 1.0, 16, &mut pts);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0], [0.0, 1.0]);
+        assert!((pts[1][0] - 0.0005).abs() < 1e-12, "got {:?}", pts[1]);
+        assert_eq!(pts[1][1], 2.0);
+        assert!((pts[2][0] - 0.001).abs() < 1e-12, "got {:?}", pts[2]);
+        assert_eq!(pts[2][1], 3.0);
+
+        // Clearing waveform must reset `waveform_origin_ns` so subsequent samples re-anchor at 0.0s.
+        app.handle_oscilloscope_actions(vec![OscilloscopeAction::ClearWaveform]);
+        assert!(app.waveform_store.is_empty());
+        assert_eq!(app.waveform_origin_ns, None);
+        assert_eq!(app.last_waveform_protocol, None);
+
+        let later_unix_ns = base_unix_ns + 42_000_000_000;
+        apply_decoded_event(
+            DecodedEvent::WaveformBatch {
+                timestamp_ns: later_unix_ns,
+                channels: vec![9.5],
+            },
+            app.protocol_kind,
+            &mut app.waveform_origin_ns,
+            &mut app.last_waveform_protocol,
+            &mut app.waveform_store,
+            &mut app.oscilloscope_state,
+            &mut app.status_state,
+        );
+        assert_eq!(app.waveform_origin_ns, Some(later_unix_ns));
+        assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 0.0)));
+        assert_eq!(app.waveform_store.latest_value(0), Some(9.5));
+    }
+
+    #[test]
+    fn test_two_step_protocol_switch_via_raw_clears_stale_waveform_and_preserves_same_protocol() {
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        // 1. Stream a 6-channel FireWater sample and select CH5 (index 4).
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::FireWater)],
+        );
+        harness.inject_rx(b"1.0,2.0,3.0,4.0,5.0,6.0\n");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.is_empty() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+        assert_eq!(app.last_waveform_protocol, Some(ProtocolKind::FireWater));
+        assert!(app.waveform_origin_ns.is_some());
+        let fw_origin = app.waveform_origin_ns;
+        app.oscilloscope_state.primary_channel = 4;
+
+        // 2. FireWater -> Raw -> FireWater must preserve existing waveform data, origin, and primary channel.
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::SetProtocol(ProtocolKind::Raw)]);
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+        assert_eq!(app.waveform_origin_ns, fw_origin);
+        assert_eq!(app.last_waveform_protocol, Some(ProtocolKind::FireWater));
+
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::FireWater)],
+        );
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+        assert_eq!(app.waveform_origin_ns, fw_origin);
+        assert_eq!(app.oscilloscope_state.primary_channel, 4);
+
+        // 3. FireWater -> Raw -> JustFloat MUST clear stale 6-channel waveform, reset origin and primary_channel = 0.
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::SetProtocol(ProtocolKind::Raw)]);
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 6);
+
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetProtocol(ProtocolKind::JustFloat)],
+        );
+        assert_eq!(app.protocol_kind, ProtocolKind::JustFloat);
+        assert!(
+            app.waveform_store.is_empty(),
+            "two-step FireWater -> Raw -> JustFloat must clear stale FireWater waveform"
+        );
+        assert_eq!(app.waveform_store.channel_count(), 0);
+        assert_eq!(app.waveform_origin_ns, None);
+        assert_eq!(app.last_waveform_protocol, None);
+        assert_eq!(app.oscilloscope_state.primary_channel, 0);
+
+        // 4. Inject 2-channel JustFloat frame and confirm clean 2-channel topology anchored at 0.0s.
+        let mut jf_frame = Vec::with_capacity(12);
+        jf_frame.extend_from_slice(&2.25_f32.to_le_bytes());
+        jf_frame.extend_from_slice(&(-4.5_f32).to_le_bytes());
+        jf_frame.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        harness.inject_rx(&jf_frame);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.is_empty() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 2);
+        assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 0.0)));
+        assert_eq!(app.last_waveform_protocol, Some(ProtocolKind::JustFloat));
+        assert_eq!(app.oscilloscope_state.primary_channel, 0);
+    }
+
+    #[test]
+    fn test_detached_viewport_builder_attaches_shared_app_icon() {
+        let icon = Arc::new(egui::IconData {
+            rgba: vec![255; 4 * 4 * 4],
+            width: 4,
+            height: 4,
+        });
+        let builder = build_detached_viewport_builder(PanelTab::Oscilloscope, Some(&icon));
+        let attached = builder
+            .icon
+            .as_ref()
+            .expect("detached viewport builder must bind the shared application icon");
+        assert!(Arc::ptr_eq(attached, &icon));
+
+        let builder_no_icon = build_detached_viewport_builder(PanelTab::Terminal, None);
+        assert!(builder_no_icon.icon.is_none());
     }
 }

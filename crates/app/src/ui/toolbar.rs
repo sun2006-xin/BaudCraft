@@ -423,16 +423,19 @@ pub fn render_toolbar(
         active_preset,
         theme_mode,
         palette,
+        #[cfg(test)]
         None,
     )
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct ToolbarLayoutProbe {
     controls: Vec<(&'static str, egui::Rect)>,
     used_right_align: bool,
 }
 
+#[cfg(test)]
 impl ToolbarLayoutProbe {
     fn record(&mut self, name: &'static str, rect: egui::Rect) {
         self.controls.push((name, rect));
@@ -449,7 +452,7 @@ fn render_toolbar_inner(
     active_preset: WorkspacePreset,
     theme_mode: ThemeMode,
     palette: &ThemePalette,
-    mut probe: Option<&mut ToolbarLayoutProbe>,
+    #[cfg(test)] mut probe: Option<&mut ToolbarLayoutProbe>,
 ) -> Vec<ToolbarAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
@@ -521,6 +524,7 @@ fn render_toolbar_inner(
                     .corner_radius(control_radius),
             )
             .on_hover_text("重新扫描系统串口列表 (F5)");
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("refresh", refresh_btn.rect);
         }
@@ -701,6 +705,7 @@ fn render_toolbar_inner(
             } else {
                 "打开串口时的初始 DTR 电平（防误触发 MCU 复位）"
             });
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("dtr", dtr_resp.rect);
         }
@@ -731,6 +736,7 @@ fn render_toolbar_inner(
             } else {
                 "连接建立中，暂不可修改 RTS"
             });
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("rts", rts_resp.rect);
         }
@@ -753,6 +759,7 @@ fn render_toolbar_inner(
                     .stroke(Stroke::new(1.0, palette.alert_red))
                     .corner_radius(control_radius);
             let resp = ui.add(btn).on_hover_text("断开当前串口会话并释放系统句柄");
+            #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record("primary_cta", resp.rect);
             }
@@ -760,16 +767,28 @@ fn render_toolbar_inner(
                 actions.push(ToolbarAction::Disconnect);
             }
         } else if is_connecting {
-            let resp = ui.add_enabled(
-                false,
-                egui::Button::new(RichText::new("连接中...").color(palette.tx_amber))
-                    .fill(palette.warning_surface_bg())
-                    .stroke(Stroke::new(1.0, palette.tx_amber))
-                    .corner_radius(control_radius),
-            );
+            let connecting_fg = if palette.is_dark() {
+                palette.tx_amber
+            } else {
+                // Deep amber-800 delivers >= 7:1 contrast on the Light warning surface without
+                // `add_enabled(false)` dimming.
+                egui::Color32::from_rgb(0x92, 0x40, 0x0E)
+            };
+            let resp = ui
+                .add(
+                    egui::Button::new(RichText::new("连接中...").strong().color(connecting_fg))
+                        .fill(palette.warning_surface_bg())
+                        .stroke(Stroke::new(1.0, palette.tx_amber))
+                        .corner_radius(control_radius)
+                        .sense(egui::Sense::hover()),
+                )
+                .on_hover_text("正在打开串口连接，请稍候...");
+            #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record("primary_cta", resp.rect);
             }
+            #[cfg(not(test))]
+            drop(resp);
         } else {
             let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
             let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
@@ -799,6 +818,7 @@ fn render_toolbar_inner(
                         .unwrap_or("请修正波特率后再打开串口")
                 },
             );
+            #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record("primary_cta", resp.rect);
             }
@@ -835,9 +855,12 @@ fn render_toolbar_inner(
                     )
             })
             .inner;
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("protocol_combo", proto_combo_resp.rect);
         }
+        #[cfg(not(test))]
+        drop(proto_combo_resp);
         if selected_protocol != active_protocol {
             actions.push(ToolbarAction::SetProtocol(selected_protocol));
         }
@@ -854,9 +877,12 @@ fn render_toolbar_inner(
             })
             .response
             .on_hover_text("一键切换工作台视图预设（纯串口 / 示波器 / 全能分栏）");
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("preset_combo", preset_combo_resp.rect);
         }
+        #[cfg(not(test))]
+        drop(preset_combo_resp);
         if selected_preset != active_preset {
             actions.push(ToolbarAction::SetWorkspacePreset(selected_preset));
         }
@@ -866,7 +892,7 @@ fn render_toolbar_inner(
         let render_reset_btn =
             |ui: &mut egui::Ui,
              actions: &mut Vec<ToolbarAction>,
-             probe: &mut Option<&mut ToolbarLayoutProbe>| {
+             #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
                 let reset_btn =
                     egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
                         .fill(palette.bg_elevated)
@@ -875,6 +901,7 @@ fn render_toolbar_inner(
                 let resp = ui
                     .add(reset_btn)
                     .on_hover_text("恢复默认停靠布局并收回独立窗口");
+                #[cfg(test)]
                 if let Some(p) = probe.as_deref_mut() {
                     p.record("reset_layout", resp.rect);
                 }
@@ -885,7 +912,7 @@ fn render_toolbar_inner(
         let render_theme_btn =
             |ui: &mut egui::Ui,
              actions: &mut Vec<ToolbarAction>,
-             probe: &mut Option<&mut ToolbarLayoutProbe>| {
+             #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
                 let theme_btn = egui::Button::new(
                     RichText::new(theme_mode.toggle_button_label())
                         .strong()
@@ -897,6 +924,7 @@ fn render_toolbar_inner(
                 let resp = ui
                     .add(theme_btn)
                     .on_hover_text(theme_mode.toggle_hover_text());
+                #[cfg(test)]
                 if let Some(p) = probe.as_deref_mut() {
                     p.record("theme_toggle", resp.rect);
                 }
@@ -906,17 +934,38 @@ fn render_toolbar_inner(
             };
 
         let right_align = should_right_align_utility_controls(ui.available_size_before_wrap().x);
+        #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.used_right_align = right_align;
         }
         if right_align {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_theme_btn(ui, &mut actions, &mut probe);
-                render_reset_btn(ui, &mut actions, &mut probe);
+                render_theme_btn(
+                    ui,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                render_reset_btn(
+                    ui,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
             });
         } else {
-            render_reset_btn(ui, &mut actions, &mut probe);
-            render_theme_btn(ui, &mut actions, &mut probe);
+            render_reset_btn(
+                ui,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            render_theme_btn(
+                ui,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
         }
     });
 
@@ -1239,6 +1288,12 @@ mod tests {
                 1280.0_f32,
                 false,
                 TransportState::Disconnected,
+            ),
+            (
+                "default_1280_connecting",
+                1280.0_f32,
+                false,
+                TransportState::Connecting,
             ),
             (
                 "default_1280_custom_disconnected",
