@@ -636,6 +636,7 @@ struct PendingCommand {
     line_ending: Option<MacroLineEnding>,
     shortcut: Option<Option<String>>,
     note: Option<String>,
+    prop_indent: Option<usize>,
     start_line: usize,
 }
 
@@ -649,11 +650,19 @@ impl PendingCommand {
             line_ending: None,
             shortcut: None,
             note: None,
+            prop_indent: None,
             start_line,
         }
     }
 
-    fn apply_kv(&mut self, key: &str, raw_value: &str, line_no: usize) -> Result<(), String> {
+    fn apply_kv(
+        &mut self,
+        key: &str,
+        raw_value: &str,
+        key_col: usize,
+        line_no: usize,
+    ) -> Result<(), String> {
+        check_or_set_prop_indent(&mut self.prop_indent, key_col, "command", line_no)?;
         let scalar = parse_yaml_scalar(raw_value, line_no)?;
         match key {
             "id" => {
@@ -748,6 +757,7 @@ struct PendingGroup {
     name: Option<String>,
     commands: Vec<MacroCommand>,
     has_commands_key: bool,
+    prop_indent: Option<usize>,
     start_line: usize,
 }
 
@@ -757,6 +767,7 @@ impl PendingGroup {
             name: None,
             commands: Vec::new(),
             has_commands_key: false,
+            prop_indent: None,
             start_line,
         }
     }
@@ -818,6 +829,24 @@ fn finalize_pending_group(
     Ok(())
 }
 
+fn check_or_set_prop_indent(
+    prop_indent: &mut Option<usize>,
+    key_col: usize,
+    scope: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match *prop_indent {
+        Some(expected) if expected != key_col => Err(format!(
+            "line {line_no}: inconsistent indentation in {scope} mapping (expected column {expected}, found column {key_col})"
+        )),
+        Some(_) => Ok(()),
+        None => {
+            *prop_indent = Some(key_col);
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GroupIndentContext {
     key_indent: usize,
@@ -833,6 +862,7 @@ fn apply_group_kv(
     raw_value: &str,
     line_no: usize,
 ) -> Result<(), String> {
+    check_or_set_prop_indent(&mut group.prop_indent, ctx.key_col, "group", line_no)?;
     match key {
         "name" => {
             if group.name.is_some() {
@@ -895,6 +925,12 @@ fn parse_macro_library_yaml(input: &str) -> Result<MacroLibrary, String> {
         let rest = &line[indent..];
         if rest.is_empty() || rest.starts_with('#') {
             continue;
+        }
+
+        if rest.starts_with("-\t") {
+            return Err(format!(
+                "line {line_no}: tabs are not allowed for YAML indentation"
+            ));
         }
 
         let seq_item = strip_sequence_dash(rest);
@@ -1040,6 +1076,11 @@ fn parse_macro_library_yaml(input: &str) -> Result<MacroLibrary, String> {
 
                     let extra_spaces = after_dash.bytes().take_while(|&b| b == b' ').count();
                     let inline_rest = &after_dash[extra_spaces..];
+                    if inline_rest.starts_with('\t') {
+                        return Err(format!(
+                            "line {line_no}: tabs are not allowed for YAML indentation"
+                        ));
+                    }
                     if !inline_rest.is_empty() && !inline_rest.starts_with('#') {
                         let key_col = indent + 2 + extra_spaces;
                         let (key, raw_value) = split_yaml_key_value(inline_rest, line_no)?;
@@ -1120,10 +1161,17 @@ fn parse_macro_library_yaml(input: &str) -> Result<MacroLibrary, String> {
                         cmd_dash_indent: Some(expected_dash),
                     };
 
-                    let inline_rest = after_dash.trim_start_matches(' ');
+                    let extra_spaces = after_dash.bytes().take_while(|&b| b == b' ').count();
+                    let inline_rest = &after_dash[extra_spaces..];
+                    if inline_rest.starts_with('\t') {
+                        return Err(format!(
+                            "line {line_no}: tabs are not allowed for YAML indentation"
+                        ));
+                    }
                     if !inline_rest.is_empty() && !inline_rest.starts_with('#') {
+                        let key_col = indent + 2 + extra_spaces;
                         let (key, raw_value) = split_yaml_key_value(inline_rest, line_no)?;
-                        cmd.apply_kv(key, raw_value, line_no)?;
+                        cmd.apply_kv(key, raw_value, key_col, line_no)?;
                     }
                     current_cmd = Some(cmd);
                 } else {
@@ -1143,7 +1191,7 @@ fn parse_macro_library_yaml(input: &str) -> Result<MacroLibrary, String> {
                         ));
                     };
                     let (key, raw_value) = split_yaml_key_value(rest, line_no)?;
-                    cmd.apply_kv(key, raw_value, line_no)?;
+                    cmd.apply_kv(key, raw_value, indent, line_no)?;
                 }
             }
         }
@@ -1562,5 +1610,88 @@ version: 1
         // Reject oversized YAML input
         let oversized = "#".repeat(MAX_MACRO_IMPORT_BYTES + 1);
         assert!(MacroLibrary::from_yaml_str(&oversized).is_err());
+    }
+
+    #[test]
+    fn test_macro_library_yaml_strict_sibling_indentation_tabs_and_edge_scalars() {
+        // 1. Misaligned sibling keys in group mapping rejected
+        let misaligned_group = "\
+version: 1
+groups:
+  - name: \"Group A\"
+     commands: []
+";
+        let err = MacroLibrary::from_yaml_str(misaligned_group).unwrap_err();
+        assert!(
+            err.contains("inconsistent indentation"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Misaligned sibling keys in command mapping rejected
+        let misaligned_cmd = "\
+version: 1
+groups:
+  - name: \"Group A\"
+    commands:
+      - id: \"c1\"
+         name: \"Misaligned\"
+        payload: \"AT\"
+";
+        let err = MacroLibrary::from_yaml_str(misaligned_cmd).unwrap_err();
+        assert!(
+            err.contains("inconsistent indentation"),
+            "unexpected error: {err}"
+        );
+
+        // 3. `commands:` before `name:` with misaligned `name:` must not drift
+        let drifted_group_key = "\
+version: 1
+groups:
+  - commands:
+      - id: \"c1\"
+        name: \"Ping\"
+        payload: \"AT\"
+     name: \"Drifted\"
+";
+        let err = MacroLibrary::from_yaml_str(drifted_group_key).unwrap_err();
+        assert!(
+            err.contains("inconsistent indentation"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Tabs after `- ` or immediately after `-` rejected in both group and command items
+        for bad_tab in [
+            "version: 1\ngroups:\n  - \tname: \"Bad\"\n",
+            "version: 1\ngroups:\n  -\tname: \"Bad\"\n",
+            "version: 1\ngroups:\n  - name: \"G\"\n    commands:\n      - \tid: \"c1\"\n",
+        ] {
+            let err = MacroLibrary::from_yaml_str(bad_tab).unwrap_err();
+            assert!(
+                err.contains("tabs are not allowed"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 5. Command without parent group rejected
+        assert!(MacroLibrary::from_yaml_str("version: 1\ncommands:\n  - id: \"c1\"\n").is_err());
+        assert!(MacroLibrary::from_yaml_str("version: 1\n- id: \"c1\"\n").is_err());
+
+        // 6. CRLF line endings, leading "- " in scalars, emoji "🚀", and explicit `shortcut: null`
+        let crlf_yaml = "version: 1\r\ngroups:\r\n  - name: \"- 🚀 遥测组\"\r\n    commands:\r\n      - id: \"emoji-1\"\r\n        name: \"- 启动火箭 🚀\"\r\n        payload: \"- LAUNCH 🚀\"\r\n        mode: \"Ascii\"\r\n        line_ending: \"CrLf\"\r\n        shortcut: null\r\n        note: \"- 含前导破折号与 🚀\"\r\n";
+        let parsed = MacroLibrary::from_yaml_str(crlf_yaml).expect("parse CRLF + emoji yaml");
+        assert_eq!(parsed.groups.len(), 1);
+        assert_eq!(parsed.groups[0].name, "- 🚀 遥测组");
+        let cmd = &parsed.groups[0].commands[0];
+        assert_eq!(cmd.name, "- 启动火箭 🚀");
+        assert_eq!(cmd.payload, "- LAUNCH 🚀");
+        assert_eq!(cmd.shortcut, None);
+        assert_eq!(cmd.note, "- 含前导破折号与 🚀");
+
+        // Re-serialize and verify 100% lossless roundtrip
+        let re_emitted = parsed.to_yaml_string().expect("emit yaml");
+        assert_eq!(
+            MacroLibrary::from_yaml_str(&re_emitted).expect("re-parse yaml"),
+            parsed
+        );
     }
 }

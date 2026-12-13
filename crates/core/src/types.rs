@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -284,6 +284,20 @@ impl TcpConfig {
         self.validate_bind(true)
     }
 
+    /// Returns the trimmed host string with optional surrounding IPv6 brackets (`[...]`) stripped.
+    #[must_use]
+    pub fn normalized_host(&self) -> &str {
+        let trimmed = self.host.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            inner
+        } else {
+            trimmed
+        }
+    }
+
     pub fn validate_bind(&self, allow_ephemeral_port: bool) -> Result<(), TransportError> {
         let host = self.host.trim();
         if host.is_empty() {
@@ -291,9 +305,32 @@ impl TcpConfig {
                 "TCP host address cannot be empty; specify an IP address or hostname".to_string(),
             ));
         }
-        if host.chars().any(char::is_whitespace) {
+        if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(TransportError::Io(format!(
-                "TCP host '{host}' contains whitespace; specify a valid IP address or hostname"
+                "TCP host '{host}' contains whitespace or control characters; specify a valid IP address or hostname"
+            )));
+        }
+        if host.starts_with('[') || host.ends_with(']') {
+            let Some(inner) = host
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            else {
+                return Err(TransportError::Io(format!(
+                    "TCP host '{host}' has unmatched brackets; specify IPv6 as '::1' or '[::1]' without a port suffix"
+                )));
+            };
+            if inner.parse::<Ipv6Addr>().is_err() {
+                return Err(TransportError::Io(format!(
+                    "TCP bracketed host '{host}' is not a valid IPv6 literal"
+                )));
+            }
+        } else if host.contains('[') || host.contains(']') {
+            return Err(TransportError::Io(format!(
+                "TCP host '{host}' contains stray brackets; specify a valid IP address or hostname"
+            )));
+        } else if host.contains(':') && host.parse::<Ipv6Addr>().is_err() {
+            return Err(TransportError::Io(format!(
+                "TCP host '{host}' must not include a ':port' suffix or malformed IPv6 address; configure the port field separately"
             )));
         }
         if !allow_ephemeral_port && self.port == 0 {
@@ -322,8 +359,14 @@ impl Default for UdpConfig {
 
 impl UdpConfig {
     pub fn validate(&self) -> Result<(), TransportError> {
-        self.parsed_bind_addr()?;
-        self.parsed_remote_addr()?;
+        let bind = self.parsed_bind_addr()?;
+        if let Some(remote) = self.parsed_remote_addr()?
+            && bind.is_ipv4() != remote.is_ipv4()
+        {
+            return Err(TransportError::Io(format!(
+                "UDP address family mismatch: bind address '{bind}' and remote address '{remote}' must both be IPv4 or both be IPv6"
+            )));
+        }
         Ok(())
     }
 
@@ -352,6 +395,11 @@ impl UdpConfig {
                 "invalid UDP remote address '{remote}': {err}; expected IP:port or leave empty for auto-reply"
             ))
         })?;
+        if addr.port() == 0 {
+            return Err(TransportError::Io(format!(
+                "invalid UDP remote address '{remote}': remote port must be greater than 0 (1..=65535)"
+            )));
+        }
         Ok(Some(addr))
     }
 }
@@ -433,13 +481,28 @@ impl Default for ReplayProgress {
 }
 
 impl ReplayProgress {
+    /// Returns normalized playback progress in `0.0..=1.0`.
+    ///
+    /// Contract:
+    /// - `total_records == 0` => `0.0`
+    /// - `current_index >= total_records` => `1.0`
+    /// - `total_duration_ns > 0` => `(elapsed_ns as f64 / total_duration_ns as f64).clamp(0.0, 1.0)`
+    ///   so non-uniform burst recordings reflect true timeline progress
+    /// - `total_duration_ns == 0` => `(current_index as f64 / total_records as f64).clamp(0.0, 1.0)`
     #[must_use]
     pub fn ratio(&self) -> f64 {
         if self.total_records == 0 {
             return 0.0;
         }
+        if self.current_index >= self.total_records {
+            return 1.0;
+        }
         #[allow(clippy::cast_precision_loss)]
-        let raw = (self.current_index as f64) / (self.total_records as f64);
+        let raw = if self.total_duration_ns > 0 {
+            (self.elapsed_ns as f64) / (self.total_duration_ns as f64)
+        } else {
+            (self.current_index as f64) / (self.total_records as f64)
+        };
         raw.clamp(0.0, 1.0)
     }
 }
@@ -592,13 +655,54 @@ mod tests {
         assert_eq!(bad.validate_bind(true), Ok(()));
         assert_eq!(bad.validate_server(), Ok(()));
 
-        // Internal whitespace in host is rejected
-        let space_host = TcpConfig {
-            host: "127.0.0.1 extra".to_string(),
+        // Internal whitespace and control characters in host are rejected
+        for bad_host in [
+            "127.0.0.1 extra",
+            "127.0.0.1\x00",
+            "127.0.0.1:8080",
+            "localhost:9000",
+            "[::1",
+            "::1]",
+            "[::1]:8080",
+            "[127.0.0.1]",
+            "[]",
+            "foo[bar]",
+        ] {
+            let bad_cfg = TcpConfig {
+                host: bad_host.to_string(),
+                ..TcpConfig::default()
+            };
+            assert!(
+                bad_cfg.validate_client().is_err(),
+                "expected client validation to reject host '{bad_host}'"
+            );
+            assert!(
+                bad_cfg.validate_server().is_err(),
+                "expected server validation to reject host '{bad_host}'"
+            );
+        }
+
+        // Valid bare IPv6, bracketed IPv6, and hostnames with normalized_host()
+        let bare_v6 = TcpConfig {
+            host: "::1".to_string(),
             ..TcpConfig::default()
         };
-        assert!(space_host.validate_client().is_err());
-        assert!(space_host.validate_server().is_err());
+        assert_eq!(bare_v6.validate_client(), Ok(()));
+        assert_eq!(bare_v6.normalized_host(), "::1");
+
+        let bracketed_v6 = TcpConfig {
+            host: " [::1] ".to_string(),
+            ..TcpConfig::default()
+        };
+        assert_eq!(bracketed_v6.validate_client(), Ok(()));
+        assert_eq!(bracketed_v6.normalized_host(), "::1");
+
+        let hostname = TcpConfig {
+            host: " device.local ".to_string(),
+            ..TcpConfig::default()
+        };
+        assert_eq!(hostname.validate_client(), Ok(()));
+        assert_eq!(hostname.normalized_host(), "device.local");
 
         // Timeout bounds: [100, 60_000]
         let mut timeout_cfg = TcpConfig {
@@ -655,6 +759,27 @@ mod tests {
             remote_addr: "127.0.0.1".to_string(),
         };
         assert!(bad_remote.validate().is_err());
+
+        // Remote port 0 rejected (while bind port 0 remains allowed for ephemeral local sockets)
+        let zero_remote_port = UdpConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            remote_addr: "127.0.0.1:0".to_string(),
+        };
+        assert!(zero_remote_port.parsed_remote_addr().is_err());
+        assert!(zero_remote_port.validate().is_err());
+
+        // IPv4 / IPv6 address family mismatch rejected
+        let v4_bind_v6_remote = UdpConfig {
+            bind_addr: "0.0.0.0:9001".to_string(),
+            remote_addr: "[::1]:9002".to_string(),
+        };
+        assert!(v4_bind_v6_remote.validate().is_err());
+
+        let v6_bind_v4_remote = UdpConfig {
+            bind_addr: "[::1]:9001".to_string(),
+            remote_addr: "127.0.0.1:9002".to_string(),
+        };
+        assert!(v6_bind_v4_remote.validate().is_err());
 
         let json = serde_json::to_string(&default_cfg).expect("serialize UdpConfig");
         let parsed: UdpConfig = serde_json::from_str(&json).expect("deserialize UdpConfig");
@@ -719,26 +844,65 @@ mod tests {
         cfg.bin_interval_ms = MAX_REPLAY_BIN_INTERVAL_MS;
         assert_eq!(cfg.validate(), Ok(()));
 
-        // ReplayProgress ratio clamping and zero-record guard
-        let empty = ReplayProgress::default();
+        // ReplayProgress ratio: empty, time-based burst, zero-duration fallback, clamping & completion
+        let empty = ReplayProgress {
+            current_index: 0,
+            total_records: 0,
+            elapsed_ns: 500,
+            total_duration_ns: 1_000,
+            ..ReplayProgress::default()
+        };
         assert_eq!(empty.ratio(), 0.0);
 
-        let mid = ReplayProgress {
-            current_index: 25,
+        // Non-uniform burst: 90 of 100 records arrived in the first 10% of recording duration
+        let burst = ReplayProgress {
+            current_index: 90,
             total_records: 100,
-            elapsed_ns: 250_000,
+            elapsed_ns: 100_000,
             total_duration_ns: 1_000_000,
             playing: true,
             speed: 2.0,
             loop_enabled: true,
         };
-        assert!((mid.ratio() - 0.25).abs() < 1e-12);
+        assert!((burst.ratio() - 0.10).abs() < 1e-12);
 
-        let overflow = ReplayProgress {
+        // Zero total duration falls back to record-count ratio
+        let zero_duration = ReplayProgress {
+            current_index: 3,
+            total_records: 10,
+            elapsed_ns: 0,
+            total_duration_ns: 0,
+            ..burst
+        };
+        assert!((zero_duration.ratio() - 0.30).abs() < 1e-12);
+
+        // elapsed_ns > total_duration_ns clamps to 1.0
+        let elapsed_overflow = ReplayProgress {
+            current_index: 50,
+            total_records: 100,
+            elapsed_ns: 1_500_000,
+            total_duration_ns: 1_000_000,
+            ..burst
+        };
+        assert_eq!(elapsed_overflow.ratio(), 1.0);
+
+        // current_index >= total_records immediately reports 1.0 even if elapsed_ns lags
+        let finished = ReplayProgress {
+            current_index: 100,
+            total_records: 100,
+            elapsed_ns: 800_000,
+            total_duration_ns: 1_000_000,
+            ..burst
+        };
+        assert_eq!(finished.ratio(), 1.0);
+
+        let index_overflow = ReplayProgress {
             current_index: 150,
             total_records: 100,
-            ..mid
+            elapsed_ns: 0,
+            total_duration_ns: 0,
+            ..burst
         };
-        assert_eq!(overflow.ratio(), 1.0);
+        assert_eq!(index_overflow.ratio(), 1.0);
     }
 }
