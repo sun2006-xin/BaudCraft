@@ -214,6 +214,40 @@ fn format_sanitized_display_line(
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct TerminalLayoutProbe {
+    controls: Vec<(&'static str, Rect)>,
+}
+
+#[cfg(test)]
+impl TerminalLayoutProbe {
+    fn record(&mut self, name: &'static str, rect: Rect) {
+        self.controls.push((name, rect));
+    }
+
+    fn rect_of(&self, target: &str) -> Option<Rect> {
+        self.controls
+            .iter()
+            .find(|(name, _)| *name == target)
+            .map(|(_, rect)| *rect)
+    }
+
+    fn row_count(&self) -> usize {
+        let mut row_centers: Vec<f32> = Vec::new();
+        for (_, rect) in &self.controls {
+            let cy = rect.center().y;
+            if !row_centers
+                .iter()
+                .any(|&existing| (existing - cy).abs() < 8.0)
+            {
+                row_centers.push(cy);
+            }
+        }
+        row_centers.len()
+    }
+}
+
 /// Renders the virtualized terminal panel and returns any emitted [`TerminalAction`]s.
 pub fn render_terminal_panel(
     ui: &mut egui::Ui,
@@ -223,6 +257,27 @@ pub fn render_terminal_panel(
     available_port_count: usize,
     palette: &ThemePalette,
 ) -> Vec<TerminalAction> {
+    render_terminal_panel_inner(
+        ui,
+        state,
+        buffer,
+        transport_state,
+        available_port_count,
+        palette,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn render_terminal_panel_inner(
+    ui: &mut egui::Ui,
+    state: &mut TerminalPanelState,
+    buffer: &mut TerminalBuffer,
+    transport_state: &TransportState,
+    available_port_count: usize,
+    palette: &ThemePalette,
+    #[cfg(test)] mut probe: Option<&mut TerminalLayoutProbe>,
+) -> Vec<TerminalAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
 
@@ -230,97 +285,152 @@ pub fn render_terminal_panel(
     // "复制选中" is never shown enabled when all selected lines have been evicted.
     state.selection.prune_expired(buffer);
 
+    let panel_inner_width = ui.available_width();
+
     // Controls header bar
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
-        // ASCII / Hex display toggle
-        if ui
+        // Group 1: Display mode + terminal behavior checkboxes
+        let ascii_resp = ui
             .selectable_label(state.display_mode == DisplayMode::Ascii, "ASCII")
-            .on_hover_text("以 UTF-8 文本模式显示（已启用 FontAtlas 乱码熔断保护）")
-            .clicked()
-            && state.display_mode != DisplayMode::Ascii
-        {
+            .on_hover_text("以 UTF-8 文本模式显示（已启用 FontAtlas 乱码熔断保护）");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("ascii", ascii_resp.rect);
+        }
+        if ascii_resp.clicked() && state.display_mode != DisplayMode::Ascii {
             state.display_mode = DisplayMode::Ascii;
             state.selection.clear();
         }
-        if ui
+
+        let hex_resp = ui
             .selectable_label(state.display_mode == DisplayMode::Hex, "HEX")
-            .on_hover_text("以十六进制等宽列显示原始字节")
-            .clicked()
-            && state.display_mode != DisplayMode::Hex
-        {
+            .on_hover_text("以十六进制等宽列显示原始字节");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("hex", hex_resp.rect);
+        }
+        if hex_resp.clicked() && state.display_mode != DisplayMode::Hex {
             state.display_mode = DisplayMode::Hex;
             state.selection.clear();
         }
 
         ui.separator();
 
-        if ui.checkbox(&mut state.show_timestamp, "时间戳").changed() {
+        let ts_resp = ui.checkbox(&mut state.show_timestamp, "时间戳");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("timestamp", ts_resp.rect);
+        }
+        if ts_resp.changed() {
             state.selection.clear();
         }
-        ui.checkbox(&mut state.auto_scroll, "自动滚屏");
-
-        ui.separator();
-
-        // Incremental keyword filter
-        ui.label(RichText::new("过滤").color(palette.text_muted));
-        let filter_resp = ui.add(
-            egui::TextEdit::singleline(&mut state.filter_input)
-                .desired_width(170.0)
-                .hint_text("关键字增量过滤..."),
-        );
-        if filter_resp.changed() {
-            buffer.set_filter(&state.filter_input);
-            state.selection.clear();
+        let auto_resp = ui.checkbox(&mut state.auto_scroll, "自动滚屏");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("auto_scroll", auto_resp.rect);
         }
-        if !state.filter_input.is_empty() {
-            if ui.small_button("×").on_hover_text("清除过滤条件").clicked() {
-                state.filter_input.clear();
-                buffer.set_filter("");
+        #[cfg(not(test))]
+        drop(auto_resp);
+
+        // Compute adaptive filter width that reserves room for `复制选中` + `清屏` so the
+        // 1280px Workbench left pane stays cleanly single-row without pushing action buttons down.
+        let action_reserve = 136.0;
+        let filter_chrome = if state.filter_input.is_empty() {
+            42.0
+        } else {
+            108.0
+        };
+        let remaining = ui.available_size_before_wrap().x;
+        let fits_current_row = remaining >= filter_chrome + 96.0 + action_reserve;
+        let filter_width = if fits_current_row {
+            (remaining - filter_chrome - action_reserve).clamp(96.0, 180.0)
+        } else {
+            (panel_inner_width - filter_chrome - action_reserve).clamp(96.0, 180.0)
+        };
+
+        // Group 2: Atomic incremental keyword filter (`过滤` + input + optional clear/count)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.add(
+                egui::Label::new(RichText::new("过滤").color(palette.text_muted))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            let filter_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.filter_input)
+                    .desired_width(filter_width)
+                    .hint_text("关键字过滤..."),
+            );
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("filter_input", filter_resp.rect);
+            }
+            if filter_resp.changed() {
+                buffer.set_filter(&state.filter_input);
                 state.selection.clear();
             }
-            let matched = buffer.visible_len();
-            let total = buffer.lines().len();
-            ui.label(
-                RichText::new(format!("{matched}/{total}"))
-                    .monospace()
-                    .color(palette.accent),
-            );
-        }
+            if !state.filter_input.is_empty() {
+                if ui.small_button("×").on_hover_text("清除过滤条件").clicked() {
+                    state.filter_input.clear();
+                    buffer.set_filter("");
+                    state.selection.clear();
+                }
+                let matched = buffer.visible_len();
+                let total = buffer.lines().len();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{matched}/{total}"))
+                            .monospace()
+                            .color(palette.accent),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+        });
 
-        ui.separator();
-
+        // Group 3: Atomic action buttons (`复制选中` + `清屏`) so `清屏` never orphans alone
         let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
         let has_sel = state.selection.has_selection();
-        if ui
-            .add_enabled(
-                has_sel,
-                egui::Button::new("复制选中")
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(control_radius),
-            )
-            .on_hover_text("复制选中的跨行文本 (Ctrl+C)")
-            .clicked()
-            && let Some(action) = copy_active_selection(&ctx, state, buffer)
-        {
-            actions.push(action);
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let copy_resp = ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new("复制选中")
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius),
+                )
+                .on_hover_text("复制选中的跨行文本 (Ctrl+C)");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("copy_btn", copy_resp.rect);
+            }
+            if copy_resp.clicked()
+                && let Some(action) = copy_active_selection(&ctx, state, buffer)
+            {
+                actions.push(action);
+            }
 
-        if ui
-            .add(
-                egui::Button::new("清屏")
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(control_radius),
-            )
-            .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)")
-            .clicked()
-        {
-            state.selection.clear();
-            actions.push(TerminalAction::ClearBuffer);
-        }
+            let clear_resp = ui
+                .add(
+                    egui::Button::new("清屏")
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius),
+                )
+                .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)");
+            #[cfg(test)]
+            if let Some(p) = probe {
+                p.record("clear_btn", clear_resp.rect);
+            }
+            if clear_resp.clicked() {
+                state.selection.clear();
+                actions.push(TerminalAction::ClearBuffer);
+            }
+        });
     });
 
     ui.separator();
@@ -836,5 +946,88 @@ mod tests {
         assert_eq!(buf.visible_len(), 0);
         sel.prune_expired(&buf);
         assert!(!sel.has_selection());
+    }
+
+    #[test]
+    fn test_terminal_header_responsive_layout_keeps_actions_single_row_at_1280_split() {
+        for (label, pane_width, expect_single_row) in [
+            ("split_900_left", 400.0_f32, false),
+            ("split_1280_left", 580.0_f32, true),
+            ("split_1600_left", 720.0_f32, true),
+            ("split_1920_left", 880.0_f32, true),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            let mut state = TerminalPanelState::default();
+            let mut buffer = TerminalBuffer::new(128, 64 * 1024);
+            let mut probe = TerminalLayoutProbe::default();
+            let mut panel_rect = Rect::NOTHING;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(pane_width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let resp = egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(ui.style())
+                            .fill(palette.bg_panel)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(ui, |ui| {
+                        render_terminal_panel_inner(
+                            ui,
+                            &mut state,
+                            &mut buffer,
+                            &TransportState::Disconnected,
+                            0,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                panel_rect = resp.response.rect;
+            });
+            out.textures_delta.clear();
+
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5
+                        && rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: '{name}' out of horizontal bounds: rect={rect:?}, panel={panel_rect:?}"
+                );
+            }
+            for i in 0..probe.controls.len() {
+                for j in (i + 1)..probe.controls.len() {
+                    let (na, ra) = probe.controls[i];
+                    let (nb, rb) = probe.controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            // Copy & Clear must always stay paired on the same row
+            let copy_y = probe.rect_of("copy_btn").expect("copy_btn").center().y;
+            let clear_y = probe.rect_of("clear_btn").expect("clear_btn").center().y;
+            assert!(
+                (copy_y - clear_y).abs() < 6.0,
+                "{label}: copy_btn ({copy_y}) and clear_btn ({clear_y}) split across rows!"
+            );
+
+            if expect_single_row {
+                assert_eq!(
+                    probe.row_count(),
+                    1,
+                    "{label}: expected single-row terminal header, got {} (controls={:?})",
+                    probe.row_count(),
+                    probe.controls
+                );
+            }
+        }
     }
 }

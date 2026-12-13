@@ -5,9 +5,38 @@ use std::path::PathBuf;
 
 use baudcraft_core::{DataBits, ParityMode, SerialConfig, StopBitsMode, TransportState};
 use baudcraft_transports::{LogSinkConfig, SessionStatsSnapshot};
-use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
+use egui::{CornerRadius, RichText, Stroke, Vec2};
 
 use crate::theme::{self, ThemePalette};
+
+/// Minimum inner status bar width to keep telemetry and disk-capture controls on one clean row.
+pub const STATUS_SINGLE_ROW_MIN_WIDTH: f32 = 1200.0;
+
+/// Minimum inner status bar width for single-row layout while active disk logging shows `● 录盘中`.
+pub const STATUS_SINGLE_ROW_LOGGING_MIN_WIDTH: f32 = 1240.0;
+
+/// Minimum inner status bar width for single-row layout when an error banner or log alert is active.
+pub const STATUS_SINGLE_ROW_ALERT_MIN_WIDTH: f32 = 1480.0;
+
+/// Returns `true` when the status bar has enough horizontal space to keep telemetry and
+/// disk-capture controls on a single row without pushing `开始落盘` onto an orphan second line.
+#[must_use]
+pub fn should_use_single_row_status(available_width: f32, snapshot: &StatusSnapshot<'_>) -> bool {
+    if !available_width.is_finite() {
+        return false;
+    }
+    let has_alert = matches!(snapshot.transport_state, TransportState::Error(_))
+        || snapshot.log_dropped > 0
+        || snapshot.log_errors > 0;
+    let threshold = if has_alert {
+        STATUS_SINGLE_ROW_ALERT_MIN_WIDTH
+    } else if snapshot.is_logging {
+        STATUS_SINGLE_ROW_LOGGING_MIN_WIDTH
+    } else {
+        STATUS_SINGLE_ROW_MIN_WIDTH
+    };
+    available_width >= threshold
+}
 
 /// Disk capture file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -203,12 +232,425 @@ fn format_framing_tag(config: &SerialConfig) -> String {
     format!("{data}{parity}{stop}")
 }
 
+fn nowrap_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct StatusBarLayoutProbe {
+    controls: Vec<(&'static str, egui::Rect)>,
+    used_single_row: bool,
+}
+
+#[cfg(test)]
+impl StatusBarLayoutProbe {
+    fn record(&mut self, name: &'static str, rect: egui::Rect) {
+        self.controls.push((name, rect));
+    }
+
+    fn rect_of(&self, target: &str) -> Option<egui::Rect> {
+        self.controls
+            .iter()
+            .find(|(name, _)| *name == target)
+            .map(|(_, rect)| *rect)
+    }
+
+    fn row_count(&self) -> usize {
+        let mut row_centers: Vec<f32> = Vec::new();
+        for (_, rect) in &self.controls {
+            let cy = rect.center().y;
+            if !row_centers
+                .iter()
+                .any(|&existing| (existing - cy).abs() < 8.0)
+            {
+                row_centers.push(cy);
+            }
+        }
+        row_centers.len()
+    }
+}
+
 /// Renders the bottom status bar and collects any emitted [`StatusBarAction`]s.
 pub fn render_status_bar(
     ui: &mut egui::Ui,
     state: &mut StatusBarState,
     snapshot: &StatusSnapshot<'_>,
     palette: &ThemePalette,
+) -> Vec<StatusBarAction> {
+    render_status_bar_inner(
+        ui,
+        state,
+        snapshot,
+        palette,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn render_telemetry_section(
+    ui: &mut egui::Ui,
+    snapshot: &StatusSnapshot<'_>,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<StatusBarAction>,
+    #[cfg(test)] probe: &mut Option<&mut StatusBarLayoutProbe>,
+) {
+    // 1. Transport state badge (covers Empty, Disconnected, Connecting, Connected, Error)
+    match snapshot.transport_state {
+        TransportState::Connected => {
+            let resp = nowrap_label(
+                ui,
+                RichText::new(format!(
+                    "● 已连接 · {} · {} {}",
+                    snapshot.config.port_name,
+                    snapshot.config.baud_rate,
+                    format_framing_tag(snapshot.config)
+                ))
+                .strong()
+                .color(palette.rx_green),
+            );
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("status_badge", resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(resp);
+        }
+        TransportState::Connecting => {
+            let resp = nowrap_label(
+                ui,
+                RichText::new(format!("◐ 连接中 ({})...", snapshot.config.port_name))
+                    .strong()
+                    .color(palette.tx_amber),
+            );
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("status_badge", resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(resp);
+        }
+        TransportState::Error(err) => {
+            let err_str = err.to_string();
+            let badge_resp = nowrap_label(
+                ui,
+                RichText::new("✖ 连接异常")
+                    .strong()
+                    .color(palette.alert_red),
+            )
+            .on_hover_text(&err_str);
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("status_badge", badge_resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(badge_resp);
+
+            ui.add(
+                egui::Label::new(RichText::new(&err_str).color(palette.alert_red))
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+            )
+            .on_hover_text(&err_str);
+
+            let reconnect_btn =
+                egui::Button::new(RichText::new("一键重连").strong().color(palette.accent_fg))
+                    .fill(palette.alert_red)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(control_radius);
+            let reconnect_resp = ui
+                .add(reconnect_btn)
+                .on_hover_text("重新扫描串口并按 VID:PID / 序列号自动匹配重连");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("reconnect_btn", reconnect_resp.rect);
+            }
+            if reconnect_resp.clicked() {
+                actions.push(StatusBarAction::Reconnect);
+            }
+        }
+        TransportState::Disconnected => {
+            let resp = if snapshot.available_port_count == 0 {
+                nowrap_label(ui, RichText::new("○ 无可用串口").color(palette.text_muted))
+                    .on_hover_text("未检测到可用串口，插入 USB 转串口设备后请点击顶部「刷新」")
+            } else {
+                nowrap_label(
+                    ui,
+                    RichText::new(format!("○ 未连接 ({}端口)", snapshot.available_port_count))
+                        .color(palette.text_muted),
+                )
+                .on_hover_text(format!(
+                    "已发现 {} 个可用串口，请在顶部选择端口并点击「打开串口」",
+                    snapshot.available_port_count
+                ))
+            };
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("status_badge", resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(resp);
+        }
+    }
+
+    ui.separator();
+
+    // 2. Real-time RX/TX throughput & total bytes
+    let rx_resp = nowrap_label(
+        ui,
+        RichText::new(format!(
+            "RX: {} ({})",
+            format_rate_bps(snapshot.stats.rx_bps),
+            format_byte_count(snapshot.stats.rx_bytes)
+        ))
+        .monospace()
+        .color(palette.rx_green),
+    );
+    let tx_resp = nowrap_label(
+        ui,
+        RichText::new(format!(
+            "TX: {} ({})",
+            format_rate_bps(snapshot.stats.tx_bps),
+            format_byte_count(snapshot.stats.tx_bytes)
+        ))
+        .monospace()
+        .color(palette.tx_amber),
+    );
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("rx_rate", rx_resp.rect);
+        p.record("tx_rate", tx_resp.rect);
+    }
+    #[cfg(not(test))]
+    {
+        drop(rx_resp);
+        drop(tx_resp);
+    }
+
+    ui.separator();
+
+    // 3. Explicit backpressure drop counters (highlighted when > 0)
+    let rx_drop_color = if snapshot.stats.rx_dropped > 0 {
+        palette.alert_red
+    } else {
+        palette.text_muted
+    };
+    let tx_drop_color = if snapshot.stats.tx_dropped > 0 {
+        palette.tx_amber
+    } else {
+        palette.text_muted
+    };
+    let rx_drop_resp = nowrap_label(
+        ui,
+        RichText::new(format!("RX丢包: {}", snapshot.stats.rx_dropped))
+            .monospace()
+            .color(rx_drop_color),
+    )
+    .on_hover_text("UI 接收显示通道背压丢弃帧数（不影响 Reader 侧落盘抓包）");
+    let tx_drop_resp = nowrap_label(
+        ui,
+        RichText::new(format!("TX丢包: {}", snapshot.stats.tx_dropped))
+            .monospace()
+            .color(tx_drop_color),
+    )
+    .on_hover_text("发送队列满载背压丢弃帧数");
+
+    let decode_err_color = if snapshot.stats.decode_errors > 0 {
+        palette.tx_amber
+    } else {
+        palette.text_muted
+    };
+    let waveform_drop_color = if snapshot.stats.waveform_dropped > 0 {
+        palette.alert_red
+    } else {
+        palette.text_muted
+    };
+    let decode_err_resp = nowrap_label(
+        ui,
+        RichText::new(format!("解码错: {}", snapshot.stats.decode_errors))
+            .monospace()
+            .color(decode_err_color),
+    )
+    .on_hover_text("协议解码器解析失败、超限或异常帧计数");
+    let wave_drop_resp = nowrap_label(
+        ui,
+        RichText::new(format!("波形丢帧: {}", snapshot.stats.waveform_dropped))
+            .monospace()
+            .color(waveform_drop_color),
+    )
+    .on_hover_text("波形 UI 消费通道满载背压丢弃帧数");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("rx_drop", rx_drop_resp.rect);
+        p.record("tx_drop", tx_drop_resp.rect);
+        p.record("decode_err", decode_err_resp.rect);
+        p.record("wave_drop", wave_drop_resp.rect);
+    }
+    #[cfg(not(test))]
+    {
+        drop(rx_drop_resp);
+        drop(tx_drop_resp);
+        drop(decode_err_resp);
+        drop(wave_drop_resp);
+    }
+
+    if snapshot.log_dropped > 0 || snapshot.log_errors > 0 {
+        let log_alert_resp = nowrap_label(
+            ui,
+            RichText::new(format!(
+                "落盘异常: drop={} err={}",
+                snapshot.log_dropped, snapshot.log_errors
+            ))
+            .monospace()
+            .color(palette.alert_red),
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("log_alert", log_alert_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(log_alert_resp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_capture_section(
+    ui: &mut egui::Ui,
+    state: &mut StatusBarState,
+    snapshot: &StatusSnapshot<'_>,
+    control_radius: CornerRadius,
+    path_max_width: f32,
+    palette: &ThemePalette,
+    actions: &mut Vec<StatusBarAction>,
+    #[cfg(test)] probe: &mut Option<&mut StatusBarLayoutProbe>,
+) {
+    let label_resp = nowrap_label(ui, RichText::new("落盘抓包").color(palette.text_muted));
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("log_label", label_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(label_resp);
+
+    let mut selected_fmt = state.log_format;
+    let fmt_width = 82.0;
+    let fmt_resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(fmt_width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(fmt_width);
+                ui.add_enabled_ui(!snapshot.is_logging, |ui| {
+                    egui::ComboBox::from_id_salt("status_log_format")
+                        .selected_text(selected_fmt.label())
+                        .width(fmt_width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut selected_fmt,
+                                DiskLogFormat::RawBinary,
+                                DiskLogFormat::RawBinary.label(),
+                            );
+                            ui.selectable_value(
+                                &mut selected_fmt,
+                                DiskLogFormat::TextLog,
+                                DiskLogFormat::TextLog.label(),
+                            );
+                        })
+                        .response
+                })
+                .inner
+            },
+        )
+        .inner;
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("log_format", fmt_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(fmt_resp);
+    if selected_fmt != state.log_format {
+        state.set_log_format(selected_fmt);
+    }
+
+    // Reserve guaranteed horizontal budget for the action button (+ recording indicator)
+    // so `开始落盘` / `停止落盘` never gets pushed onto an orphan line.
+    let btn_reserve = if snapshot.is_logging { 156.0 } else { 94.0 };
+    let remaining = ui.available_size_before_wrap().x;
+    let path_width = (remaining - btn_reserve).clamp(120.0, path_max_width);
+
+    let path_resp = ui.add_enabled(
+        !snapshot.is_logging,
+        egui::TextEdit::singleline(&mut state.log_path_input)
+            .desired_width(path_width)
+            .hint_text("抓包文件保存路径..."),
+    );
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("log_path", path_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(path_resp);
+
+    if snapshot.is_logging {
+        let stop_btn =
+            egui::Button::new(RichText::new("停止落盘").strong().color(palette.alert_red))
+                .fill(palette.error_surface_bg())
+                .stroke(Stroke::new(1.0, palette.alert_red))
+                .corner_radius(control_radius);
+        let stop_resp = ui
+            .add(stop_btn)
+            .on_hover_text("立即冲刷缓冲区并关闭抓包文件");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("log_action_btn", stop_resp.rect);
+        }
+        if stop_resp.clicked() {
+            actions.push(StatusBarAction::StopLogging);
+        }
+        let rec_resp = nowrap_label(ui, RichText::new("● 录盘中").color(palette.rx_green));
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("log_active_badge", rec_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(rec_resp);
+    } else {
+        let path_non_empty = !state.log_path_input.trim().is_empty();
+        let is_connected = matches!(snapshot.transport_state, TransportState::Connected);
+        let can_start = is_connected && snapshot.has_session && path_non_empty;
+        let start_resp = ui
+            .add_enabled(
+                can_start,
+                egui::Button::new("开始落盘")
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
+            .on_disabled_hover_text(if !is_connected || !snapshot.has_session {
+                "请先连接串口后再开启高速落盘抓包"
+            } else {
+                "请先填写有效的抓包文件路径"
+            });
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("log_action_btn", start_resp.rect);
+        }
+        if start_resp.clicked() {
+            actions.push(StatusBarAction::StartLogging {
+                path: PathBuf::from(state.log_path_input.trim()),
+                format: state.log_format,
+            });
+        }
+    }
+}
+
+fn render_status_bar_inner(
+    ui: &mut egui::Ui,
+    state: &mut StatusBarState,
+    snapshot: &StatusSnapshot<'_>,
+    palette: &ThemePalette,
+    #[cfg(test)] mut probe: Option<&mut StatusBarLayoutProbe>,
 ) -> Vec<StatusBarAction> {
     let mut actions = Vec::new();
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
@@ -243,7 +685,8 @@ pub fn render_status_bar(
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
+                    nowrap_label(
+                        ui,
                         RichText::new(format!("[{prefix}]"))
                             .strong()
                             .color(text_color),
@@ -262,223 +705,76 @@ pub fn render_status_bar(
         ui.add_space(4.0);
     }
 
-    // Main telemetry & disk capture row
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
+    let total_width = ui.available_width();
+    let single_row = should_use_single_row_status(total_width, snapshot);
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.used_single_row = single_row;
+    }
 
-        // 1. Transport state badge (covers Empty, Disconnected, Connecting, Connected, Error)
-        match snapshot.transport_state {
-            TransportState::Connected => {
-                ui.label(
-                    RichText::new(format!(
-                        "● 已连接 · {} · {} {}",
-                        snapshot.config.port_name,
-                        snapshot.config.baud_rate,
-                        format_framing_tag(snapshot.config)
-                    ))
-                    .strong()
-                    .color(palette.rx_green),
-                );
-            }
-            TransportState::Connecting => {
-                ui.label(
-                    RichText::new(format!("◐ 连接中 ({})...", snapshot.config.port_name))
-                        .strong()
-                        .color(palette.tx_amber),
-                );
-            }
-            TransportState::Error(err) => {
-                ui.label(
-                    RichText::new("✖ 连接异常")
-                        .strong()
-                        .color(palette.alert_red),
-                );
-                ui.label(RichText::new(err.to_string()).color(palette.alert_red));
-                let reconnect_btn =
-                    egui::Button::new(RichText::new("一键重连").strong().color(Color32::WHITE))
-                        .fill(palette.alert_red)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(control_radius);
-                if ui
-                    .add(reconnect_btn)
-                    .on_hover_text("重新扫描串口并按 VID:PID / 序列号自动匹配重连")
-                    .clicked()
-                {
-                    actions.push(StatusBarAction::Reconnect);
-                }
-            }
-            TransportState::Disconnected => {
-                if snapshot.available_port_count == 0 {
-                    ui.label(
-                        RichText::new("○ 无可用串口（插入设备后请刷新）").color(palette.text_muted),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!(
-                            "○ 未连接（发现 {} 个端口）",
-                            snapshot.available_port_count
-                        ))
-                        .color(palette.text_muted),
-                    );
-                }
-            }
-        }
+    if single_row {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
 
-        ui.separator();
-
-        // 2. Real-time RX/TX throughput & total bytes
-        ui.label(
-            RichText::new(format!(
-                "RX: {} ({})",
-                format_rate_bps(snapshot.stats.rx_bps),
-                format_byte_count(snapshot.stats.rx_bytes)
-            ))
-            .monospace()
-            .color(palette.rx_green),
-        );
-        ui.label(
-            RichText::new(format!(
-                "TX: {} ({})",
-                format_rate_bps(snapshot.stats.tx_bps),
-                format_byte_count(snapshot.stats.tx_bytes)
-            ))
-            .monospace()
-            .color(palette.tx_amber),
-        );
-
-        ui.separator();
-
-        // 3. Explicit backpressure drop counters (highlighted when > 0)
-        let rx_drop_color = if snapshot.stats.rx_dropped > 0 {
-            palette.alert_red
-        } else {
-            palette.text_muted
-        };
-        let tx_drop_color = if snapshot.stats.tx_dropped > 0 {
-            palette.tx_amber
-        } else {
-            palette.text_muted
-        };
-        ui.label(
-            RichText::new(format!("RX丢包: {}", snapshot.stats.rx_dropped))
-                .monospace()
-                .color(rx_drop_color),
-        )
-        .on_hover_text("UI 接收显示通道背压丢弃帧数（不影响 Reader 侧落盘抓包）");
-        ui.label(
-            RichText::new(format!("TX丢包: {}", snapshot.stats.tx_dropped))
-                .monospace()
-                .color(tx_drop_color),
-        )
-        .on_hover_text("发送队列满载背压丢弃帧数");
-
-        let decode_err_color = if snapshot.stats.decode_errors > 0 {
-            palette.tx_amber
-        } else {
-            palette.text_muted
-        };
-        let waveform_drop_color = if snapshot.stats.waveform_dropped > 0 {
-            palette.alert_red
-        } else {
-            palette.text_muted
-        };
-        ui.label(
-            RichText::new(format!("解码错: {}", snapshot.stats.decode_errors))
-                .monospace()
-                .color(decode_err_color),
-        )
-        .on_hover_text("协议解码器解析失败、超限或异常帧计数");
-        ui.label(
-            RichText::new(format!("波形丢帧: {}", snapshot.stats.waveform_dropped))
-                .monospace()
-                .color(waveform_drop_color),
-        )
-        .on_hover_text("波形 UI 消费通道满载背压丢弃帧数");
-
-        if snapshot.log_dropped > 0 || snapshot.log_errors > 0 {
-            ui.label(
-                RichText::new(format!(
-                    "落盘异常: drop={} err={}",
-                    snapshot.log_dropped, snapshot.log_errors
-                ))
-                .monospace()
-                .color(palette.alert_red),
+            render_telemetry_section(
+                ui,
+                snapshot,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
             );
-        }
-
-        ui.separator();
-
-        // 4. Direct-to-disk capture controls (.bin / .log)
-        ui.label(RichText::new("落盘抓包").color(palette.text_muted));
-        let mut selected_fmt = state.log_format;
-        ui.add_enabled_ui(!snapshot.is_logging, |ui| {
-            egui::ComboBox::from_id_salt("status_log_format")
-                .selected_text(selected_fmt.label())
-                .width(84.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut selected_fmt,
-                        DiskLogFormat::RawBinary,
-                        DiskLogFormat::RawBinary.label(),
-                    );
-                    ui.selectable_value(
-                        &mut selected_fmt,
-                        DiskLogFormat::TextLog,
-                        DiskLogFormat::TextLog.label(),
-                    );
-                });
+            ui.separator();
+            render_capture_section(
+                ui,
+                state,
+                snapshot,
+                control_radius,
+                220.0,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
         });
-        if selected_fmt != state.log_format {
-            state.set_log_format(selected_fmt);
-        }
+    } else {
+        // Semantic two-row status layout for compact windows (< 1200px) or alert states:
+        // Row 1: Transport badge + live RX/TX throughput + drop/error counters.
+        // Row 2: Atomic disk-capture strip (`落盘抓包` + format + adaptive path + action button).
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
 
-        ui.add_enabled(
-            !snapshot.is_logging,
-            egui::TextEdit::singleline(&mut state.log_path_input)
-                .desired_width(210.0)
-                .hint_text("抓包文件保存路径..."),
-        );
+            render_telemetry_section(
+                ui,
+                snapshot,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+        });
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
 
-        if snapshot.is_logging {
-            let stop_btn =
-                egui::Button::new(RichText::new("停止落盘").strong().color(palette.alert_red))
-                    .fill(palette.error_surface_bg())
-                    .stroke(Stroke::new(1.0, palette.alert_red))
-                    .corner_radius(control_radius);
-            if ui
-                .add(stop_btn)
-                .on_hover_text("立即冲刷缓冲区并关闭抓包文件")
-                .clicked()
-            {
-                actions.push(StatusBarAction::StopLogging);
-            }
-            ui.label(RichText::new("● 录盘中").color(palette.rx_green));
-        } else {
-            let path_non_empty = !state.log_path_input.trim().is_empty();
-            let is_connected = matches!(snapshot.transport_state, TransportState::Connected);
-            let can_start = is_connected && snapshot.has_session && path_non_empty;
-            if ui
-                .add_enabled(
-                    can_start,
-                    egui::Button::new("开始落盘")
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(control_radius),
-                )
-                .on_disabled_hover_text(if !is_connected || !snapshot.has_session {
-                    "请先连接串口后再开启高速落盘抓包"
-                } else {
-                    "请先填写有效的抓包文件路径"
-                })
-                .clicked()
-            {
-                actions.push(StatusBarAction::StartLogging {
-                    path: PathBuf::from(state.log_path_input.trim()),
-                    format: state.log_format,
-                });
-            }
-        }
-    });
+            render_capture_section(
+                ui,
+                state,
+                snapshot,
+                control_radius,
+                320.0,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+        });
+    }
 
     actions
 }
@@ -565,6 +861,184 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn test_status_bar_responsive_layout_never_orphans_log_button_across_window_sizes() {
+        let scenarios = [
+            (
+                "narrow_900_disconnected_empty",
+                900.0_f32,
+                TransportState::Disconnected,
+                0usize,
+                false,
+                2usize,
+            ),
+            (
+                "narrow_900_connected",
+                900.0_f32,
+                TransportState::Connected,
+                1usize,
+                false,
+                2usize,
+            ),
+            (
+                "narrow_900_connected_logging",
+                900.0_f32,
+                TransportState::Connected,
+                1usize,
+                true,
+                2usize,
+            ),
+            (
+                "default_1280_disconnected_empty",
+                1280.0_f32,
+                TransportState::Disconnected,
+                0usize,
+                false,
+                1usize,
+            ),
+            (
+                "default_1280_connected",
+                1280.0_f32,
+                TransportState::Connected,
+                1usize,
+                false,
+                1usize,
+            ),
+            (
+                "default_1280_connected_logging",
+                1280.0_f32,
+                TransportState::Connected,
+                1usize,
+                true,
+                1usize,
+            ),
+            (
+                "wide_1600_connected_logging",
+                1600.0_f32,
+                TransportState::Connected,
+                2usize,
+                true,
+                1usize,
+            ),
+            (
+                "fullscreen_1920_connected",
+                1920.0_f32,
+                TransportState::Connected,
+                2usize,
+                false,
+                1usize,
+            ),
+            (
+                "default_1280_error_reconnect",
+                1280.0_f32,
+                TransportState::Error(baudcraft_core::TransportError::PortNotFound),
+                0usize,
+                false,
+                2usize,
+            ),
+        ];
+
+        for (label, width, transport_state, port_count, is_logging, expected_rows) in scenarios {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            let mut state = StatusBarState::default();
+            let config = SerialConfig {
+                port_name: "COM5".to_string(),
+                ..SerialConfig::default()
+            };
+            let snapshot = StatusSnapshot {
+                transport_state: &transport_state,
+                config: &config,
+                available_port_count: port_count,
+                stats: SessionStatsSnapshot {
+                    rx_bytes: 12_345,
+                    tx_bytes: 678,
+                    rx_bps: 4096.0,
+                    tx_bps: 128.0,
+                    rx_dropped: 0,
+                    tx_dropped: 0,
+                    waveform_dropped: 3,
+                    decode_errors: 7,
+                },
+                log_dropped: 0,
+                log_errors: 0,
+                is_logging,
+                has_session: matches!(transport_state, TransportState::Connected),
+            };
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut probe = StatusBarLayoutProbe::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let resp = egui::Panel::bottom("test_status_responsive")
+                    .frame(
+                        egui::Frame::side_top_panel(ui.style())
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .inner_margin(egui::Margin::symmetric(12, 7)),
+                    )
+                    .show(ui, |ui| {
+                        render_status_bar_inner(
+                            ui,
+                            &mut state,
+                            &snapshot,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                panel_rect = resp.response.rect;
+            });
+            out.textures_delta.clear();
+
+            // Bounds and zero overlap checks
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5
+                        && rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: control '{name}' out of horizontal bounds: rect={rect:?}, panel={panel_rect:?}"
+                );
+            }
+            for i in 0..probe.controls.len() {
+                for j in (i + 1)..probe.controls.len() {
+                    let (na, ra) = probe.controls[i];
+                    let (nb, rb) = probe.controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            // Capture atomic group invariant: `开始落盘`/`停止落盘` must NEVER orphan onto another line
+            let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
+            let path_y = probe.rect_of("log_path").expect("log_path").center().y;
+            let btn_y = probe
+                .rect_of("log_action_btn")
+                .expect("log_action_btn")
+                .center()
+                .y;
+            assert!(
+                (btn_y - path_y).abs() < 6.0 && (path_y - fmt_y).abs() < 6.0,
+                "{label}: disk capture controls split across rows! fmt_y={fmt_y}, path_y={path_y}, btn_y={btn_y}"
+            );
+
+            assert_eq!(
+                probe.row_count(),
+                expected_rows,
+                "{label}: expected {expected_rows} status bar row(s), got {} (used_single_row={}, controls={:?})",
+                probe.row_count(),
+                probe.used_single_row,
+                probe.controls
+            );
         }
     }
 }

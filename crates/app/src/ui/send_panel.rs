@@ -11,6 +11,16 @@ pub const MAX_SEND_HISTORY: usize = 50;
 /// Maximum permitted periodic transmission interval in milliseconds (`24 hours` = `86_400_000 ms`).
 pub const MAX_PERIODIC_INTERVAL_MS: u64 =
     baudcraft_transports::MAX_PERIODIC_TX_INTERVAL.as_millis() as u64;
+/// Minimum remaining horizontal width required to right-align the byte-count badge on Row 1
+/// without overlapping the preceding send-history dropdown.
+pub const BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH: f32 = 56.0;
+
+/// Returns `true` when `available_width` on Row 1 is wide enough to right-align the byte count
+/// label safely without overlapping `send_history_combo`.
+#[must_use]
+pub fn should_right_align_byte_count(available_width: f32) -> bool {
+    available_width.is_finite() && available_width >= BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH
+}
 
 /// Transmit encoding mode for the send input box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,6 +164,15 @@ pub fn record_history(history: &mut Vec<String>, entry: &str, max_entries: usize
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct SendPanelLayoutProbe {
+    row1_controls: Vec<(&'static str, egui::Rect)>,
+    row3_controls: Vec<(&'static str, egui::Rect)>,
+    input_frame_rect: Option<egui::Rect>,
+    byte_count_right_aligned: bool,
+}
+
 /// Renders the IME-safe send panel and collects any emitted [`SendAction`]s.
 pub fn render_send_panel(
     ui: &mut egui::Ui,
@@ -162,9 +181,29 @@ pub fn render_send_panel(
     is_periodic_running: bool,
     palette: &ThemePalette,
 ) -> Vec<SendAction> {
+    render_send_panel_inner(
+        ui,
+        state,
+        transport_state,
+        is_periodic_running,
+        palette,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn render_send_panel_inner(
+    ui: &mut egui::Ui,
+    state: &mut SendPanelState,
+    transport_state: &TransportState,
+    is_periodic_running: bool,
+    palette: &ThemePalette,
+    #[cfg(test)] mut probe: Option<&mut SendPanelLayoutProbe>,
+) -> Vec<SendAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
+    let panel_width = ui.available_width();
 
     // Pure read-only validation of current input & periodic interval
     let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
@@ -180,75 +219,159 @@ pub fn render_send_panel(
 
     // Row 1: Encoding mode, line ending, send history dropdown (locked while periodic TX runs)
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
-        ui.label(RichText::new("发送格式").color(palette.text_muted));
+        ui.add(
+            egui::Label::new(RichText::new("发送格式").color(palette.text_muted))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
         ui.add_enabled_ui(editor_editable, |ui| {
-            ui.selectable_value(&mut state.mode, SendMode::Ascii, "ASCII")
+            let ascii_resp = ui
+                .selectable_value(&mut state.mode, SendMode::Ascii, "ASCII")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-            ui.selectable_value(&mut state.mode, SendMode::Hex, "HEX")
+            let hex_resp = ui
+                .selectable_value(&mut state.mode, SendMode::Hex, "HEX")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.row1_controls.push(("ascii", ascii_resp.rect));
+                p.row1_controls.push(("hex", hex_resp.rect));
+            }
+            #[cfg(not(test))]
+            {
+                drop(ascii_resp);
+                drop(hex_resp);
+            }
         });
 
         ui.separator();
 
-        ui.label(RichText::new("尾缀").color(palette.text_muted));
-        ui.add_enabled_ui(editor_editable, |ui| {
-            egui::ComboBox::from_id_salt("send_line_ending_combo")
-                .selected_text(state.line_ending.label())
-                .width(104.0)
-                .show_ui(ui, |ui| {
-                    for ending in [
-                        LineEnding::None,
-                        LineEnding::CrLf,
-                        LineEnding::Lf,
-                        LineEnding::Cr,
-                    ] {
-                        ui.selectable_value(&mut state.line_ending, ending, ending.label());
-                    }
-                })
-                .response
-                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-        });
+        ui.add(
+            egui::Label::new(RichText::new("尾缀").color(palette.text_muted))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        let ending_width = 98.0;
+        let ending_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(ending_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(ending_width);
+                    ui.add_enabled_ui(editor_editable, |ui| {
+                        egui::ComboBox::from_id_salt("send_line_ending_combo")
+                            .selected_text(state.line_ending.label())
+                            .width(ending_width)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for ending in [
+                                    LineEnding::None,
+                                    LineEnding::CrLf,
+                                    LineEnding::Lf,
+                                    LineEnding::Cr,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.line_ending,
+                                        ending,
+                                        ending.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_disabled_hover_text(PERIODIC_LOCK_HINT)
+                    })
+                    .inner
+                },
+            )
+            .inner;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.row1_controls.push(("line_ending", ending_resp.rect));
+        }
+        #[cfg(not(test))]
+        drop(ending_resp);
 
         ui.separator();
 
-        ui.add_enabled_ui(editor_editable, |ui| {
-            egui::ComboBox::from_id_salt("send_history_combo")
-                .selected_text(format!("发送历史 ({})", state.history.len()))
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    if state.history.is_empty() {
-                        ui.label(RichText::new("暂无发送历史").color(palette.text_muted));
-                    } else {
-                        let mut picked: Option<String> = None;
-                        for item in &state.history {
-                            let preview = truncate_preview(item, 42);
-                            if ui.selectable_label(false, preview).clicked() {
-                                picked = Some(item.clone());
-                            }
-                        }
-                        if let Some(selected) = picked {
-                            state.input = selected;
-                        }
-                    }
-                })
-                .response
-                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-        });
+        let history_width = 124.0;
+        let history_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(history_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(history_width);
+                    ui.add_enabled_ui(editor_editable, |ui| {
+                        egui::ComboBox::from_id_salt("send_history_combo")
+                            .selected_text(format!("发送历史 ({})", state.history.len()))
+                            .width(history_width)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                if state.history.is_empty() {
+                                    ui.label(
+                                        RichText::new("暂无发送历史").color(palette.text_muted),
+                                    );
+                                } else {
+                                    let mut picked: Option<String> = None;
+                                    for item in &state.history {
+                                        let preview = truncate_preview(item, 42);
+                                        if ui.selectable_label(false, preview).clicked() {
+                                            picked = Some(item.clone());
+                                        }
+                                    }
+                                    if let Some(selected) = picked {
+                                        state.input = selected;
+                                    }
+                                }
+                            })
+                            .response
+                            .on_disabled_hover_text(PERIODIC_LOCK_HINT)
+                    })
+                    .inner
+                },
+            )
+            .inner;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.row1_controls.push(("history", history_resp.rect));
+        }
+        #[cfg(not(test))]
+        drop(history_resp);
 
         if let Ok(ref payload) = payload_res {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} 字节", payload.len()))
-                        .monospace()
-                        .color(palette.text_muted),
-                );
-            });
+            let byte_text = format!("{} 字节", payload.len());
+            let digits = payload.len().to_string().len() as f32;
+            let required_right_width = BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH.max(digits * 8.0 + 36.0);
+            let remaining_x = ui.available_size_before_wrap().x;
+            let right_align =
+                should_right_align_byte_count(remaining_x) && remaining_x >= required_right_width;
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.byte_count_right_aligned = right_align;
+            }
+            let byte_widget = egui::Label::new(
+                RichText::new(byte_text)
+                    .monospace()
+                    .color(palette.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend);
+            let byte_resp = if right_align {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(byte_widget)
+                })
+                .inner
+            } else {
+                ui.add(byte_widget)
+            };
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.row1_controls.push(("byte_count", byte_resp.rect));
+            }
+            #[cfg(not(test))]
+            drop(byte_resp);
         }
     });
 
-    ui.add_space(theme::GRID_UNIT * 0.5);
+    ui.add_space(4.0);
 
     // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`;
     // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
@@ -264,29 +387,53 @@ pub fn render_send_panel(
         SendMode::Hex => "输入十六进制字节，例如: AA 55 01 0D 0A（仅允许 0-9 / A-F 与空格）...",
     };
 
-    egui::Frame::new()
+    // Precisely reserve vertical budget for frame chrome + Row 3 actions + any active hint/error
+    // rows so Row 3 (`发送 / 定时周期 / 启动定时`) is 100% visible with zero bottom clipping.
+    let frame_v_chrome = 14.0; // inner_margin top (6) + bottom (6) + stroke (2)
+    let mut footer_reserve = frame_v_chrome + 48.0; // spacing + Row 3 (28..30px) + breathing room
+    if panel_width < 360.0 {
+        footer_reserve += 32.0; // Row 3 wraps onto 2 rows in ultra-narrow panes
+    }
+    if is_periodic_running {
+        footer_reserve += 22.0;
+    }
+    if hex_error.is_some() {
+        footer_reserve += 22.0;
+    }
+    if !is_periodic_running && interval_res.is_err() {
+        footer_reserve += 22.0;
+    }
+    let max_height = (ui.available_height() - footer_reserve).clamp(32.0, 180.0);
+
+    let input_frame_resp = egui::Frame::new()
         .fill(palette.input_bg())
         .stroke(input_stroke)
         .corner_radius(control_radius)
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            let desired_height = (ui.available_height() - 56.0).clamp(48.0, 180.0);
             egui::ScrollArea::vertical()
                 .id_salt("send_input_scroll")
-                .max_height(desired_height)
+                .max_height(max_height)
+                .min_scrolled_height(max_height.min(32.0))
                 .show(ui, |ui| {
                     ui.add_enabled(
                         editor_editable,
                         egui::TextEdit::multiline(&mut state.input)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
-                            .desired_rows(3)
+                            .desired_rows(2)
                             .frame(egui::Frame::NONE)
                             .hint_text(hint),
                     )
                     .on_disabled_hover_text(PERIODIC_LOCK_HINT);
                 });
         });
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.input_frame_rect = Some(input_frame_resp.response.rect);
+    }
+    #[cfg(not(test))]
+    drop(input_frame_resp);
 
     if is_periodic_running {
         ui.add_space(2.0);
@@ -299,14 +446,15 @@ pub fn render_send_panel(
         ui.label(RichText::new(err).color(palette.alert_red));
     }
 
-    ui.add_space(theme::GRID_UNIT * 0.5);
+    ui.add_space(4.0);
 
     // Row 3: Send button + Periodic TX interval & Start/Stop control
     let payload_ready = payload_res.as_ref().ok().filter(|p| !p.is_empty());
     let can_send_once = is_connected && payload_ready.is_some();
 
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.5);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
 
         let send_btn = egui::Button::new(RichText::new("发送").strong().color(if can_send_once {
             palette.accent_fg
@@ -333,10 +481,14 @@ pub fn render_send_panel(
             "发送内容为空（可输入文本或选择非空尾缀）"
         };
 
-        if ui
+        let send_resp = ui
             .add_enabled(can_send_once, send_btn)
-            .on_disabled_hover_text(disabled_reason)
-            .clicked()
+            .on_disabled_hover_text(disabled_reason);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.row3_controls.push(("send_btn", send_resp.rect));
+        }
+        if send_resp.clicked()
             && let Some(payload) = payload_ready
         {
             actions.push(SendAction::SendOnce {
@@ -348,13 +500,16 @@ pub fn render_send_panel(
         ui.separator();
 
         // Periodic TX controls
-        ui.label(RichText::new("定时周期 (ms)").color(palette.text_muted));
+        ui.add(
+            egui::Label::new(RichText::new("定时周期 (ms)").color(palette.text_muted))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
         let interval_stroke = if interval_res.is_err() {
             Stroke::new(1.5, palette.alert_red)
         } else {
             Stroke::new(1.0, palette.border)
         };
-        let interval_resp = egui::Frame::new()
+        let interval_frame_resp = egui::Frame::new()
             .fill(palette.input_bg())
             .stroke(interval_stroke)
             .corner_radius(control_radius)
@@ -363,14 +518,18 @@ pub fn render_send_panel(
                 ui.add_enabled(
                     !is_periodic_running,
                     egui::TextEdit::singleline(&mut state.periodic_interval_input)
-                        .desired_width(72.0)
+                        .desired_width(68.0)
                         .frame(egui::Frame::NONE)
                         .hint_text("ms >= 1"),
                 )
-            })
-            .inner;
+            });
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.row3_controls
+                .push(("interval_input", interval_frame_resp.response.rect));
+        }
         if let Err(ref err) = interval_res {
-            interval_resp.on_hover_text(err);
+            interval_frame_resp.inner.on_hover_text(err);
         }
 
         if is_periodic_running {
@@ -379,14 +538,20 @@ pub fn render_send_panel(
                     .fill(palette.error_surface_bg())
                     .stroke(Stroke::new(1.0, palette.alert_red))
                     .corner_radius(control_radius);
-            if ui
+            let stop_resp = ui
                 .add(stop_btn)
-                .on_hover_text("立即停止定时发送并推进代际丢弃队列残留帧")
-                .clicked()
-            {
+                .on_hover_text("立即停止定时发送并推进代际丢弃队列残留帧");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.row3_controls.push(("periodic_btn", stop_resp.rect));
+            }
+            if stop_resp.clicked() {
                 actions.push(SendAction::StopPeriodic);
             }
-            ui.label(RichText::new("定时发送运行中").color(palette.tx_amber));
+            ui.add(
+                egui::Label::new(RichText::new("定时发送运行中").color(palette.tx_amber))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         } else {
             let can_start_periodic = can_send_once && interval_res.is_ok();
             let periodic_disabled_reason = if !is_connected {
@@ -402,7 +567,7 @@ pub fn render_send_panel(
                     .map_or("请检查定时周期", String::as_str)
             };
 
-            if ui
+            let start_resp = ui
                 .add_enabled(
                     can_start_periodic,
                     egui::Button::new("启动定时")
@@ -410,8 +575,12 @@ pub fn render_send_panel(
                         .stroke(Stroke::new(1.0, palette.border))
                         .corner_radius(control_radius),
                 )
-                .on_disabled_hover_text(periodic_disabled_reason)
-                .clicked()
+                .on_disabled_hover_text(periodic_disabled_reason);
+            #[cfg(test)]
+            if let Some(p) = probe {
+                p.row3_controls.push(("periodic_btn", start_resp.rect));
+            }
+            if start_resp.clicked()
                 && let (Ok(interval_ms), Some(payload)) = (interval_res.as_ref(), payload_ready)
             {
                 actions.push(SendAction::StartPeriodic {
@@ -534,5 +703,151 @@ mod tests {
         // Overflow evicts oldest entry
         record_history(&mut history, "AT+INFO", 3);
         assert_eq!(history, vec!["AT+INFO", "AT", "AT+RST"]);
+    }
+
+    #[test]
+    fn test_send_panel_responsive_layout_zero_overlap_and_zero_bottom_clipping() {
+        let scenarios = [
+            // (label, pane_width, pane_height, periodic_running, hex_invalid)
+            ("ultra_narrow_340_left", 340.0_f32, 180.0_f32, false, false),
+            ("compact_900_left_short", 400.0_f32, 148.0_f32, false, false),
+            (
+                "tight_465_left_inline_byte_count",
+                465.0_f32,
+                165.0_f32,
+                false,
+                false,
+            ),
+            ("default_1280_left", 560.0_f32, 182.0_f32, false, false),
+            (
+                "default_1280_left_periodic",
+                560.0_f32,
+                182.0_f32,
+                true,
+                false,
+            ),
+            (
+                "default_1280_left_hex_err",
+                560.0_f32,
+                182.0_f32,
+                false,
+                true,
+            ),
+            ("wide_1600_left", 720.0_f32, 220.0_f32, false, false),
+            ("fullscreen_1920_left", 880.0_f32, 260.0_f32, false, false),
+        ];
+
+        let mut saw_right_aligned = false;
+        let mut saw_inline_fallback = false;
+
+        for (label, width, height, periodic, hex_invalid) in scenarios {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            let mut state = SendPanelState {
+                input: if hex_invalid {
+                    "AA 55 ZZ".to_string()
+                } else {
+                    "AT+GMR\nLINE2\nLINE3\nLINE4".to_string()
+                },
+                mode: if hex_invalid {
+                    SendMode::Hex
+                } else {
+                    SendMode::Ascii
+                },
+                ..SendPanelState::default()
+            };
+            let mut probe = SendPanelLayoutProbe::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, height),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let resp = egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(ui.style())
+                            .fill(palette.bg_panel)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(ui, |ui| {
+                        render_send_panel_inner(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            periodic,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                panel_rect = resp.response.rect;
+            });
+            out.textures_delta.clear();
+
+            // Row 1 zero overlap & horizontal bounds check (especially byte_count vs history)
+            for (name, rect) in &probe.row1_controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5
+                        && rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: row1 '{name}' overflowed horizontally: rect={rect:?}, panel={panel_rect:?}"
+                );
+            }
+            for i in 0..probe.row1_controls.len() {
+                for j in (i + 1)..probe.row1_controls.len() {
+                    let (na, ra) = probe.row1_controls[i];
+                    let (nb, rb) = probe.row1_controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: row1 '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            // Row 3 zero overlap, horizontal bounds, and ZERO vertical bottom clipping!
+            assert_eq!(
+                probe.row3_controls.len(),
+                3,
+                "{label}: expected send_btn, interval_input, periodic_btn in Row 3"
+            );
+            for (name, rect) in &probe.row3_controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5
+                        && rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: row3 '{name}' overflowed horizontally: rect={rect:?}, panel={panel_rect:?}"
+                );
+                assert!(
+                    rect.bottom() <= panel_rect.bottom() - 2.0,
+                    "{label}: row3 '{name}' clipped at panel bottom! rect={rect:?}, panel={panel_rect:?}, input_frame={:?}",
+                    probe.input_frame_rect
+                );
+            }
+            for i in 0..probe.row3_controls.len() {
+                for j in (i + 1)..probe.row3_controls.len() {
+                    let (na, ra) = probe.row3_controls[i];
+                    let (nb, rb) = probe.row3_controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: row3 '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            if !hex_invalid {
+                if probe.byte_count_right_aligned {
+                    saw_right_aligned = true;
+                } else {
+                    saw_inline_fallback = true;
+                }
+            }
+        }
+
+        assert!(
+            saw_right_aligned && saw_inline_fallback,
+            "expected send panel tests to cover both right-align ({saw_right_aligned}) and inline-fallback ({saw_inline_fallback}) byte-count paths"
+        );
     }
 }

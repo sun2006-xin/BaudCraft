@@ -14,12 +14,48 @@ use crate::theme::{self, ThemeMode, ThemePalette};
 /// (`重置布局` + theme toggle) on the current toolbar row without overlapping preceding widgets.
 pub const RIGHT_CONTROLS_MIN_WIDTH: f32 = 188.0;
 
+/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// when using a preset baud rate.
+pub const SINGLE_ROW_MIN_WIDTH: f32 = 1360.0;
+
+/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// when the inline custom baud input is expanded (disconnected).
+pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1480.0;
+
+/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// when both the inline custom baud input and the live "应用" button are visible.
+pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1540.0;
+
 /// Returns `true` when `available_width` on the current toolbar row is wide enough to safely
 /// right-align the utility controls; otherwise callers must emit them inline so
 /// `horizontal_wrapped` wraps cleanly without overlap.
 #[must_use]
 pub fn should_right_align_utility_controls(available_width: f32) -> bool {
     available_width.is_finite() && available_width >= RIGHT_CONTROLS_MIN_WIDTH
+}
+
+/// Returns `true` when the toolbar has enough width to render all controls on one crisp row
+/// without wrapping or crowding; below this threshold the toolbar switches deterministically
+/// to its balanced semantic two-row layout.
+#[must_use]
+pub fn should_use_single_row_toolbar(
+    available_width: f32,
+    show_custom_input: bool,
+    is_connected: bool,
+) -> bool {
+    if !available_width.is_finite() {
+        return false;
+    }
+    let threshold = if show_custom_input {
+        if is_connected {
+            SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH
+        } else {
+            SINGLE_ROW_CUSTOM_MIN_WIDTH
+        }
+    } else {
+        SINGLE_ROW_MIN_WIDTH
+    };
+    available_width >= threshold
 }
 
 /// User-triggered actions emitted by the top toolbar for the application controller.
@@ -432,6 +468,7 @@ pub fn render_toolbar(
 #[derive(Default)]
 struct ToolbarLayoutProbe {
     controls: Vec<(&'static str, egui::Rect)>,
+    used_single_row: bool,
     used_right_align: bool,
 }
 
@@ -440,118 +477,172 @@ impl ToolbarLayoutProbe {
     fn record(&mut self, name: &'static str, rect: egui::Rect) {
         self.controls.push((name, rect));
     }
+
+    fn rect_of(&self, target: &str) -> Option<egui::Rect> {
+        self.controls
+            .iter()
+            .find(|(name, _)| *name == target)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// Counts distinct horizontal rows by clustering widget vertical centers within `8.0` px.
+    fn row_count(&self) -> usize {
+        let mut row_centers: Vec<f32> = Vec::new();
+        for (_, rect) in &self.controls {
+            let cy = rect.center().y;
+            if !row_centers
+                .iter()
+                .any(|&existing| (existing - cy).abs() < 8.0)
+            {
+                row_centers.push(cy);
+            }
+        }
+        row_centers.len()
+    }
+}
+
+fn nowrap_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_toolbar_inner(
+fn render_brand(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let resp = nowrap_label(
+        ui,
+        RichText::new("BaudCraft")
+            .strong()
+            .size(15.0)
+            .color(palette.accent),
+    );
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("brand", resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(resp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_port_group(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
-    transport_state: &TransportState,
-    active_protocol: ProtocolKind,
-    active_preset: WorkspacePreset,
-    theme_mode: ThemeMode,
+    params_editable: bool,
+    is_connecting: bool,
+    port_combo_width: f32,
+    control_radius: CornerRadius,
     palette: &ThemePalette,
-    #[cfg(test)] mut probe: Option<&mut ToolbarLayoutProbe>,
-) -> Vec<ToolbarAction> {
-    let mut actions = Vec::new();
-    let is_connected = matches!(transport_state, TransportState::Connected);
-    let is_connecting = matches!(transport_state, TransportState::Connecting);
-    let params_editable = !is_connected && !is_connecting;
-    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(theme::GRID_UNIT, theme::GRID_UNIT * 0.75);
-
-        // Brand wordmark
-        ui.label(
-            RichText::new("BaudCraft")
-                .strong()
-                .size(15.0)
-                .color(palette.accent),
-        );
-        ui.separator();
-
-        // Port selector
-        ui.label(RichText::new("端口").color(palette.text_muted));
-        let selected_label = state
-            .ports
-            .iter()
-            .find(|p| p.port_name == config.port_name)
-            .map(format_port_label)
-            .unwrap_or_else(|| {
-                if config.port_name.is_empty() {
-                    "无可用串口".to_string()
-                } else {
-                    config.port_name.clone()
-                }
-            });
-
-        ui.add_enabled_ui(params_editable, |ui| {
-            egui::ComboBox::from_id_salt("toolbar_port_combo")
-                .selected_text(selected_label)
-                .width(186.0)
-                .show_ui(ui, |ui| {
-                    if state.ports.is_empty() {
-                        ui.label(
-                            RichText::new("未检测到串口设备，请点击「刷新」")
-                                .color(palette.text_muted),
-                        );
-                    } else {
-                        for port in &state.ports {
-                            let label = format_port_label(port);
-                            if ui
-                                .selectable_value(
-                                    &mut config.port_name,
-                                    port.port_name.clone(),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                state.last_connected_identity = Some(port.clone());
-                            }
-                        }
-                    }
-                });
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    nowrap_label(ui, RichText::new("端口").color(palette.text_muted));
+    let selected_label = state
+        .ports
+        .iter()
+        .find(|p| p.port_name == config.port_name)
+        .map(format_port_label)
+        .unwrap_or_else(|| {
+            if config.port_name.is_empty() {
+                "无可用串口".to_string()
+            } else {
+                config.port_name.clone()
+            }
         });
 
-        let refresh_btn = ui
-            .add_enabled(
-                !is_connecting,
-                egui::Button::new(RichText::new("刷新").color(palette.text_primary))
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(control_radius),
-            )
-            .on_hover_text("重新扫描系统串口列表 (F5)");
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.record("refresh", refresh_btn.rect);
-        }
-        if refresh_btn.clicked() {
-            actions.push(ToolbarAction::RefreshPorts);
-        }
+    let port_combo_resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(port_combo_width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(port_combo_width);
+                ui.add_enabled_ui(params_editable, |ui| {
+                    egui::ComboBox::from_id_salt("toolbar_port_combo")
+                        .selected_text(selected_label.clone())
+                        .width(port_combo_width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            if state.ports.is_empty() {
+                                ui.label(
+                                    RichText::new("未检测到串口设备，请点击「刷新」")
+                                        .color(palette.text_muted),
+                                );
+                            } else {
+                                for port in &state.ports {
+                                    let label = format_port_label(port);
+                                    if ui
+                                        .selectable_value(
+                                            &mut config.port_name,
+                                            port.port_name.clone(),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        state.last_connected_identity = Some(port.clone());
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(selected_label)
+                })
+                .inner
+            },
+        )
+        .inner;
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("port_combo", port_combo_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(port_combo_resp);
 
-        ui.separator();
+    let refresh_btn = ui
+        .add_enabled(
+            !is_connecting,
+            egui::Button::new(RichText::new("刷新").color(palette.text_primary))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius),
+        )
+        .on_hover_text("重新扫描系统串口列表 (F5)");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("refresh", refresh_btn.rect);
+    }
+    if refresh_btn.clicked() {
+        actions.push(ToolbarAction::RefreshPorts);
+    }
+}
 
-        // Streamlined baud rate selector: single dropdown with presets + "自定义..." (expands
-        // inline numeric input only when custom mode is chosen or an error is active)
-        ui.label(RichText::new("波特率").color(palette.text_muted));
-        let show_custom_input = state.custom_baud_mode || state.baud_error.is_some();
-        let baud_combo_label = if show_custom_input {
-            if state.baud_error.is_none() {
-                format!("自定义 ({})", config.baud_rate)
-            } else {
-                "自定义".to_string()
-            }
-        } else {
-            config.baud_rate.to_string()
-        };
+#[allow(clippy::too_many_arguments)]
+fn render_baud_group(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    config: &mut SerialConfig,
+    is_connected: bool,
+    is_connecting: bool,
+    show_custom_input: bool,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    nowrap_label(ui, RichText::new("波特率").color(palette.text_muted));
+    let baud_combo_label = if show_custom_input {
+        "自定义".to_string()
+    } else {
+        config.baud_rate.to_string()
+    };
 
-        ui.add_enabled_ui(!is_connecting, |ui| {
+    let baud_combo_resp = ui
+        .add_enabled_ui(!is_connecting, |ui| {
             egui::ComboBox::from_id_salt("toolbar_baud_preset")
                 .selected_text(baud_combo_label)
-                .width(92.0)
+                .width(if show_custom_input { 74.0 } else { 84.0 })
                 .show_ui(ui, |ui| {
                     for &rate in PRESET_BAUD_RATES {
                         let selected = !state.custom_baud_mode
@@ -573,401 +664,744 @@ fn render_toolbar_inner(
                     {
                         state.enter_custom_baud_mode();
                     }
-                });
-        });
-
-        if show_custom_input {
-            let parsed_baud = parse_custom_baud_rate(&state.baud_input);
-            state.baud_error = parsed_baud.as_ref().err().cloned();
-            let baud_stroke = if state.baud_error.is_some() {
-                Stroke::new(1.5, palette.alert_red)
-            } else {
-                Stroke::new(1.0, palette.border)
-            };
-
-            let baud_edit_resp = egui::Frame::new()
-                .fill(palette.input_bg())
-                .stroke(baud_stroke)
-                .corner_radius(control_radius)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.add_enabled(
-                        !is_connecting,
-                        egui::TextEdit::singleline(&mut state.baud_input)
-                            .desired_width(82.0)
-                            .frame(egui::Frame::NONE)
-                            .hint_text("自定义 bps"),
-                    )
                 })
-                .inner;
+                .response
+        })
+        .inner;
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("baud_combo", baud_combo_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(baud_combo_resp);
 
-            if let Some(ref err) = state.baud_error {
-                baud_edit_resp.clone().on_hover_text(err);
-            } else if let Ok(valid_rate) = parsed_baud {
-                if !is_connected {
-                    config.baud_rate = valid_rate;
-                } else if baud_edit_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && valid_rate != config.baud_rate
-                {
-                    actions.push(ToolbarAction::ApplyBaudRate(valid_rate));
-                }
-            }
-
-            if is_connected {
-                let can_apply_baud = parsed_baud
-                    .as_ref()
-                    .ok()
-                    .is_some_and(|&r| r != config.baud_rate);
-                if ui
-                    .add_enabled(
-                        can_apply_baud,
-                        egui::Button::new("应用")
-                            .fill(palette.bg_elevated)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(control_radius),
-                    )
-                    .on_hover_text("在线热更新串口波特率")
-                    .clicked()
-                    && let Ok(rate) = parsed_baud
-                {
-                    actions.push(ToolbarAction::ApplyBaudRate(rate));
-                }
-            }
-        }
-
-        ui.separator();
-
-        // DataBits / Parity / StopBits / FlowControl (locked while connected or connecting)
-        ui.add_enabled_ui(params_editable, |ui| {
-            egui::ComboBox::from_id_salt("toolbar_databits")
-                .selected_text(format!("{}位", data_bits_label(config.data_bits)))
-                .width(44.0)
-                .show_ui(ui, |ui| {
-                    for bits in [
-                        DataBits::Eight,
-                        DataBits::Seven,
-                        DataBits::Six,
-                        DataBits::Five,
-                    ] {
-                        ui.selectable_value(&mut config.data_bits, bits, data_bits_label(bits));
-                    }
-                });
-
-            egui::ComboBox::from_id_salt("toolbar_parity")
-                .selected_text(parity_label(config.parity))
-                .width(54.0)
-                .show_ui(ui, |ui| {
-                    for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
-                        ui.selectable_value(&mut config.parity, parity, parity_label(parity));
-                    }
-                });
-
-            egui::ComboBox::from_id_salt("toolbar_stopbits")
-                .selected_text(format!("{}停", stop_bits_label(config.stop_bits)))
-                .width(44.0)
-                .show_ui(ui, |ui| {
-                    for stop in [StopBitsMode::One, StopBitsMode::Two] {
-                        ui.selectable_value(&mut config.stop_bits, stop, stop_bits_label(stop));
-                    }
-                });
-
-            egui::ComboBox::from_id_salt("toolbar_flow")
-                .selected_text(flow_control_label(config.flow_control))
-                .width(96.0)
-                .show_ui(ui, |ui| {
-                    for flow in [
-                        FlowControlMode::None,
-                        FlowControlMode::HardwareRtsCts,
-                        FlowControlMode::SoftwareXonXoff,
-                    ] {
-                        ui.selectable_value(
-                            &mut config.flow_control,
-                            flow,
-                            flow_control_label(flow),
-                        );
-                    }
-                });
-        });
-
-        ui.separator();
-
-        // DTR / RTS controls (configure initial level when disconnected; live toggle when connected)
-        let mut dtr_val = if is_connected {
-            state.dtr_active
+    if show_custom_input {
+        let parsed_baud = parse_custom_baud_rate(&state.baud_input);
+        state.baud_error = parsed_baud.as_ref().err().cloned();
+        let baud_stroke = if state.baud_error.is_some() {
+            Stroke::new(1.5, palette.alert_red)
         } else {
-            config.initial_dtr
+            Stroke::new(1.0, palette.border)
         };
-        let dtr_resp = ui
-            .add_enabled(!is_connecting, egui::Checkbox::new(&mut dtr_val, "DTR"))
-            .on_hover_text(if is_connected {
-                "实时控制 DTR 电平"
-            } else {
-                "打开串口时的初始 DTR 电平（防误触发 MCU 复位）"
-            });
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.record("dtr", dtr_resp.rect);
-        }
-        if dtr_resp.changed() {
-            if is_connected {
-                actions.push(ToolbarAction::SetDtr(dtr_val));
-            } else {
-                config.initial_dtr = dtr_val;
-                state.dtr_active = dtr_val;
-            }
-        }
 
-        let rts_allowed = config.can_manual_toggle_rts() && !is_connecting;
-        let mut rts_val = if is_connected {
-            state.rts_active
-        } else {
-            config.initial_rts
-        };
-        let rts_resp = ui
-            .add_enabled(rts_allowed, egui::Checkbox::new(&mut rts_val, "RTS"))
-            .on_hover_text(if is_connected {
-                "实时控制 RTS 电平"
-            } else {
-                "打开串口时的初始 RTS 电平"
-            })
-            .on_disabled_hover_text(if !config.can_manual_toggle_rts() {
-                "已启用硬件流控 (RTS/CTS)：RTS 引脚由硬件自动接管，禁止手动控制"
-            } else {
-                "连接建立中，暂不可修改 RTS"
-            });
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.record("rts", rts_resp.rect);
-        }
-        if rts_resp.changed() && rts_allowed {
-            if is_connected {
-                actions.push(ToolbarAction::SetRts(rts_val));
-            } else {
-                config.initial_rts = rts_val;
-                state.rts_active = rts_val;
-            }
-        }
-
-        ui.separator();
-
-        // Primary Connect / Disconnect CTA button (distinct visual hierarchy)
-        if is_connected {
-            let btn =
-                egui::Button::new(RichText::new("关闭串口").strong().color(palette.alert_red))
-                    .fill(palette.error_surface_bg())
-                    .stroke(Stroke::new(1.0, palette.alert_red))
-                    .corner_radius(control_radius);
-            let resp = ui.add(btn).on_hover_text("断开当前串口会话并释放系统句柄");
-            #[cfg(test)]
-            if let Some(p) = probe.as_deref_mut() {
-                p.record("primary_cta", resp.rect);
-            }
-            if resp.clicked() {
-                actions.push(ToolbarAction::Disconnect);
-            }
-        } else if is_connecting {
-            let connecting_fg = if palette.is_dark() {
-                palette.tx_amber
-            } else {
-                // Deep amber-800 delivers >= 7:1 contrast on the Light warning surface without
-                // `add_enabled(false)` dimming.
-                egui::Color32::from_rgb(0x92, 0x40, 0x0E)
-            };
-            let resp = ui
-                .add(
-                    egui::Button::new(RichText::new("连接中...").strong().color(connecting_fg))
-                        .fill(palette.warning_surface_bg())
-                        .stroke(Stroke::new(1.0, palette.tx_amber))
-                        .corner_radius(control_radius)
-                        .sense(egui::Sense::hover()),
+        let frame_resp = egui::Frame::new()
+            .fill(palette.input_bg())
+            .stroke(baud_stroke)
+            .corner_radius(control_radius)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.add_enabled(
+                    !is_connecting,
+                    egui::TextEdit::singleline(&mut state.baud_input)
+                        .desired_width(74.0)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("自定义 bps"),
                 )
-                .on_hover_text("正在打开串口连接，请稍候...");
-            #[cfg(test)]
-            if let Some(p) = probe.as_deref_mut() {
-                p.record("primary_cta", resp.rect);
-            }
-            #[cfg(not(test))]
-            drop(resp);
-        } else {
-            let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
-            let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
-                palette.accent_fg
-            } else {
-                palette.text_muted
-            }))
-            .fill(if can_connect {
-                palette.accent
-            } else {
-                palette.bg_elevated
-            })
-            .stroke(if can_connect {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0, palette.border)
-            })
-            .corner_radius(control_radius);
+            });
+        let baud_edit_resp = frame_resp.inner;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("baud_custom_input", frame_resp.response.rect);
+        }
 
-            let resp = ui.add_enabled(can_connect, btn).on_disabled_hover_text(
-                if config.port_name.trim().is_empty() {
-                    "请先选择可用串口（若无设备请插入后点击刷新）"
-                } else {
-                    state
-                        .baud_error
-                        .as_deref()
-                        .unwrap_or("请修正波特率后再打开串口")
-                },
-            );
-            #[cfg(test)]
-            if let Some(p) = probe.as_deref_mut() {
-                p.record("primary_cta", resp.rect);
-            }
-            if resp.clicked() {
-                actions.push(ToolbarAction::Connect);
+        if let Some(ref err) = state.baud_error {
+            baud_edit_resp.clone().on_hover_text(err);
+        } else if let Ok(valid_rate) = parsed_baud {
+            if !is_connected {
+                config.baud_rate = valid_rate;
+            } else if baud_edit_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && valid_rate != config.baud_rate
+            {
+                actions.push(ToolbarAction::ApplyBaudRate(valid_rate));
             }
         }
 
-        ui.separator();
+        if is_connected {
+            let can_apply_baud = parsed_baud
+                .as_ref()
+                .ok()
+                .is_some_and(|&r| r != config.baud_rate);
+            let apply_resp = ui
+                .add_enabled(
+                    can_apply_baud,
+                    egui::Button::new("应用")
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(control_radius),
+                )
+                .on_hover_text("在线热更新串口波特率");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("baud_apply", apply_resp.rect);
+            }
+            if apply_resp.clicked()
+                && let Ok(rate) = parsed_baud
+            {
+                actions.push(ToolbarAction::ApplyBaudRate(rate));
+            }
+        }
+    }
+}
 
-        // Protocol hot-switch dropdown (Raw / FireWater CSV / JustFloat binary)
-        let mut selected_protocol = active_protocol;
-        let proto_combo_resp = ui
-            .add_enabled_ui(!is_connecting, |ui| {
-                egui::ComboBox::from_id_salt("toolbar_protocol_combo")
-                    .selected_text(protocol_short_label(active_protocol))
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for kind in [
-                            ProtocolKind::Raw,
-                            ProtocolKind::FireWater,
-                            ProtocolKind::JustFloat,
-                        ] {
-                            ui.selectable_value(
-                                &mut selected_protocol,
-                                kind,
-                                protocol_menu_label(kind),
-                            );
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "切换波形解码协议（连接态即时热切换，未连接态将在打开串口后自动生效）",
-                    )
+#[allow(clippy::too_many_arguments)]
+fn render_framing_group(
+    ui: &mut egui::Ui,
+    config: &mut SerialConfig,
+    params_editable: bool,
+    show_label: bool,
+    palette: &ThemePalette,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    if show_label {
+        nowrap_label(ui, RichText::new("帧参数").color(palette.text_muted));
+    }
+    ui.add_enabled_ui(params_editable, |ui| {
+        let db_resp = egui::ComboBox::from_id_salt("toolbar_databits")
+            .selected_text(format!("{}位", data_bits_label(config.data_bits)))
+            .width(44.0)
+            .show_ui(ui, |ui| {
+                for bits in [
+                    DataBits::Eight,
+                    DataBits::Seven,
+                    DataBits::Six,
+                    DataBits::Five,
+                ] {
+                    ui.selectable_value(&mut config.data_bits, bits, data_bits_label(bits));
+                }
             })
+            .response;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("databits", db_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(db_resp);
+
+        let parity_resp = egui::ComboBox::from_id_salt("toolbar_parity")
+            .selected_text(parity_label(config.parity))
+            .width(54.0)
+            .show_ui(ui, |ui| {
+                for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
+                    ui.selectable_value(&mut config.parity, parity, parity_label(parity));
+                }
+            })
+            .response;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("parity", parity_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(parity_resp);
+
+        let stop_resp = egui::ComboBox::from_id_salt("toolbar_stopbits")
+            .selected_text(format!("{}停", stop_bits_label(config.stop_bits)))
+            .width(44.0)
+            .show_ui(ui, |ui| {
+                for stop in [StopBitsMode::One, StopBitsMode::Two] {
+                    ui.selectable_value(&mut config.stop_bits, stop, stop_bits_label(stop));
+                }
+            })
+            .response;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("stopbits", stop_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(stop_resp);
+
+        let flow_label = flow_control_label(config.flow_control);
+        let flow_width = 96.0;
+        let flow_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(flow_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(flow_width);
+                    egui::ComboBox::from_id_salt("toolbar_flow")
+                        .selected_text(flow_label)
+                        .width(flow_width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for flow in [
+                                FlowControlMode::None,
+                                FlowControlMode::HardwareRtsCts,
+                                FlowControlMode::SoftwareXonXoff,
+                            ] {
+                                ui.selectable_value(
+                                    &mut config.flow_control,
+                                    flow,
+                                    flow_control_label(flow),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text(flow_label)
+                },
+            )
             .inner;
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
-            p.record("protocol_combo", proto_combo_resp.rect);
+            p.record("flow", flow_resp.rect);
         }
         #[cfg(not(test))]
-        drop(proto_combo_resp);
-        if selected_protocol != active_protocol {
-            actions.push(ToolbarAction::SetProtocol(selected_protocol));
-        }
+        drop(flow_resp);
+    });
+}
 
-        // Workspace layout preset switcher (SerialOnly / Oscilloscope / Workbench)
-        let mut selected_preset = active_preset;
-        let preset_combo_resp = egui::ComboBox::from_id_salt("toolbar_workspace_preset")
-            .selected_text(active_preset.label())
-            .width(82.0)
-            .show_ui(ui, |ui| {
-                for preset in WorkspacePreset::ALL {
-                    ui.selectable_value(&mut selected_preset, preset, preset.label());
-                }
-            })
-            .response
-            .on_hover_text("一键切换工作台视图预设（纯串口 / 示波器 / 全能分栏）");
+#[allow(clippy::too_many_arguments)]
+fn render_dtr_rts_group(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    config: &mut SerialConfig,
+    is_connected: bool,
+    is_connecting: bool,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let mut dtr_val = if is_connected {
+        state.dtr_active
+    } else {
+        config.initial_dtr
+    };
+    let dtr_resp = ui
+        .add_enabled(!is_connecting, egui::Checkbox::new(&mut dtr_val, "DTR"))
+        .on_hover_text(if is_connected {
+            "实时控制 DTR 电平"
+        } else {
+            "打开串口时的初始 DTR 电平（防误触发 MCU 复位）"
+        });
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("dtr", dtr_resp.rect);
+    }
+    if dtr_resp.changed() {
+        if is_connected {
+            actions.push(ToolbarAction::SetDtr(dtr_val));
+        } else {
+            config.initial_dtr = dtr_val;
+            state.dtr_active = dtr_val;
+        }
+    }
+
+    let rts_allowed = config.can_manual_toggle_rts() && !is_connecting;
+    let mut rts_val = if is_connected {
+        state.rts_active
+    } else {
+        config.initial_rts
+    };
+    let rts_resp = ui
+        .add_enabled(rts_allowed, egui::Checkbox::new(&mut rts_val, "RTS"))
+        .on_hover_text(if is_connected {
+            "实时控制 RTS 电平"
+        } else {
+            "打开串口时的初始 RTS 电平"
+        })
+        .on_disabled_hover_text(if !config.can_manual_toggle_rts() {
+            "已启用硬件流控 (RTS/CTS)：RTS 引脚由硬件自动接管，禁止手动控制"
+        } else {
+            "连接建立中，暂不可修改 RTS"
+        });
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("rts", rts_resp.rect);
+    }
+    if rts_resp.changed() && rts_allowed {
+        if is_connected {
+            actions.push(ToolbarAction::SetRts(rts_val));
+        } else {
+            config.initial_rts = rts_val;
+            state.rts_active = rts_val;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_primary_cta(
+    ui: &mut egui::Ui,
+    state: &ToolbarState,
+    config: &SerialConfig,
+    is_connected: bool,
+    is_connecting: bool,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    if is_connected {
+        let btn = egui::Button::new(RichText::new("关闭串口").strong().color(palette.alert_red))
+            .fill(palette.error_surface_bg())
+            .stroke(Stroke::new(1.0, palette.alert_red))
+            .corner_radius(control_radius);
+        let resp = ui.add(btn).on_hover_text("断开当前串口会话并释放系统句柄");
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
-            p.record("preset_combo", preset_combo_resp.rect);
+            p.record("primary_cta", resp.rect);
+        }
+        if resp.clicked() {
+            actions.push(ToolbarAction::Disconnect);
+        }
+    } else if is_connecting {
+        let connecting_fg = if palette.is_dark() {
+            palette.tx_amber
+        } else {
+            // Deep amber-800 delivers >= 7:1 contrast on the Light warning surface without
+            // `add_enabled(false)` dimming.
+            egui::Color32::from_rgb(0x92, 0x40, 0x0E)
+        };
+        let resp = ui
+            .add(
+                egui::Button::new(RichText::new("连接中...").strong().color(connecting_fg))
+                    .fill(palette.warning_surface_bg())
+                    .stroke(Stroke::new(1.0, palette.tx_amber))
+                    .corner_radius(control_radius)
+                    .sense(egui::Sense::hover()),
+            )
+            .on_hover_text("正在打开串口连接，请稍候...");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("primary_cta", resp.rect);
         }
         #[cfg(not(test))]
-        drop(preset_combo_resp);
-        if selected_preset != active_preset {
-            actions.push(ToolbarAction::SetWorkspacePreset(selected_preset));
-        }
+        drop(resp);
+    } else {
+        let can_connect = !config.port_name.trim().is_empty() && state.baud_error.is_none();
+        let btn = egui::Button::new(RichText::new("打开串口").strong().color(if can_connect {
+            palette.accent_fg
+        } else {
+            palette.text_muted
+        }))
+        .fill(if can_connect {
+            palette.accent
+        } else {
+            palette.bg_elevated
+        })
+        .stroke(if can_connect {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, palette.border)
+        })
+        .corner_radius(control_radius);
 
-        // Utility controls: right-align only when remaining width is guaranteed not to overlap
-        // preceding widgets; otherwise emit inline so `horizontal_wrapped` wraps cleanly.
-        let render_reset_btn =
-            |ui: &mut egui::Ui,
-             actions: &mut Vec<ToolbarAction>,
-             #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
-                let reset_btn =
-                    egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(control_radius);
-                let resp = ui
-                    .add(reset_btn)
-                    .on_hover_text("恢复默认停靠布局并收回独立窗口");
-                #[cfg(test)]
-                if let Some(p) = probe.as_deref_mut() {
-                    p.record("reset_layout", resp.rect);
-                }
-                if resp.clicked() {
-                    actions.push(ToolbarAction::ResetLayout);
-                }
-            };
-        let render_theme_btn =
-            |ui: &mut egui::Ui,
-             actions: &mut Vec<ToolbarAction>,
-             #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
-                let theme_btn = egui::Button::new(
-                    RichText::new(theme_mode.toggle_button_label())
-                        .strong()
-                        .color(palette.text_primary),
+        let resp = ui.add_enabled(can_connect, btn).on_disabled_hover_text(
+            if config.port_name.trim().is_empty() {
+                "请先选择可用串口（若无设备请插入后点击刷新）"
+            } else {
+                state
+                    .baud_error
+                    .as_deref()
+                    .unwrap_or("请修正波特率后再打开串口")
+            },
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("primary_cta", resp.rect);
+        }
+        if resp.clicked() {
+            actions.push(ToolbarAction::Connect);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_protocol_and_preset_group(
+    ui: &mut egui::Ui,
+    active_protocol: ProtocolKind,
+    active_preset: WorkspacePreset,
+    is_connecting: bool,
+    show_labels: bool,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    if show_labels {
+        nowrap_label(ui, RichText::new("协议").color(palette.text_muted));
+    }
+    let mut selected_protocol = active_protocol;
+    let proto_combo_resp = ui
+        .add_enabled_ui(!is_connecting, |ui| {
+            egui::ComboBox::from_id_salt("toolbar_protocol_combo")
+                .selected_text(protocol_short_label(active_protocol))
+                .width(92.0)
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        ProtocolKind::Raw,
+                        ProtocolKind::FireWater,
+                        ProtocolKind::JustFloat,
+                    ] {
+                        ui.selectable_value(
+                            &mut selected_protocol,
+                            kind,
+                            protocol_menu_label(kind),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "切换波形解码协议（连接态即时热切换，未连接态将在打开串口后自动生效）",
                 )
+        })
+        .inner;
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("protocol_combo", proto_combo_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(proto_combo_resp);
+    if selected_protocol != active_protocol {
+        actions.push(ToolbarAction::SetProtocol(selected_protocol));
+    }
+
+    if show_labels {
+        ui.separator();
+        nowrap_label(ui, RichText::new("视图").color(palette.text_muted));
+    }
+    let mut selected_preset = active_preset;
+    let preset_combo_resp = egui::ComboBox::from_id_salt("toolbar_workspace_preset")
+        .selected_text(active_preset.label())
+        .width(82.0)
+        .show_ui(ui, |ui| {
+            for preset in WorkspacePreset::ALL {
+                ui.selectable_value(&mut selected_preset, preset, preset.label());
+            }
+        })
+        .response
+        .on_hover_text("一键切换工作台视图预设（纯串口 / 示波器 / 全能分栏）");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("preset_combo", preset_combo_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(preset_combo_resp);
+    if selected_preset != active_preset {
+        actions.push(ToolbarAction::SetWorkspacePreset(selected_preset));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_utility_buttons(
+    ui: &mut egui::Ui,
+    theme_mode: ThemeMode,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let render_reset_btn =
+        |ui: &mut egui::Ui,
+         actions: &mut Vec<ToolbarAction>,
+         #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
+            let reset_btn = egui::Button::new(RichText::new("重置布局").color(palette.text_muted))
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0, palette.border))
                 .corner_radius(control_radius);
-                let resp = ui
-                    .add(theme_btn)
-                    .on_hover_text(theme_mode.toggle_hover_text());
-                #[cfg(test)]
-                if let Some(p) = probe.as_deref_mut() {
-                    p.record("theme_toggle", resp.rect);
-                }
-                if resp.clicked() {
-                    actions.push(ToolbarAction::ToggleTheme);
-                }
-            };
+            let resp = ui
+                .add(reset_btn)
+                .on_hover_text("恢复默认停靠布局并收回独立窗口");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("reset_layout", resp.rect);
+            }
+            if resp.clicked() {
+                actions.push(ToolbarAction::ResetLayout);
+            }
+        };
+    let render_theme_btn =
+        |ui: &mut egui::Ui,
+         actions: &mut Vec<ToolbarAction>,
+         #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>| {
+            let theme_btn = egui::Button::new(
+                RichText::new(theme_mode.toggle_button_label())
+                    .strong()
+                    .color(palette.text_primary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(control_radius);
+            let resp = ui
+                .add(theme_btn)
+                .on_hover_text(theme_mode.toggle_hover_text());
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("theme_toggle", resp.rect);
+            }
+            if resp.clicked() {
+                actions.push(ToolbarAction::ToggleTheme);
+            }
+        };
 
-        let right_align = should_right_align_utility_controls(ui.available_size_before_wrap().x);
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.used_right_align = right_align;
-        }
-        if right_align {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_theme_btn(
-                    ui,
-                    &mut actions,
-                    #[cfg(test)]
-                    &mut probe,
-                );
-                render_reset_btn(
-                    ui,
-                    &mut actions,
-                    #[cfg(test)]
-                    &mut probe,
-                );
-            });
-        } else {
-            render_reset_btn(
-                ui,
-                &mut actions,
-                #[cfg(test)]
-                &mut probe,
-            );
+    let right_align = should_right_align_utility_controls(ui.available_size_before_wrap().x);
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.used_right_align = right_align;
+    }
+    if right_align {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             render_theme_btn(
                 ui,
+                actions,
+                #[cfg(test)]
+                probe,
+            );
+            render_reset_btn(
+                ui,
+                actions,
+                #[cfg(test)]
+                probe,
+            );
+        });
+    } else {
+        render_reset_btn(
+            ui,
+            actions,
+            #[cfg(test)]
+            probe,
+        );
+        render_theme_btn(
+            ui,
+            actions,
+            #[cfg(test)]
+            probe,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toolbar_inner(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    config: &mut SerialConfig,
+    transport_state: &TransportState,
+    active_protocol: ProtocolKind,
+    active_preset: WorkspacePreset,
+    theme_mode: ThemeMode,
+    palette: &ThemePalette,
+    #[cfg(test)] mut probe: Option<&mut ToolbarLayoutProbe>,
+) -> Vec<ToolbarAction> {
+    let mut actions = Vec::new();
+    let is_connected = matches!(transport_state, TransportState::Connected);
+    let is_connecting = matches!(transport_state, TransportState::Connecting);
+    let params_editable = !is_connected && !is_connecting;
+    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
+    let show_custom_input = state.custom_baud_mode || state.baud_error.is_some();
+    let total_width = ui.available_width();
+    let single_row = should_use_single_row_toolbar(total_width, show_custom_input, is_connected);
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.used_single_row = single_row;
+    }
+
+    if single_row {
+        let port_combo_width = if show_custom_input {
+            (total_width * 0.095).clamp(124.0, 168.0)
+        } else {
+            (total_width * 0.11).clamp(136.0, 180.0)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+
+            render_brand(
+                ui,
+                palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_port_group(
+                ui,
+                state,
+                config,
+                params_editable,
+                is_connecting,
+                port_combo_width,
+                control_radius,
+                palette,
                 &mut actions,
                 #[cfg(test)]
                 &mut probe,
             );
-        }
-    });
+            ui.separator();
+            render_baud_group(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                show_custom_input,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_framing_group(
+                ui,
+                config,
+                params_editable,
+                false,
+                palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_dtr_rts_group(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_primary_cta(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_protocol_and_preset_group(
+                ui,
+                active_protocol,
+                active_preset,
+                is_connecting,
+                false,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            render_utility_buttons(
+                ui,
+                theme_mode,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+        });
+    } else {
+        // Balanced semantic two-row layout for standard (1280px) & compact (<= 1024px) windows:
+        // Row 1: Core connection controls + right-aligned layout/theme utility actions.
+        // Row 2: Serial framing parameters, DTR/RTS lines, protocol decoder, and workspace preset.
+        let port_combo_width = if show_custom_input {
+            (total_width * 0.12).clamp(112.0, 156.0)
+        } else {
+            (total_width * 0.14).clamp(120.0, 176.0)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+
+            render_brand(
+                ui,
+                palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_port_group(
+                ui,
+                state,
+                config,
+                params_editable,
+                is_connecting,
+                port_combo_width,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_baud_group(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                show_custom_input,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_primary_cta(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            render_utility_buttons(
+                ui,
+                theme_mode,
+                control_radius,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+        });
+
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+
+            render_framing_group(
+                ui,
+                config,
+                params_editable,
+                true,
+                palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_dtr_rts_group(
+                ui,
+                state,
+                config,
+                is_connected,
+                is_connecting,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_protocol_and_preset_group(
+                ui,
+                active_protocol,
+                active_preset,
+                is_connecting,
+                true,
+                palette,
+                &mut actions,
+                #[cfg(test)]
+                &mut probe,
+            );
+        });
+    }
 
     // Inline error hint row whenever custom baud rate validation fails
     if let Some(ref err) = state.baud_error {
@@ -1272,77 +1706,130 @@ mod tests {
     fn test_toolbar_headless_layout_has_zero_overlap_at_narrow_default_and_custom_baud_widths() {
         let scenarios = [
             (
+                "compact_860_preset",
+                860.0_f32,
+                false,
+                TransportState::Disconnected,
+                Some(2usize),
+            ),
+            (
+                "compact_860_custom_connected",
+                860.0_f32,
+                true,
+                TransportState::Connected,
+                None,
+            ),
+            (
                 "narrow_900_preset",
                 900.0_f32,
                 false,
                 TransportState::Disconnected,
+                Some(2usize),
             ),
             (
                 "narrow_900_custom_connected",
                 900.0_f32,
                 true,
                 TransportState::Connected,
+                None,
             ),
             (
                 "default_1280_preset",
                 1280.0_f32,
                 false,
                 TransportState::Disconnected,
+                Some(2usize),
             ),
             (
                 "default_1280_connecting",
                 1280.0_f32,
                 false,
                 TransportState::Connecting,
+                Some(2usize),
             ),
             (
                 "default_1280_custom_disconnected",
                 1280.0_f32,
                 true,
                 TransportState::Disconnected,
+                Some(2usize),
             ),
             (
                 "default_1280_custom_connected",
                 1280.0_f32,
                 true,
                 TransportState::Connected,
+                Some(2usize),
+            ),
+            (
+                "threshold_edge_preset",
+                SINGLE_ROW_MIN_WIDTH + 26.0,
+                false,
+                TransportState::Disconnected,
+                Some(1usize),
+            ),
+            (
+                "threshold_edge_custom_connected",
+                SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH + 26.0,
+                true,
+                TransportState::Connected,
+                Some(1usize),
             ),
             (
                 "wide_1440_preset",
                 1440.0_f32,
                 false,
                 TransportState::Disconnected,
+                Some(1usize),
             ),
             (
-                "wide_1520_preset",
-                1520.0_f32,
-                false,
-                TransportState::Disconnected,
+                "wide_1440_custom_connected",
+                1440.0_f32,
+                true,
+                TransportState::Connected,
+                Some(2usize),
             ),
             (
                 "wide_1600_preset",
                 1600.0_f32,
                 false,
                 TransportState::Disconnected,
+                Some(1usize),
+            ),
+            (
+                "wide_1600_connecting",
+                1600.0_f32,
+                false,
+                TransportState::Connecting,
+                Some(1usize),
             ),
             (
                 "wide_1600_custom_connected",
                 1600.0_f32,
                 true,
                 TransportState::Connected,
+                Some(1usize),
             ),
             (
-                "ultrawide_1800_preset",
-                1800.0_f32,
+                "fullscreen_1920_preset",
+                1920.0_f32,
                 false,
                 TransportState::Disconnected,
+                Some(1usize),
+            ),
+            (
+                "fullscreen_1920_custom_connected",
+                1920.0_f32,
+                true,
+                TransportState::Connected,
+                Some(1usize),
             ),
         ];
 
         let mut saw_right_aligned = false;
         let mut saw_inline_fallback = false;
 
-        for (label, viewport_width, custom_baud, transport_state) in scenarios {
+        for (label, viewport_width, custom_baud, transport_state, expected_rows) in scenarios {
             let ctx = egui::Context::default();
             theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
             let palette = ThemePalette::for_mode(ThemeMode::Light);
@@ -1404,8 +1891,9 @@ mod tests {
             output.textures_delta.clear();
 
             assert!(
-                probe.controls.len() >= 6,
-                "{label}: expected all toolbar control rects (including protocol & preset) to be recorded"
+                probe.controls.len() >= 14,
+                "{label}: expected all toolbar control rects to be recorded, got {}",
+                probe.controls.len()
             );
 
             // Every control must stay strictly inside the horizontal panel bounds
@@ -1427,23 +1915,75 @@ mod tests {
                     let (name_b, rect_b) = probe.controls[j];
                     assert!(
                         !rect_a.intersects(rect_b),
-                        "{label}: controls '{name_a}' ({rect_a:?}) and '{name_b}' ({rect_b:?}) overlap! (used_right_align={})",
+                        "{label}: controls '{name_a}' ({rect_a:?}) and '{name_b}' ({rect_b:?}) overlap! (used_single_row={}, used_right_align={})",
+                        probe.used_single_row,
                         probe.used_right_align
                     );
                 }
+            }
+
+            let actual_rows = probe.row_count();
+            if let Some(expected) = expected_rows {
+                assert_eq!(
+                    actual_rows, expected,
+                    "{label}: expected {expected} toolbar row(s), got {actual_rows} (used_single_row={}, controls={:?})",
+                    probe.used_single_row, probe.controls
+                );
+            }
+
+            // At 1280px, verify balanced semantic 2-row layout with utility buttons anchored on Row 1
+            if (viewport_width - 1280.0).abs() < f32::EPSILON {
+                assert!(
+                    !probe.used_single_row,
+                    "{label}: 1280px must use semantic two-row mode"
+                );
+                assert!(
+                    probe.used_right_align,
+                    "{label}: 1280px row 1 must right-align utility buttons without dropping them"
+                );
+                let brand_y = probe.rect_of("brand").expect("brand").center().y;
+                let reset_y = probe
+                    .rect_of("reset_layout")
+                    .expect("reset_layout")
+                    .center()
+                    .y;
+                let theme_y = probe
+                    .rect_of("theme_toggle")
+                    .expect("theme_toggle")
+                    .center()
+                    .y;
+                let preset_y = probe
+                    .rect_of("preset_combo")
+                    .expect("preset_combo")
+                    .center()
+                    .y;
+                let databits_y = probe.rect_of("databits").expect("databits").center().y;
+                assert!(
+                    (reset_y - brand_y).abs() < 6.0 && (theme_y - brand_y).abs() < 6.0,
+                    "{label}: utility buttons must sit on Row 1 alongside brand/CTA (brand_y={brand_y}, reset_y={reset_y}, theme_y={theme_y})"
+                );
+                assert!(
+                    (preset_y - databits_y).abs() < 6.0 && preset_y > brand_y + 12.0,
+                    "{label}: preset_combo must sit cleanly on Row 2 with framing controls (databits_y={databits_y}, preset_y={preset_y})"
+                );
+            }
+
+            // At 1600px and 1920px, verify strict single-row layout with right-aligned utilities
+            if viewport_width >= 1600.0 {
+                assert!(
+                    probe.used_single_row,
+                    "{label}: wide/fullscreen viewport must use single-row toolbar mode"
+                );
+                assert!(
+                    probe.used_right_align,
+                    "{label}: wide/fullscreen viewport must right-align utility buttons"
+                );
             }
 
             if probe.used_right_align {
                 saw_right_aligned = true;
             } else {
                 saw_inline_fallback = true;
-            }
-
-            if label == "ultrawide_1800_preset" {
-                assert!(
-                    probe.used_right_align,
-                    "{label}: expected right-aligned utility controls on wide viewport"
-                );
             }
         }
 

@@ -1268,7 +1268,7 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
         WorkspacePreset::SerialOnly => {
             let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
             let surface = dock_state.main_surface_mut();
-            surface.split_below(NodeIndex::root(), 0.72, vec![PanelTab::SendControl]);
+            surface.split_below(NodeIndex::root(), 0.68, vec![PanelTab::SendControl]);
             dock_state
         }
         WorkspacePreset::Oscilloscope => DockState::new(vec![PanelTab::Oscilloscope]),
@@ -1277,7 +1277,7 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
             let surface = dock_state.main_surface_mut();
             let [left_node, _right_node] =
                 surface.split_right(NodeIndex::root(), 0.46, vec![PanelTab::Oscilloscope]);
-            surface.split_below(left_node, 0.72, vec![PanelTab::SendControl]);
+            surface.split_below(left_node, 0.68, vec![PanelTab::SendControl]);
             dock_state
         }
     }
@@ -2079,5 +2079,158 @@ mod tests {
 
         let builder_no_icon = build_detached_viewport_builder(PanelTab::Terminal, None);
         assert!(builder_no_icon.icon.is_none());
+    }
+
+    #[test]
+    fn test_full_workbench_responsive_layout_across_window_sizes() {
+        let sizes = [
+            ("min_900x560", 900.0_f32, 560.0_f32, 92.0_f32, 86.0_f32),
+            (
+                "default_1280x820",
+                1280.0_f32,
+                820.0_f32,
+                92.0_f32,
+                50.0_f32,
+            ),
+            ("wide_1600x900", 1600.0_f32, 900.0_f32, 54.0_f32, 50.0_f32),
+            (
+                "fullscreen_1920x1080",
+                1920.0_f32,
+                1080.0_f32,
+                54.0_f32,
+                50.0_f32,
+            ),
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (label, w, h, max_toolbar_h, max_status_h) in sizes {
+                let (parts, _harness) = MockTransport::new_pair();
+                let session = SessionEngine::spawn_default(parts);
+                let mut app = new_headless_app_with_session(session);
+                app.theme_mode = mode;
+                app.cached_is_logging = false;
+                app.cached_periodic_running = false;
+
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, mode);
+                let palette = ThemePalette::for_mode(mode);
+
+                let mut top_rect = egui::Rect::NOTHING;
+                let mut bottom_rect = egui::Rect::NOTHING;
+                let mut central_rect = egui::Rect::NOTHING;
+
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    top_rect = egui::Panel::top("test_wb_top")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .inner_margin(egui::Margin::symmetric(12, 8)),
+                        )
+                        .show(ui, |ui| {
+                            render_toolbar(
+                                ui,
+                                &mut app.toolbar_state,
+                                &mut app.config,
+                                &app.transport_state,
+                                app.protocol_kind,
+                                app.workspace_preset,
+                                app.theme_mode,
+                                &palette,
+                            )
+                        })
+                        .response
+                        .rect;
+
+                    bottom_rect = egui::Panel::bottom("test_wb_bottom")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .inner_margin(egui::Margin::symmetric(12, 7)),
+                        )
+                        .show(ui, |ui| {
+                            let snapshot = StatusSnapshot {
+                                transport_state: &app.transport_state,
+                                config: &app.config,
+                                available_port_count: app.toolbar_state.ports.len(),
+                                stats: app.cached_stats,
+                                log_dropped: app.cached_log_dropped,
+                                log_errors: app.cached_log_errors,
+                                is_logging: app.cached_is_logging,
+                                has_session: app.session.is_some(),
+                            };
+                            render_status_bar(ui, &mut app.status_state, &snapshot, &palette)
+                        })
+                        .response
+                        .rect;
+
+                    let mut terminal_actions = Vec::new();
+                    let mut send_actions = Vec::new();
+                    let mut oscilloscope_actions = Vec::new();
+                    let mut detach_requests = Vec::new();
+
+                    central_rect = egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::central_panel(ui.style())
+                                .fill(palette.bg_base)
+                                .inner_margin(egui::Margin::same(theme::GRID_UNIT as i8)),
+                        )
+                        .show(ui, |ui| {
+                            let dock_style =
+                                theme::dock_style_for_mode(ui.style().as_ref(), app.theme_mode);
+                            let mut viewer = WorkbenchTabViewer {
+                                terminal_buffer: &mut app.terminal_buffer,
+                                waveform_store: &app.waveform_store,
+                                terminal_state: &mut app.terminal_state,
+                                send_state: &mut app.send_state,
+                                oscilloscope_state: &mut app.oscilloscope_state,
+                                protocol_kind: app.protocol_kind,
+                                transport_state: &app.transport_state,
+                                available_port_count: app.toolbar_state.ports.len(),
+                                is_periodic_running: app.cached_periodic_running,
+                                detached_tabs: &app.detached_tabs,
+                                active_viewports: &app.active_viewports,
+                                palette: &palette,
+                                terminal_actions: &mut terminal_actions,
+                                send_actions: &mut send_actions,
+                                oscilloscope_actions: &mut oscilloscope_actions,
+                                detach_requests: &mut detach_requests,
+                            };
+                            DockArea::new(&mut app.dock_state)
+                                .style(dock_style)
+                                .show_close_buttons(false)
+                                .show_leaf_close_all_buttons(false)
+                                .show_inside(ui, &mut viewer);
+                        })
+                        .response
+                        .rect;
+                });
+                out.textures_delta.clear();
+
+                assert!(
+                    top_rect.height() <= max_toolbar_h,
+                    "{mode:?} {label}: top toolbar too tall ({:.1}px > {max_toolbar_h:.1}px)",
+                    top_rect.height()
+                );
+                assert!(
+                    bottom_rect.height() <= max_status_h,
+                    "{mode:?} {label}: bottom status bar too tall ({:.1}px > {max_status_h:.1}px)",
+                    bottom_rect.height()
+                );
+                assert!(
+                    central_rect.height() >= 350.0,
+                    "{mode:?} {label}: central dock height unexpectedly compressed ({:.1}px)",
+                    central_rect.height()
+                );
+            }
+        }
     }
 }

@@ -656,6 +656,21 @@ fn format_frequency(freq_hz: Option<f64>) -> String {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct OscilloscopeLayoutProbe {
+    controls: Vec<(&'static str, Rect)>,
+    telemetry_rect: Option<Rect>,
+    empty_hint_rects: Vec<Rect>,
+}
+
+#[cfg(test)]
+impl OscilloscopeLayoutProbe {
+    fn record(&mut self, name: &'static str, rect: Rect) {
+        self.controls.push((name, rect));
+    }
+}
+
 /// Renders the 60 FPS real-time oscilloscope panel and returns any emitted [`OscilloscopeAction`]s.
 pub fn render_oscilloscope_panel(
     ui: &mut egui::Ui,
@@ -663,6 +678,25 @@ pub fn render_oscilloscope_panel(
     store: &WaveformStore,
     active_protocol: ProtocolKind,
     palette: &ThemePalette,
+) -> Vec<OscilloscopeAction> {
+    render_oscilloscope_panel_inner(
+        ui,
+        state,
+        store,
+        active_protocol,
+        palette,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn render_oscilloscope_panel_inner(
+    ui: &mut egui::Ui,
+    state: &mut OscilloscopeState,
+    store: &WaveformStore,
+    active_protocol: ProtocolKind,
+    palette: &ThemePalette,
+    #[cfg(test)] mut probe: Option<&mut OscilloscopeLayoutProbe>,
 ) -> Vec<OscilloscopeAction> {
     let mut actions = Vec::new();
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
@@ -672,6 +706,7 @@ pub fn render_oscilloscope_panel(
     // 1. Compact top oscilloscope control strip
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
         // Follow latest / Pause toggle
         let follow_btn = if state.follow_latest {
@@ -680,38 +715,51 @@ pub fn render_oscilloscope_panel(
                 .stroke(Stroke::NONE)
                 .corner_radius(control_radius)
         } else {
-            egui::Button::new(RichText::new("▶ 跟随最新").strong().color(palette.rx_green))
+            egui::Button::new(RichText::new("▶ 跟随").strong().color(palette.rx_green))
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0, palette.rx_green))
                 .corner_radius(control_radius)
         };
-        if ui
-            .add(follow_btn)
-            .on_hover_text(if state.follow_latest {
-                "暂停实时滚动，自由拖拽缩放回看全部历史波形"
-            } else {
-                "恢复实时滚动并锁定时间窗右缘（双击画布亦可快速恢复）"
-            })
-            .clicked()
-        {
+        let follow_resp = ui.add(follow_btn).on_hover_text(if state.follow_latest {
+            "暂停实时滚动，自由拖拽缩放回看全部历史波形"
+        } else {
+            "恢复实时滚动并锁定时间窗右缘（双击画布亦可快速恢复）"
+        });
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("follow", follow_resp.rect);
+        }
+        if follow_resp.clicked() {
             state.set_follow_latest(!state.follow_latest);
         }
 
-        // Time window preset selector
-        ui.label(RichText::new("窗宽").color(palette.text_muted));
-        egui::ComboBox::from_id_salt("oscilloscope_time_window")
-            .selected_text(state.time_window.label())
-            .width(56.0)
-            .show_ui(ui, |ui| {
-                for win in TimeWindow::ALL_OPTIONS {
-                    if ui
-                        .selectable_value(&mut state.time_window, win, win.label())
-                        .clicked()
-                    {
-                        state.set_follow_latest(true);
+        // Time window preset selector (label + dropdown grouped atomically so they never split)
+        let win_group_resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(
+                egui::Label::new(RichText::new("窗宽").color(palette.text_muted))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            egui::ComboBox::from_id_salt("oscilloscope_time_window")
+                .selected_text(state.time_window.label())
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    for win in TimeWindow::ALL_OPTIONS {
+                        if ui
+                            .selectable_value(&mut state.time_window, win, win.label())
+                            .clicked()
+                        {
+                            state.set_follow_latest(true);
+                        }
                     }
-                }
-            });
+                });
+        });
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("time_window", win_group_resp.response.rect);
+        }
+        #[cfg(not(test))]
+        drop(win_group_resp);
 
         // Y-axis auto-fit / lock toggle
         let y_fit_btn = egui::Button::new(
@@ -742,50 +790,53 @@ pub fn render_oscilloscope_panel(
             },
         ))
         .corner_radius(control_radius);
-        if ui
+        let y_fit_resp = ui
             .add_enabled(!state.normalized_overlay, y_fit_btn)
             .on_hover_text("切换 Y 轴自动适配可视极值或保持手动缩放锁定")
-            .on_disabled_hover_text("已开启归一化叠显，Y 轴固定在 [0, 1] 归一化量程")
-            .clicked()
-        {
+            .on_disabled_hover_text("已开启归一化叠显，Y 轴固定在 [0, 1] 归一化量程");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("y_auto_fit", y_fit_resp.rect);
+        }
+        if y_fit_resp.clicked() {
             state.y_auto_fit = !state.y_auto_fit;
         }
 
         // Normalized Overlay toggle
-        let norm_btn = egui::Button::new(RichText::new("归一化叠显").color(
-            if state.normalized_overlay {
+        let norm_btn =
+            egui::Button::new(RichText::new("归一化").color(if state.normalized_overlay {
                 palette.accent_fg
             } else {
                 palette.text_primary
-            },
-        ))
-        .fill(if state.normalized_overlay {
-            palette.accent
-        } else {
-            palette.bg_elevated
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if state.normalized_overlay {
+            }))
+            .fill(if state.normalized_overlay {
                 palette.accent
             } else {
-                palette.border
-            },
-        ))
-        .corner_radius(control_radius);
-        if ui
-            .add(norm_btn)
-            .on_hover_text(
-                "将各通道独立归一化到 [0, 1] 同屏对比相位与形态（游标 ΔY 仍显示真实物理量）",
-            )
-            .clicked()
-        {
+                palette.bg_elevated
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if state.normalized_overlay {
+                    palette.accent
+                } else {
+                    palette.border
+                },
+            ))
+            .corner_radius(control_radius);
+        let norm_resp = ui.add(norm_btn).on_hover_text(
+            "将各通道独立归一化到 [0, 1] 同屏对比相位与形态（游标 ΔY 仍显示真实物理量）",
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("normalize", norm_resp.rect);
+        }
+        if norm_resp.clicked() {
             state.normalized_overlay = !state.normalized_overlay;
         }
 
         // Dual Cursors A/B toggle
         let cursor_btn =
-            egui::Button::new(RichText::new("双游标 A/B").color(if state.cursors_enabled {
+            egui::Button::new(RichText::new("双游标").color(if state.cursors_enabled {
                 palette.accent_fg
             } else {
                 palette.text_primary
@@ -804,18 +855,19 @@ pub fn render_oscilloscope_panel(
                 },
             ))
             .corner_radius(control_radius);
-        if ui
+        let cursor_resp = ui
             .add(cursor_btn)
-            .on_hover_text("开启/关闭可拖拽测量游标 A/B，吸附原始缓冲测算 ΔX、ΔY 与频率")
-            .clicked()
-        {
+            .on_hover_text("开启/关闭可拖拽测量游标 A/B，吸附原始缓冲测算 ΔX、ΔY 与频率");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("cursors", cursor_resp.rect);
+        }
+        if cursor_resp.clicked() {
             state.set_cursors_enabled(!state.cursors_enabled);
         }
 
-        ui.separator();
-
-        // Clear waveform button
-        if ui
+        // Clear waveform & Export CSV action buttons
+        let clear_resp = ui
             .add_enabled(
                 !store.is_empty(),
                 egui::Button::new(RichText::new("清屏").color(palette.text_primary))
@@ -823,14 +875,16 @@ pub fn render_oscilloscope_panel(
                     .stroke(Stroke::new(1.0, palette.border))
                     .corner_radius(control_radius),
             )
-            .on_hover_text("清空示波器历史缓冲波形")
-            .clicked()
-        {
+            .on_hover_text("清空示波器历史缓冲波形");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("clear", clear_resp.rect);
+        }
+        if clear_resp.clicked() {
             actions.push(OscilloscopeAction::ClearWaveform);
         }
 
-        // Export CSV button
-        if ui
+        let export_resp = ui
             .add_enabled(
                 !store.is_empty(),
                 egui::Button::new(RichText::new("导出 CSV").color(palette.text_primary))
@@ -839,8 +893,12 @@ pub fn render_oscilloscope_panel(
                     .corner_radius(control_radius),
             )
             .on_hover_text("将当前原始高精度波形缓冲导出为标准 RFC-4180 CSV 文件")
-            .on_disabled_hover_text("暂无可导出的波形数据")
-            .clicked()
+            .on_disabled_hover_text("暂无可导出的波形数据");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("export_csv", export_resp.rect);
+        }
+        if export_resp.clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .set_title("导出波形数据 (CSV)")
                 .set_file_name("baudcraft_waveform.csv")
@@ -850,18 +908,29 @@ pub fn render_oscilloscope_panel(
             actions.push(OscilloscopeAction::ExportCsv(path));
         }
 
-        // Compact telemetry pill
-        ui.label(
-            RichText::new(format!(
-                "{} · {} 点 / {} 通道",
-                protocol_display_name(active_protocol),
-                store.len(),
-                channel_count
-            ))
-            .small()
-            .monospace()
-            .color(palette.text_muted),
+        // Compact telemetry pill: strictly non-wrapping so it moves intact to the next row
+        // on narrow splits instead of splitting mid-sentence.
+        let telemetry_resp = ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{} · {} 点 / {} 通道",
+                    protocol_display_name(active_protocol),
+                    store.len(),
+                    channel_count
+                ))
+                .small()
+                .monospace()
+                .color(palette.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
         );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("telemetry", telemetry_resp.rect);
+            p.telemetry_rect = Some(telemetry_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(telemetry_resp);
     });
 
     // 2. Channel legend strip (visibility checkbox, color dot, latest readout, primary selector)
@@ -941,7 +1010,13 @@ pub fn render_oscilloscope_panel(
 
     // 3. Empty state with protocol guidance
     if store.is_empty() {
-        render_empty_state(ui, active_protocol, palette);
+        render_empty_state(
+            ui,
+            active_protocol,
+            palette,
+            #[cfg(test)]
+            &mut probe,
+        );
         return actions;
     }
 
@@ -1274,71 +1349,100 @@ fn render_cursor_readout_strip(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
-                ui.label(
-                    RichText::new(format!("● {primary_name}"))
-                        .small()
-                        .strong()
-                        .monospace()
-                        .color(primary_color),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("● {primary_name}"))
+                            .small()
+                            .strong()
+                            .monospace()
+                            .color(primary_color),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 if let Some(m) = measurement {
-                    ui.label(
-                        RichText::new(format!(
-                            "A: t={:.4}s  y={}",
-                            m.cursor_a.time_sec,
-                            format_value_compact(m.cursor_a.value)
-                        ))
-                        .small()
-                        .monospace()
-                        .color(palette.accent),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "B: t={:.4}s  y={}",
-                            m.cursor_b.time_sec,
-                            format_value_compact(m.cursor_b.value)
-                        ))
-                        .small()
-                        .monospace()
-                        .color(palette.tx_amber),
-                    );
-                    ui.label(
-                        RichText::new(format!("ΔX: {}", format_delta_time(m.delta_t_sec)))
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "A: t={:.4}s  y={}",
+                                m.cursor_a.time_sec,
+                                format_value_compact(m.cursor_a.value)
+                            ))
                             .small()
                             .monospace()
-                            .strong()
-                            .color(palette.text_primary),
+                            .color(palette.accent),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "B: t={:.4}s  y={}",
+                                m.cursor_b.time_sec,
+                                format_value_compact(m.cursor_b.value)
+                            ))
+                            .small()
+                            .monospace()
+                            .color(palette.tx_amber),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("ΔX: {}", format_delta_time(m.delta_t_sec)))
+                                .small()
+                                .monospace()
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     let dy_suffix = if state.normalized_overlay {
                         " (物理量)"
                     } else {
                         ""
                     };
-                    ui.label(
-                        RichText::new(format!("ΔY: {}{dy_suffix}", format_delta_value(m.delta_y)))
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "ΔY: {}{dy_suffix}",
+                                format_delta_value(m.delta_y)
+                            ))
                             .small()
                             .monospace()
                             .strong()
                             .color(palette.text_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
                     );
-                    ui.label(
-                        RichText::new(format!("f: {}", format_frequency(m.frequency_hz)))
-                            .small()
-                            .monospace()
-                            .color(palette.rx_green),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("f: {}", format_frequency(m.frequency_hz)))
+                                .small()
+                                .monospace()
+                                .color(palette.rx_green),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 } else {
-                    ui.label(
-                        RichText::new("主通道暂无可吸附的有效采样点")
-                            .small()
-                            .color(palette.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("主通道暂无可吸附的有效采样点")
+                                .small()
+                                .color(palette.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 }
             });
         });
 }
 
-fn render_empty_state(ui: &mut egui::Ui, active_protocol: ProtocolKind, palette: &ThemePalette) {
+fn render_empty_state(
+    ui: &mut egui::Ui,
+    active_protocol: ProtocolKind,
+    palette: &ThemePalette,
+    #[cfg(test)] probe: &mut Option<&mut OscilloscopeLayoutProbe>,
+) {
     let available = ui.available_size();
     egui::Frame::new()
         .fill(palette.input_bg())
@@ -1353,21 +1457,24 @@ fn render_empty_state(ui: &mut egui::Ui, active_protocol: ProtocolKind, palette:
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(12.0);
-                    let (title, subtitle, hint) = match active_protocol {
+                    let (title, subtitle, hints): (&str, &str, &[&str]) = match active_protocol {
                         ProtocolKind::Raw => (
                             "示波器待机 — 当前为 Raw 透传模式",
                             "请在顶部工具栏将「协议」切换为 FireWater CSV 或 JustFloat 二进制，实时解析串口流并绘制波形。",
-                            "示例 FireWater 帧:  ch1,ch2,ch3\\n    |    JustFloat 帧:  N × f32(LE) + 00 00 80 7F",
+                            &[
+                                "FireWater 示例:  ch1,ch2,ch3\\n",
+                                "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
+                            ],
                         ),
                         ProtocolKind::FireWater => (
                             "等待 FireWater CSV 波形数据...",
                             "打开串口并接收逗号分隔数值行（如 1.25,3.30,-0.45\\n）后，示波器将以 60 FPS 自动绘制。",
-                            "支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。",
+                            &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
                         ),
                         ProtocolKind::JustFloat => (
                             "等待 JustFloat 二进制波形数据...",
                             "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，示波器将以 60 FPS 自动绘制。",
-                            "支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。",
+                            &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
                         ),
                     };
                     ui.label(
@@ -1379,12 +1486,23 @@ fn render_empty_state(ui: &mut egui::Ui, active_protocol: ProtocolKind, palette:
                     ui.add_space(6.0);
                     ui.label(RichText::new(subtitle).color(palette.text_muted));
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(hint)
-                            .small()
-                            .monospace()
-                            .color(palette.accent),
-                    );
+                    for (idx, hint) in hints.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(3.0);
+                        }
+                        let resp = ui.label(
+                            RichText::new(*hint)
+                                .small()
+                                .monospace()
+                                .color(palette.accent),
+                        );
+                        #[cfg(test)]
+                        if let Some(p) = probe.as_deref_mut() {
+                            p.empty_hint_rects.push(resp.rect);
+                        }
+                        #[cfg(not(test))]
+                        drop(resp);
+                    }
                 });
             });
         });
@@ -2539,5 +2657,93 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn test_oscilloscope_responsive_control_strip_and_empty_hints_never_break_mid_phrase() {
+        let store = WaveformStore::new(64);
+        // Simulate right-pane widths across 900px, 1280px, 1600px, and 1920px Workbench splits
+        for (label, pane_width) in [
+            ("split_900_right", 450.0_f32),
+            ("split_1280_right", 640.0_f32),
+            ("split_1600_right", 820.0_f32),
+            ("split_1920_right", 1000.0_f32),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+            let palette = ThemePalette::for_mode(ThemeMode::Light);
+            let mut state = OscilloscopeState::new();
+            let mut probe = OscilloscopeLayoutProbe::default();
+            let mut panel_rect = Rect::NOTHING;
+
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(pane_width, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::central_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .inner_margin(egui::Margin::same(10)),
+                        )
+                        .show(ui, |ui| {
+                            render_oscilloscope_panel_inner(
+                                ui,
+                                &mut state,
+                                &store,
+                                ProtocolKind::Raw,
+                                &palette,
+                                Some(&mut probe),
+                            );
+                        });
+                    panel_rect = resp.response.rect;
+                },
+            );
+
+            // All controls must stay within panel horizontal bounds with zero pairwise overlap
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= panel_rect.left() - 0.5
+                        && rect.right() <= panel_rect.right() + 0.5,
+                    "{label}: control '{name}' overflowed bounds: rect={rect:?}, panel={panel_rect:?}"
+                );
+            }
+            for i in 0..probe.controls.len() {
+                for j in (i + 1)..probe.controls.len() {
+                    let (na, ra) = probe.controls[i];
+                    let (nb, rb) = probe.controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            // Telemetry pill (`Raw 透传 · 0 点 / 0 通道`) must NEVER split across two text lines
+            let tel_rect = probe.telemetry_rect.expect("telemetry rect recorded");
+            assert!(
+                tel_rect.height() <= 22.0,
+                "{label}: telemetry label wrapped mid-phrase! rect={tel_rect:?}"
+            );
+
+            // Raw empty state must render two separate clean single-line protocol example hints
+            assert_eq!(
+                probe.empty_hint_rects.len(),
+                2,
+                "{label}: expected two separate Raw protocol example lines"
+            );
+            for (idx, hint_rect) in probe.empty_hint_rects.iter().enumerate() {
+                assert!(
+                    hint_rect.height() <= 22.0,
+                    "{label}: empty hint line {idx} wrapped awkwardly! rect={hint_rect:?}"
+                );
+            }
+        }
     }
 }
