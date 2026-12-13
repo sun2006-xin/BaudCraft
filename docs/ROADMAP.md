@@ -31,7 +31,7 @@
 
 ---
 
-## M2：实时波形与协议解析（Real-Time Plotter & Codecs）
+## M2：实时波形、双主题与协议解析（Real-Time Plotter & Dual Theme） — ✅ 已完成（v0.2.0）
 
 **目标**：实现同屏收发与高性能多通道实时波形绘制，对标并优化 VOFA+ 的核心调参体验。
 
