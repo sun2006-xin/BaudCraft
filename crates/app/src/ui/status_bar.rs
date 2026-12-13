@@ -347,11 +347,29 @@ fn render_telemetry_section(
             #[cfg(not(test))]
             drop(badge_resp);
 
-            ui.add(
-                egui::Label::new(RichText::new(&err_str).color(palette.alert_red))
-                    .wrap_mode(egui::TextWrapMode::Truncate),
-            )
-            .on_hover_text(&err_str);
+            // Bound long driver error strings to 240px so they never blow out the row width;
+            // the complete error message remains readable via hover tooltip.
+            let err_max_w = 240.0;
+            let err_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(err_max_w, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(err_max_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(&err_str).color(palette.alert_red))
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&err_str)
+                    },
+                )
+                .inner;
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("error_detail", err_resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(err_resp);
 
             let reconnect_btn =
                 egui::Button::new(RichText::new("一键重连").strong().color(palette.accent_fg))
@@ -533,7 +551,8 @@ fn render_capture_section(
     drop(label_resp);
 
     let mut selected_fmt = state.log_format;
-    let fmt_width = 82.0;
+    // 96px guarantees full visibility for both ".bin 原始" and ".log 文本" without ellipsis truncation.
+    let fmt_width = 96.0;
     let fmt_resp = ui
         .allocate_ui_with_layout(
             Vec2::new(fmt_width, ui.spacing().interact_size.y),
@@ -575,13 +594,15 @@ fn render_capture_section(
 
     // Reserve guaranteed horizontal budget for the action button (+ recording indicator)
     // so `开始落盘` / `停止落盘` never gets pushed onto an orphan line.
-    let btn_reserve = if snapshot.is_logging { 156.0 } else { 94.0 };
+    let btn_reserve = if snapshot.is_logging { 138.0 } else { 82.0 };
+    let path_min_width = if snapshot.is_logging { 104.0 } else { 120.0 };
     let remaining = ui.available_size_before_wrap().x;
-    let path_width = (remaining - btn_reserve).clamp(120.0, path_max_width);
+    let path_width = (remaining - btn_reserve).clamp(path_min_width, path_max_width);
 
     let path_resp = ui.add_enabled(
         !snapshot.is_logging,
         egui::TextEdit::singleline(&mut state.log_path_input)
+            .id_salt("status_log_path_input")
             .desired_width(path_width)
             .hint_text("抓包文件保存路径..."),
     );
@@ -726,13 +747,28 @@ fn render_status_bar_inner(
                 #[cfg(test)]
                 &mut probe,
             );
-            ui.separator();
+
+            // Runtime guard: if high-throughput numbers, long COM names, or long error strings
+            // leave less horizontal room than the full atomic capture group needs, wrap the entire
+            // capture group cleanly onto Row 2 via `end_row()` so `开始落盘`/`停止落盘` never orphans.
+            let capture_prefix_width = 178.0; // separator + `落盘抓包` + 96px format combo + spacings
+            let btn_reserve = if snapshot.is_logging { 138.0 } else { 82.0 };
+            let path_min_width = if snapshot.is_logging { 104.0 } else { 120.0 };
+            let min_capture_width = capture_prefix_width + path_min_width + btn_reserve;
+            let path_max_width = if ui.available_size_before_wrap().x >= min_capture_width {
+                ui.separator();
+                220.0
+            } else {
+                ui.end_row();
+                320.0
+            };
+
             render_capture_section(
                 ui,
                 state,
                 snapshot,
                 control_radius,
-                220.0,
+                path_max_width,
                 palette,
                 &mut actions,
                 #[cfg(test)]
@@ -969,17 +1005,15 @@ mod tests {
                 is_logging,
                 has_session: matches!(transport_state, TransportState::Connected),
             };
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
             let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::Vec2::new(width, 200.0),
-                )),
+                screen_rect: Some(screen_rect),
                 ..Default::default()
             };
             let mut probe = StatusBarLayoutProbe::default();
-            let mut panel_rect = egui::Rect::NOTHING;
             let mut out = ctx.run_ui(raw_input, |ui| {
-                let resp = egui::Panel::bottom("test_status_responsive")
+                egui::Panel::bottom("test_status_responsive")
                     .frame(
                         egui::Frame::side_top_panel(ui.style())
                             .fill(palette.bg_panel)
@@ -995,16 +1029,15 @@ mod tests {
                             Some(&mut probe),
                         )
                     });
-                panel_rect = resp.response.rect;
             });
             out.textures_delta.clear();
 
-            // Bounds and zero overlap checks
+            // Strict bounds against fixed `screen_rect` and zero overlap checks
             for (name, rect) in &probe.controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5
-                        && rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: control '{name}' out of horizontal bounds: rect={rect:?}, panel={panel_rect:?}"
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: control '{name}' out of horizontal screen_rect: rect={rect:?}, screen={screen_rect:?}"
                 );
             }
             for i in 0..probe.controls.len() {
@@ -1039,6 +1072,138 @@ mod tests {
                 probe.used_single_row,
                 probe.controls
             );
+        }
+    }
+
+    #[test]
+    fn test_status_bar_high_throughput_logging_and_long_error_never_orphan_log_button() {
+        let cases = [
+            (
+                "1280_high_throughput_long_port_logging",
+                1280.0_f32,
+                "COM128",
+                TransportState::Connected,
+                SessionStatsSnapshot {
+                    rx_bytes: 9_999_999_999,
+                    tx_bytes: 888_888_888,
+                    rx_bps: 12_345_678.0,
+                    tx_bps: 4_567_890.0,
+                    rx_dropped: 12_345,
+                    tx_dropped: 678,
+                    waveform_dropped: 9_876,
+                    decode_errors: 54_321,
+                },
+                true,
+            ),
+            (
+                "1280_very_long_error_message",
+                1280.0_f32,
+                "COM12",
+                TransportState::Error(baudcraft_core::TransportError::Io(
+                    "Windows Win32 CreateFileW failed on \\\\.\\COM12: 拒绝访问 (OS Error 5) — 端口可能被其他串口助手或调试器占用".to_string(),
+                )),
+                SessionStatsSnapshot::default(),
+                false,
+            ),
+            (
+                "1600_very_long_error_message",
+                1600.0_f32,
+                "COM12",
+                TransportState::Error(baudcraft_core::TransportError::Io(
+                    "Windows Win32 CreateFileW failed on \\\\.\\COM12: 拒绝访问 (OS Error 5) — 端口可能被其他串口助手或调试器占用".to_string(),
+                )),
+                SessionStatsSnapshot::default(),
+                false,
+            ),
+        ];
+
+        for (label, width, port_name, transport_state, stats, is_logging) in cases {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            let mut state = StatusBarState::default();
+            let config = SerialConfig {
+                port_name: port_name.to_string(),
+                baud_rate: 2_000_000,
+                ..SerialConfig::default()
+            };
+            let snapshot = StatusSnapshot {
+                transport_state: &transport_state,
+                config: &config,
+                available_port_count: 1,
+                stats,
+                log_dropped: 0,
+                log_errors: 0,
+                is_logging,
+                has_session: matches!(transport_state, TransportState::Connected),
+            };
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
+            let mut probe = StatusBarLayoutProbe::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("test_status_stress")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .inner_margin(egui::Margin::symmetric(12, 7)),
+                        )
+                        .show(ui, |ui| {
+                            render_status_bar_inner(
+                                ui,
+                                &mut state,
+                                &snapshot,
+                                &palette,
+                                Some(&mut probe),
+                            )
+                        });
+                },
+            );
+            out.textures_delta.clear();
+
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: '{name}' overflowed screen_rect! rect={rect:?}, screen={screen_rect:?}"
+                );
+            }
+            for i in 0..probe.controls.len() {
+                for j in (i + 1)..probe.controls.len() {
+                    let (na, ra) = probe.controls[i];
+                    let (nb, rb) = probe.controls[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                    );
+                }
+            }
+
+            let label_y = probe.rect_of("log_label").expect("log_label").center().y;
+            let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
+            let path_y = probe.rect_of("log_path").expect("log_path").center().y;
+            let btn_y = probe
+                .rect_of("log_action_btn")
+                .expect("log_action_btn")
+                .center()
+                .y;
+            assert!(
+                (label_y - fmt_y).abs() < 8.0
+                    && (fmt_y - path_y).abs() < 8.0
+                    && (path_y - btn_y).abs() < 8.0,
+                "{label}: capture group split or orphaned action button! label_y={label_y}, fmt_y={fmt_y}, path_y={path_y}, btn_y={btn_y}"
+            );
+            if let Some(active_rect) = probe.rect_of("log_active_badge") {
+                assert!(
+                    (active_rect.center().y - btn_y).abs() < 8.0,
+                    "{label}: recording badge split from stop button! active={active_rect:?}, btn_y={btn_y}"
+                );
+            }
         }
     }
 }

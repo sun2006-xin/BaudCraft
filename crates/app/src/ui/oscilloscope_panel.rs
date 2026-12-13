@@ -733,33 +733,39 @@ fn render_oscilloscope_panel_inner(
             state.set_follow_latest(!state.follow_latest);
         }
 
-        // Time window preset selector (label + dropdown grouped atomically so they never split)
-        let win_group_resp = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add(
-                egui::Label::new(RichText::new("窗宽").color(palette.text_muted))
-                    .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            egui::ComboBox::from_id_salt("oscilloscope_time_window")
-                .selected_text(state.time_window.label())
-                .width(52.0)
-                .show_ui(ui, |ui| {
-                    for win in TimeWindow::ALL_OPTIONS {
-                        if ui
-                            .selectable_value(&mut state.time_window, win, win.label())
-                            .clicked()
-                        {
-                            state.set_follow_latest(true);
-                        }
+        // Time window preset selector (guarded by `end_row()` so label + dropdown stay paired
+        // without nesting `ui.horizontal` inside `horizontal_wrapped`).
+        if ui.available_size_before_wrap().x < 92.0 {
+            ui.end_row();
+        }
+        let win_label_resp = ui.add(
+            egui::Label::new(RichText::new("窗宽").color(palette.text_muted))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        let win_combo_resp = egui::ComboBox::from_id_salt("oscilloscope_time_window")
+            .selected_text(state.time_window.label())
+            .width(52.0)
+            .show_ui(ui, |ui| {
+                for win in TimeWindow::ALL_OPTIONS {
+                    if ui
+                        .selectable_value(&mut state.time_window, win, win.label())
+                        .clicked()
+                    {
+                        state.set_follow_latest(true);
                     }
-                });
-        });
+                }
+            })
+            .response;
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
-            p.record("time_window", win_group_resp.response.rect);
+            p.record("time_window_label", win_label_resp.rect);
+            p.record("time_window", win_combo_resp.rect);
         }
         #[cfg(not(test))]
-        drop(win_group_resp);
+        {
+            drop(win_label_resp);
+            drop(win_combo_resp);
+        }
 
         // Y-axis auto-fit / lock toggle
         let y_fit_btn = egui::Button::new(
@@ -2674,19 +2680,16 @@ mod tests {
             let palette = ThemePalette::for_mode(ThemeMode::Light);
             let mut state = OscilloscopeState::new();
             let mut probe = OscilloscopeLayoutProbe::default();
-            let mut panel_rect = Rect::NOTHING;
+            let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pane_width, 520.0));
 
             let _ = run_headless_frame(
                 &ctx,
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        Pos2::ZERO,
-                        Vec2::new(pane_width, 520.0),
-                    )),
+                    screen_rect: Some(screen_rect),
                     ..Default::default()
                 },
                 |ui| {
-                    let resp = egui::CentralPanel::default()
+                    egui::CentralPanel::default()
                         .frame(
                             egui::Frame::central_panel(ui.style())
                                 .fill(palette.bg_panel)
@@ -2702,16 +2705,15 @@ mod tests {
                                 Some(&mut probe),
                             );
                         });
-                    panel_rect = resp.response.rect;
                 },
             );
 
-            // All controls must stay within panel horizontal bounds with zero pairwise overlap
+            // Strictly assert against fixed `screen_rect` (never self-expanding CentralPanel rect)
             for (name, rect) in &probe.controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5
-                        && rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: control '{name}' overflowed bounds: rect={rect:?}, panel={panel_rect:?}"
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: control '{name}' overflowed screen_rect: rect={rect:?}, screen={screen_rect:?}"
                 );
             }
             for i in 0..probe.controls.len() {
@@ -2739,6 +2741,11 @@ mod tests {
                 "{label}: expected two separate Raw protocol example lines"
             );
             for (idx, hint_rect) in probe.empty_hint_rects.iter().enumerate() {
+                assert!(
+                    hint_rect.left() >= screen_rect.left() - 0.5
+                        && hint_rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: empty hint line {idx} overflowed screen_rect! rect={hint_rect:?}, screen={screen_rect:?}"
+                );
                 assert!(
                     hint_rect.height() <= 22.0,
                     "{label}: empty hint line {idx} wrapped awkwardly! rect={hint_rect:?}"

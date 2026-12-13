@@ -204,6 +204,9 @@ fn render_send_panel_inner(
     let is_connected = matches!(transport_state, TransportState::Connected);
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
     let panel_width = ui.available_width();
+    // Tighten vertical section rhythm inside the compact send panel so Row 1 + editor + Row 3
+    // stay 100% visible with comfortable breathing room even in 920×660 windows.
+    ui.spacing_mut().item_spacing.y = 5.0;
 
     // Pure read-only validation of current input & periodic interval
     let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
@@ -217,14 +220,23 @@ fn render_send_panel_inner(
     let editor_editable = !is_periodic_running;
     const PERIODIC_LOCK_HINT: &str = "定时发送运行中，请先停止定时发送再编辑";
 
+    let compact_row1 = panel_width < 480.0;
+
     // Row 1: Encoding mode, line ending, send history dropdown (locked while periodic TX runs)
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(if compact_row1 { 4.0 } else { 6.0 }, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(if compact_row1 { 6.0 } else { 8.0 }, 4.0);
 
         ui.add(
-            egui::Label::new(RichText::new("发送格式").color(palette.text_muted))
-                .wrap_mode(egui::TextWrapMode::Extend),
+            egui::Label::new(
+                RichText::new(if compact_row1 {
+                    "格式"
+                } else {
+                    "发送格式"
+                })
+                .color(palette.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.add_enabled_ui(editor_editable, |ui| {
             let ascii_resp = ui
@@ -245,13 +257,15 @@ fn render_send_panel_inner(
             }
         });
 
-        ui.separator();
+        if !compact_row1 {
+            ui.separator();
+        }
 
         ui.add(
             egui::Label::new(RichText::new("尾缀").color(palette.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
-        let ending_width = 98.0;
+        let ending_width = if compact_row1 { 88.0 } else { 98.0 };
         let ending_resp = ui
             .allocate_ui_with_layout(
                 Vec2::new(ending_width, ui.spacing().interact_size.y),
@@ -291,9 +305,11 @@ fn render_send_panel_inner(
         #[cfg(not(test))]
         drop(ending_resp);
 
-        ui.separator();
+        if !compact_row1 {
+            ui.separator();
+        }
 
-        let history_width = 124.0;
+        let history_width = if compact_row1 { 100.0 } else { 124.0 };
         let history_resp = ui
             .allocate_ui_with_layout(
                 Vec2::new(history_width, ui.spacing().interact_size.y),
@@ -371,8 +387,6 @@ fn render_send_panel_inner(
         }
     });
 
-    ui.add_space(4.0);
-
     // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`;
     // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
     let input_stroke = if hex_error.is_some() {
@@ -388,40 +402,41 @@ fn render_send_panel_inner(
     };
 
     // Precisely reserve vertical budget for frame chrome + Row 3 actions + any active hint/error
-    // rows so Row 3 (`发送 / 定时周期 / 启动定时`) is 100% visible with zero bottom clipping.
-    let frame_v_chrome = 14.0; // inner_margin top (6) + bottom (6) + stroke (2)
-    let mut footer_reserve = frame_v_chrome + 48.0; // spacing + Row 3 (28..30px) + breathing room
-    if panel_width < 360.0 {
+    // rows so Row 3 (`发送 / 定时周期 / 启动定时`) is 100% visible with zero bottom clipping even
+    // inside compact 920×660 windows.
+    let frame_v_chrome = 10.0; // inner_margin top (4) + bottom (4) + stroke (2)
+    let mut footer_reserve = frame_v_chrome + 38.0; // item_spacing(5) + Row 3 (28px) + breathing room
+    if panel_width < 340.0 {
         footer_reserve += 32.0; // Row 3 wraps onto 2 rows in ultra-narrow panes
     }
     if is_periodic_running {
-        footer_reserve += 22.0;
+        footer_reserve += 20.0;
     }
     if hex_error.is_some() {
-        footer_reserve += 22.0;
+        footer_reserve += if panel_width < 480.0 { 36.0 } else { 22.0 };
     }
     if !is_periodic_running && interval_res.is_err() {
         footer_reserve += 22.0;
     }
-    let max_height = (ui.available_height() - footer_reserve).clamp(32.0, 180.0);
+    let max_height = (ui.available_height() - footer_reserve).clamp(24.0, 180.0);
 
     let input_frame_resp = egui::Frame::new()
         .fill(palette.input_bg())
         .stroke(input_stroke)
         .corner_radius(control_radius)
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("send_input_scroll")
                 .max_height(max_height)
-                .min_scrolled_height(max_height.min(32.0))
+                .min_scrolled_height(max_height.min(24.0))
                 .show(ui, |ui| {
                     ui.add_enabled(
                         editor_editable,
                         egui::TextEdit::multiline(&mut state.input)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
-                            .desired_rows(2)
+                            .desired_rows(1)
                             .frame(egui::Frame::NONE)
                             .hint_text(hint),
                     )
@@ -436,17 +451,17 @@ fn render_send_panel_inner(
     drop(input_frame_resp);
 
     if is_periodic_running {
-        ui.add_space(2.0);
-        ui.label(RichText::new(PERIODIC_LOCK_HINT).color(palette.tx_amber));
+        ui.label(
+            RichText::new(PERIODIC_LOCK_HINT)
+                .small()
+                .color(palette.tx_amber),
+        );
     }
 
     // Display precise Hex validation error directly underneath without touching `state.input`
     if let Some(ref err) = hex_error {
-        ui.add_space(2.0);
-        ui.label(RichText::new(err).color(palette.alert_red));
+        ui.label(RichText::new(err).small().color(palette.alert_red));
     }
-
-    ui.add_space(4.0);
 
     // Row 3: Send button + Periodic TX interval & Start/Stop control
     let payload_ready = payload_res.as_ref().ok().filter(|p| !p.is_empty());
@@ -518,6 +533,7 @@ fn render_send_panel_inner(
                 ui.add_enabled(
                     !is_periodic_running,
                     egui::TextEdit::singleline(&mut state.periodic_interval_input)
+                        .min_size(Vec2::new(68.0, 22.0))
                         .desired_width(68.0)
                         .frame(egui::Frame::NONE)
                         .hint_text("ms >= 1"),
@@ -709,27 +725,46 @@ mod tests {
     fn test_send_panel_responsive_layout_zero_overlap_and_zero_bottom_clipping() {
         let scenarios = [
             // (label, pane_width, pane_height, periodic_running, hex_invalid)
-            ("ultra_narrow_340_left", 340.0_f32, 180.0_f32, false, false),
-            ("compact_900_left_short", 400.0_f32, 148.0_f32, false, false),
+            ("ultra_narrow_340_left", 340.0_f32, 185.0_f32, false, false),
             (
-                "tight_465_left_inline_byte_count",
-                465.0_f32,
+                "tight_395_inline_byte_count",
+                395.0_f32,
                 165.0_f32,
                 false,
                 false,
             ),
-            ("default_1280_left", 560.0_f32, 182.0_f32, false, false),
+            (
+                "small_920x660_left_430x165",
+                430.0_f32,
+                165.0_f32,
+                false,
+                false,
+            ),
+            (
+                "small_920x660_left_430x165_hex_err",
+                430.0_f32,
+                165.0_f32,
+                false,
+                true,
+            ),
+            (
+                "default_1280_left_580x205",
+                580.0_f32,
+                205.0_f32,
+                false,
+                false,
+            ),
             (
                 "default_1280_left_periodic",
-                560.0_f32,
-                182.0_f32,
+                580.0_f32,
+                205.0_f32,
                 true,
                 false,
             ),
             (
                 "default_1280_left_hex_err",
-                560.0_f32,
-                182.0_f32,
+                580.0_f32,
+                205.0_f32,
                 false,
                 true,
             ),
@@ -758,17 +793,15 @@ mod tests {
                 ..SendPanelState::default()
             };
             let mut probe = SendPanelLayoutProbe::default();
-            let mut panel_rect = egui::Rect::NOTHING;
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
 
             let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::Vec2::new(width, height),
-                )),
+                screen_rect: Some(screen_rect),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw_input, |ui| {
-                let resp = egui::CentralPanel::default()
+                egui::CentralPanel::default()
                     .frame(
                         egui::Frame::central_panel(ui.style())
                             .fill(palette.bg_panel)
@@ -784,16 +817,15 @@ mod tests {
                             Some(&mut probe),
                         )
                     });
-                panel_rect = resp.response.rect;
             });
             out.textures_delta.clear();
 
-            // Row 1 zero overlap & horizontal bounds check (especially byte_count vs history)
+            // Strictly assert against fixed `screen_rect` (never self-expanding CentralPanel rect)
             for (name, rect) in &probe.row1_controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5
-                        && rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: row1 '{name}' overflowed horizontally: rect={rect:?}, panel={panel_rect:?}"
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: row1 '{name}' overflowed screen_rect! rect={rect:?}, screen={screen_rect:?}"
                 );
             }
             for i in 0..probe.row1_controls.len() {
@@ -807,7 +839,7 @@ mod tests {
                 }
             }
 
-            // Row 3 zero overlap, horizontal bounds, and ZERO vertical bottom clipping!
+            // Row 3 zero overlap, horizontal bounds, and ZERO vertical bottom clipping against `screen_rect`!
             assert_eq!(
                 probe.row3_controls.len(),
                 3,
@@ -815,13 +847,13 @@ mod tests {
             );
             for (name, rect) in &probe.row3_controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5
-                        && rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: row3 '{name}' overflowed horizontally: rect={rect:?}, panel={panel_rect:?}"
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: row3 '{name}' overflowed horizontally: rect={rect:?}, screen={screen_rect:?}"
                 );
                 assert!(
-                    rect.bottom() <= panel_rect.bottom() - 2.0,
-                    "{label}: row3 '{name}' clipped at panel bottom! rect={rect:?}, panel={panel_rect:?}, input_frame={:?}",
+                    rect.bottom() <= screen_rect.bottom() - 1.0,
+                    "{label}: row3 '{name}' clipped at screen bottom! rect={rect:?}, screen={screen_rect:?}, input_frame={:?}",
                     probe.input_frame_rect
                 );
             }

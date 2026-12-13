@@ -218,6 +218,7 @@ fn format_sanitized_display_line(
 #[derive(Default)]
 struct TerminalLayoutProbe {
     controls: Vec<(&'static str, Rect)>,
+    empty_hint_rect: Option<Rect>,
 }
 
 #[cfg(test)]
@@ -287,7 +288,9 @@ fn render_terminal_panel_inner(
 
     let panel_inner_width = ui.available_width();
 
-    // Controls header bar
+    // Controls header bar: explicit single-row vs semantic two-row decision via `end_row()`,
+    // strictly avoiding nested `ui.horizontal` inside `horizontal_wrapped` (which disables wrapping
+    // in egui 0.38 and causes right-edge overflow on narrow panes).
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
@@ -335,102 +338,119 @@ fn render_terminal_panel_inner(
         #[cfg(not(test))]
         drop(auto_resp);
 
-        // Compute adaptive filter width that reserves room for `复制选中` + `清屏` so the
-        // 1280px Workbench left pane stays cleanly single-row without pushing action buttons down.
-        let action_reserve = 136.0;
-        let filter_chrome = if state.filter_input.is_empty() {
-            42.0
+        // Compute adaptive filter width that reserves room for `复制选中` + `清屏` (plus active
+        // filter clear/count badges). When the current row cannot fit the filter + action buttons
+        // cleanly, break onto a dedicated Row 2 via `end_row()` so nothing overflows the right edge.
+        let matched = buffer.visible_len();
+        let total = buffer.lines().len();
+        let count_text = if state.filter_input.is_empty() {
+            String::new()
         } else {
-            108.0
+            format!("{matched}/{total}")
+        };
+        let action_reserve = 142.0; // `复制选中` + `清屏` + spacing + safety margin
+        let filter_chrome = if state.filter_input.is_empty() {
+            42.0 // `过滤` + spacing
+        } else {
+            42.0 + 28.0 + (count_text.len() as f32 * 8.5 + 14.0) // `过滤` + `×` + count badge
         };
         let remaining = ui.available_size_before_wrap().x;
         let fits_current_row = remaining >= filter_chrome + 96.0 + action_reserve;
         let filter_width = if fits_current_row {
             (remaining - filter_chrome - action_reserve).clamp(96.0, 180.0)
         } else {
-            (panel_inner_width - filter_chrome - action_reserve).clamp(96.0, 180.0)
+            ui.end_row();
+            let row2_avail = ui.available_size_before_wrap().x.min(panel_inner_width);
+            (row2_avail - filter_chrome - action_reserve).clamp(72.0, 180.0)
         };
 
-        // Group 2: Atomic incremental keyword filter (`过滤` + input + optional clear/count)
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.add(
-                egui::Label::new(RichText::new("过滤").color(palette.text_muted))
+        // Group 2: Incremental keyword filter (`过滤` + adaptive input + optional clear/count)
+        let filter_label_resp = ui.add(
+            egui::Label::new(RichText::new("过滤").color(palette.text_muted))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("filter_label", filter_label_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(filter_label_resp);
+
+        let filter_resp = ui.add(
+            egui::TextEdit::singleline(&mut state.filter_input)
+                .id_salt("terminal_filter_input")
+                .desired_width(filter_width)
+                .hint_text("关键字过滤..."),
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("filter_input", filter_resp.rect);
+        }
+        if filter_resp.changed() {
+            buffer.set_filter(&state.filter_input);
+            state.selection.clear();
+        }
+        if !state.filter_input.is_empty() {
+            let clear_filter_resp = ui.small_button("×").on_hover_text("清除过滤条件");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("filter_clear", clear_filter_resp.rect);
+            }
+            if clear_filter_resp.clicked() {
+                state.filter_input.clear();
+                buffer.set_filter("");
+                state.selection.clear();
+            }
+            let count_resp = ui.add(
+                egui::Label::new(RichText::new(count_text).monospace().color(palette.accent))
                     .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            let filter_resp = ui.add(
-                egui::TextEdit::singleline(&mut state.filter_input)
-                    .desired_width(filter_width)
-                    .hint_text("关键字过滤..."),
             );
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
-                p.record("filter_input", filter_resp.rect);
+                p.record("filter_count", count_resp.rect);
             }
-            if filter_resp.changed() {
-                buffer.set_filter(&state.filter_input);
-                state.selection.clear();
-            }
-            if !state.filter_input.is_empty() {
-                if ui.small_button("×").on_hover_text("清除过滤条件").clicked() {
-                    state.filter_input.clear();
-                    buffer.set_filter("");
-                    state.selection.clear();
-                }
-                let matched = buffer.visible_len();
-                let total = buffer.lines().len();
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{matched}/{total}"))
-                            .monospace()
-                            .color(palette.accent),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            }
-        });
+            #[cfg(not(test))]
+            drop(count_resp);
+        }
 
-        // Group 3: Atomic action buttons (`复制选中` + `清屏`) so `清屏` never orphans alone
+        // Group 3: Action buttons (`复制选中` + `清屏`)
         let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
         let has_sel = state.selection.has_selection();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let copy_resp = ui
-                .add_enabled(
-                    has_sel,
-                    egui::Button::new("复制选中")
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(control_radius),
-                )
-                .on_hover_text("复制选中的跨行文本 (Ctrl+C)");
-            #[cfg(test)]
-            if let Some(p) = probe.as_deref_mut() {
-                p.record("copy_btn", copy_resp.rect);
-            }
-            if copy_resp.clicked()
-                && let Some(action) = copy_active_selection(&ctx, state, buffer)
-            {
-                actions.push(action);
-            }
+        let copy_resp = ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new("复制选中")
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
+            .on_hover_text("复制选中的跨行文本 (Ctrl+C)");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("copy_btn", copy_resp.rect);
+        }
+        if copy_resp.clicked()
+            && let Some(action) = copy_active_selection(&ctx, state, buffer)
+        {
+            actions.push(action);
+        }
 
-            let clear_resp = ui
-                .add(
-                    egui::Button::new("清屏")
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(control_radius),
-                )
-                .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)");
-            #[cfg(test)]
-            if let Some(p) = probe {
-                p.record("clear_btn", clear_resp.rect);
-            }
-            if clear_resp.clicked() {
-                state.selection.clear();
-                actions.push(TerminalAction::ClearBuffer);
-            }
-        });
+        let clear_resp = ui
+            .add(
+                egui::Button::new("清屏")
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius),
+            )
+            .on_hover_text("清空接收缓冲并重置选区 (Ctrl+L)");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("clear_btn", clear_resp.rect);
+        }
+        if clear_resp.clicked() {
+            state.selection.clear();
+            actions.push(TerminalAction::ClearBuffer);
+        }
     });
 
     ui.separator();
@@ -462,6 +482,8 @@ fn render_terminal_panel_inner(
                     transport_state,
                     available_port_count,
                     palette,
+                    #[cfg(test)]
+                    &mut probe,
                 );
                 return;
             }
@@ -722,29 +744,40 @@ fn render_empty_or_state_placeholder(
     transport_state: &TransportState,
     available_port_count: usize,
     palette: &ThemePalette,
+    #[cfg(test)] probe: &mut Option<&mut TerminalLayoutProbe>,
 ) {
+    let wrap_width = (ui.available_width() - 16.0).max(160.0);
     ui.centered_and_justified(|ui| {
         ui.vertical_centered(|ui| {
+            ui.set_max_width(wrap_width);
             if !buffer.filter().is_empty() && !buffer.lines().is_empty() {
-                ui.label(
-                    RichText::new(format!("没有匹配关键字 \"{}\" 的日志行", buffer.filter()))
-                        .color(palette.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("没有匹配关键字 \"{}\" 的日志行", buffer.filter()))
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
                 );
                 return;
             }
 
             match transport_state {
                 TransportState::Connecting => {
-                    ui.label(
-                        RichText::new("正在打开串口并启动后台全双工 I/O 线程...")
-                            .strong()
-                            .color(palette.tx_amber),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("正在打开串口并启动后台全双工 I/O 线程...")
+                                .strong()
+                                .color(palette.tx_amber),
+                        )
+                        .wrap(),
                     );
                 }
                 TransportState::Connected => {
-                    ui.label(
-                        RichText::new("串口已连接 — 等待接收数据...")
-                            .color(palette.rx_green),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("串口已连接 — 等待接收数据...").color(palette.rx_green),
+                        )
+                        .wrap(),
                     );
                 }
                 TransportState::Error(err) => {
@@ -754,7 +787,10 @@ fn render_empty_or_state_placeholder(
                             .color(palette.alert_red),
                     );
                     ui.add_space(theme::GRID_UNIT * 0.5);
-                    ui.label(RichText::new(err.to_string()).color(palette.text_muted));
+                    ui.add(
+                        egui::Label::new(RichText::new(err.to_string()).color(palette.text_muted))
+                            .wrap(),
+                    );
                 }
                 TransportState::Disconnected => {
                     if available_port_count == 0 {
@@ -764,19 +800,37 @@ fn render_empty_or_state_placeholder(
                                 .color(palette.text_primary),
                         );
                         ui.add_space(theme::GRID_UNIT * 0.5);
-                        ui.label(
-                            RichText::new(
-                                "请插入 USB 转串口适配器 (CH340 / CP2102 / FT232) 后点击顶部「刷新」",
+                        let hint_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "请插入 USB 转串口适配器 (CH340 / CP2102 / FT232) 后点击顶部「刷新」",
+                                )
+                                .color(palette.text_muted),
                             )
-                            .color(palette.text_muted),
+                            .wrap(),
                         );
+                        #[cfg(test)]
+                        if let Some(p) = probe.as_deref_mut() {
+                            p.empty_hint_rect = Some(hint_resp.rect);
+                        }
+                        #[cfg(not(test))]
+                        drop(hint_resp);
                     } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "已发现 {available_port_count} 个串口设备 — 请在顶部选择参数并点击「打开串口」"
-                            ))
-                            .color(palette.text_muted),
+                        let hint_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "已发现 {available_port_count} 个串口设备 — 请在顶部选择参数并点击「打开串口」"
+                                ))
+                                .color(palette.text_muted),
+                            )
+                            .wrap(),
                         );
+                        #[cfg(test)]
+                        if let Some(p) = probe.as_deref_mut() {
+                            p.empty_hint_rect = Some(hint_resp.rect);
+                        }
+                        #[cfg(not(test))]
+                        drop(hint_resp);
                     }
                 }
             }
@@ -950,29 +1004,43 @@ mod tests {
 
     #[test]
     fn test_terminal_header_responsive_layout_keeps_actions_single_row_at_1280_split() {
-        for (label, pane_width, expect_single_row) in [
-            ("split_900_left", 400.0_f32, false),
-            ("split_1280_left", 580.0_f32, true),
-            ("split_1600_left", 720.0_f32, true),
-            ("split_1920_left", 880.0_f32, true),
-        ] {
+        let scenarios = [
+            // (label, pane_width, filter_text, expect_rows)
+            ("split_920_left_empty", 430.0_f32, "", 2usize),
+            ("split_920_left_filtered", 430.0_f32, "ERR", 2usize),
+            ("split_1280_left_empty", 580.0_f32, "", 1usize),
+            ("split_1280_left_filtered", 580.0_f32, "ERR", 2usize),
+            ("split_1600_left_empty", 720.0_f32, "", 1usize),
+            ("split_1600_left_filtered", 720.0_f32, "ERR", 1usize),
+            ("split_1920_left_filtered", 880.0_f32, "ERR", 1usize),
+        ];
+
+        for (label, pane_width, filter_text, expected_rows) in scenarios {
             let ctx = egui::Context::default();
             theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
             let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
-            let mut state = TerminalPanelState::default();
+            let mut state = TerminalPanelState {
+                filter_input: filter_text.to_string(),
+                ..TerminalPanelState::default()
+            };
             let mut buffer = TerminalBuffer::new(128, 64 * 1024);
+            if !filter_text.is_empty() {
+                buffer.push_chunk(&RawChunk {
+                    timestamp_ns: 0,
+                    direction: Direction::Rx,
+                    data: b"OK 1\nERR timeout\nOK 2\n".to_vec(),
+                });
+                buffer.set_filter(filter_text);
+            }
             let mut probe = TerminalLayoutProbe::default();
-            let mut panel_rect = Rect::NOTHING;
+            let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pane_width, 400.0));
 
             let raw_input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(pane_width, 400.0),
-                )),
+                screen_rect: Some(screen_rect),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw_input, |ui| {
-                let resp = egui::CentralPanel::default()
+                egui::CentralPanel::default()
                     .frame(
                         egui::Frame::central_panel(ui.style())
                             .fill(palette.bg_panel)
@@ -989,15 +1057,15 @@ mod tests {
                             Some(&mut probe),
                         )
                     });
-                panel_rect = resp.response.rect;
             });
             out.textures_delta.clear();
 
+            // Strictly assert against fixed `screen_rect` (never self-expanding CentralPanel rect)
             for (name, rect) in &probe.controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5
-                        && rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: '{name}' out of horizontal bounds: rect={rect:?}, panel={panel_rect:?}"
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: '{name}' overflowed screen_rect! rect={rect:?}, screen={screen_rect:?}"
                 );
             }
             for i in 0..probe.controls.len() {
@@ -1011,21 +1079,33 @@ mod tests {
                 }
             }
 
-            // Copy & Clear must always stay paired on the same row
+            // Copy & Clear must always stay paired on the same row as the filter box
+            let filter_y = probe
+                .rect_of("filter_input")
+                .expect("filter_input")
+                .center()
+                .y;
             let copy_y = probe.rect_of("copy_btn").expect("copy_btn").center().y;
             let clear_y = probe.rect_of("clear_btn").expect("clear_btn").center().y;
             assert!(
-                (copy_y - clear_y).abs() < 6.0,
-                "{label}: copy_btn ({copy_y}) and clear_btn ({clear_y}) split across rows!"
+                (copy_y - filter_y).abs() < 6.0 && (clear_y - copy_y).abs() < 6.0,
+                "{label}: filter ({filter_y}), copy ({copy_y}), and clear ({clear_y}) split across rows!"
             );
 
-            if expect_single_row {
-                assert_eq!(
-                    probe.row_count(),
-                    1,
-                    "{label}: expected single-row terminal header, got {} (controls={:?})",
-                    probe.row_count(),
-                    probe.controls
+            assert_eq!(
+                probe.row_count(),
+                expected_rows,
+                "{label}: expected {expected_rows} terminal header row(s), got {} (controls={:?})",
+                probe.row_count(),
+                probe.controls
+            );
+
+            // Empty-state guidance text must wrap inside `screen_rect` with zero right clipping
+            if let Some(hint_rect) = probe.empty_hint_rect {
+                assert!(
+                    hint_rect.left() >= screen_rect.left() - 0.5
+                        && hint_rect.right() <= screen_rect.right() + 0.5,
+                    "{label}: empty-state hint overflowed right edge! hint_rect={hint_rect:?}, screen={screen_rect:?}"
                 );
             }
         }
