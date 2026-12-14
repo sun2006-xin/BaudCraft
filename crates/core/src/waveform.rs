@@ -2,8 +2,54 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 
+use crate::types::TimeSource;
+
 pub const DEFAULT_MAX_WAVEFORM_POINTS: usize = 100_000;
 pub const MAX_WAVEFORM_CHANNELS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameGap {
+    pub sample_index: usize,
+    pub time_s: f64,
+    pub prev_seq: u64,
+    pub next_seq: u64,
+    pub missing_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnappedSample {
+    pub time_s: f64,
+    pub value: f64,
+    pub frame_id: Option<u64>,
+    pub seq: Option<u64>,
+    pub time_source: TimeSource,
+}
+
+#[must_use]
+pub fn detect_sequence_gap(prev: u64, next: u64, modulus: Option<u64>) -> u64 {
+    match modulus {
+        Some(m) if m >= 2 => {
+            let prev_m = u128::from(prev % m);
+            let next_m = u128::from(next % m);
+            let m128 = u128::from(m);
+            let delta = (next_m + m128 - prev_m) % m128;
+            if delta > 1 && delta <= m128 / 2 {
+                (delta - 1) as u64
+            } else {
+                0
+            }
+        }
+        Some(_) => 0,
+        None => {
+            if next > prev.saturating_add(1) {
+                let diff = next - prev;
+                if diff <= 10_000 { diff - 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnappedPoint {
@@ -46,6 +92,15 @@ pub struct WaveformStore {
     max_points: usize,
     timestamps_sec: VecDeque<f64>,
     channels: Vec<VecDeque<f64>>,
+    frame_ids: VecDeque<Option<u64>>,
+    seqs: VecDeque<Option<u64>>,
+    gap_flags: VecDeque<bool>,
+    time_source: TimeSource,
+    gaps: VecDeque<FrameGap>,
+    last_seq: Option<u64>,
+    last_seq_modulus: Option<u64>,
+    total_missing_frames: u64,
+    evicted_count: u64,
 }
 
 impl Default for WaveformStore {
@@ -61,7 +116,158 @@ impl WaveformStore {
             max_points,
             timestamps_sec: VecDeque::new(),
             channels: Vec::new(),
+            frame_ids: VecDeque::new(),
+            seqs: VecDeque::new(),
+            gap_flags: VecDeque::new(),
+            time_source: TimeSource::HostRx,
+            gaps: VecDeque::new(),
+            last_seq: None,
+            last_seq_modulus: None,
+            total_missing_frames: 0,
+            evicted_count: 0,
         }
+    }
+
+    #[must_use]
+    pub fn time_source(&self) -> TimeSource {
+        self.time_source
+    }
+
+    #[must_use]
+    pub fn gaps(&self) -> &VecDeque<FrameGap> {
+        &self.gaps
+    }
+
+    #[must_use]
+    pub fn total_missing_frames(&self) -> u64 {
+        self.total_missing_frames
+    }
+
+    pub fn push_sample_with_meta(
+        &mut self,
+        timestamp_ns: u64,
+        values: &[f64],
+        time_source: TimeSource,
+        seq: Option<u64>,
+        seq_modulus: Option<u64>,
+        frame_id: Option<u64>,
+    ) {
+        if self.max_points == 0 {
+            return;
+        }
+
+        self.time_source = time_source;
+
+        let raw_t = timestamp_ns as f64 / 1_000_000_000.0;
+        let prev_t = self.timestamps_sec.back().copied();
+        let t = match prev_t {
+            Some(last_t) if raw_t < last_t => last_t,
+            _ => raw_t,
+        };
+
+        if let Some(next_seq) = seq {
+            let eff_mod = seq_modulus.or(self.last_seq_modulus);
+            if let Some(prev_seq) = self.last_seq {
+                let missing = detect_sequence_gap(prev_seq, next_seq, eff_mod);
+                if missing > 0 {
+                    let gap_t = match prev_t {
+                        Some(pt) if pt < t => pt + (t - pt) * 0.5,
+                        _ => t,
+                    };
+                    let sentinel_idx = self.push_slot(gap_t, None, None, None, true);
+                    self.gaps.push_back(FrameGap {
+                        sample_index: sentinel_idx,
+                        time_s: gap_t,
+                        prev_seq,
+                        next_seq,
+                        missing_count: missing,
+                    });
+                    self.total_missing_frames = self.total_missing_frames.saturating_add(missing);
+                }
+            }
+            self.last_seq = Some(next_seq);
+            self.last_seq_modulus = eff_mod;
+        }
+
+        self.push_slot(t, Some(values), frame_id, seq, false);
+    }
+
+    #[must_use]
+    pub fn snap_nearest_with_meta(
+        &self,
+        channel: usize,
+        target_time_s: f64,
+    ) -> Option<SnappedSample> {
+        let best_idx = self.find_nearest_finite_index(target_time_s, channel)?;
+        Some(SnappedSample {
+            time_s: self.timestamps_sec[best_idx],
+            value: self.channels[channel][best_idx],
+            frame_id: self.frame_ids[best_idx],
+            seq: self.seqs[best_idx],
+            time_source: self.time_source,
+        })
+    }
+
+    fn push_slot(
+        &mut self,
+        t: f64,
+        values: Option<&[f64]>,
+        frame_id: Option<u64>,
+        seq: Option<u64>,
+        is_gap_break: bool,
+    ) -> usize {
+        if self.timestamps_sec.len() >= self.max_points {
+            self.timestamps_sec.pop_front();
+            for ch in &mut self.channels {
+                ch.pop_front();
+            }
+            self.frame_ids.pop_front();
+            self.seqs.pop_front();
+            self.gap_flags.pop_front();
+            self.evicted_count = self.evicted_count.saturating_add(1);
+            while let Some(front) = self.gaps.front() {
+                if (front.sample_index as u64) < self.evicted_count {
+                    self.gaps.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if let Some(vals) = values {
+            let incoming_count = vals.len().min(MAX_WAVEFORM_CHANNELS);
+            if incoming_count > self.channels.len() {
+                let existing_len = self.timestamps_sec.len();
+                while self.channels.len() < incoming_count {
+                    let mut ch = VecDeque::with_capacity(existing_len.saturating_add(1));
+                    ch.resize(existing_len, f64::NAN);
+                    self.channels.push(ch);
+                }
+            }
+        }
+
+        let abs_index = self
+            .evicted_count
+            .saturating_add(self.timestamps_sec.len() as u64) as usize;
+
+        self.timestamps_sec.push_back(t);
+        self.frame_ids.push_back(frame_id);
+        self.seqs.push_back(seq);
+        self.gap_flags.push_back(is_gap_break);
+
+        for (idx, ch) in self.channels.iter_mut().enumerate() {
+            let val = match values {
+                Some(vals) => vals
+                    .get(idx)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f64::NAN),
+                None => f64::NAN,
+            };
+            ch.push_back(val);
+        }
+
+        abs_index
     }
 
     #[must_use]
@@ -94,47 +300,21 @@ impl WaveformStore {
     }
 
     pub fn push_sample(&mut self, timestamp_ns: u64, values: &[f64]) {
-        if self.max_points == 0 {
-            return;
-        }
-
-        let raw_t = timestamp_ns as f64 / 1_000_000_000.0;
-        let t = match self.timestamps_sec.back().copied() {
-            Some(last_t) if raw_t < last_t => last_t,
-            _ => raw_t,
-        };
-
-        if self.timestamps_sec.len() >= self.max_points {
-            self.timestamps_sec.pop_front();
-            for ch in &mut self.channels {
-                ch.pop_front();
-            }
-        }
-
-        let incoming_count = values.len().min(MAX_WAVEFORM_CHANNELS);
-        if incoming_count > self.channels.len() {
-            let existing_len = self.timestamps_sec.len();
-            while self.channels.len() < incoming_count {
-                let mut ch = VecDeque::with_capacity(existing_len.saturating_add(1));
-                ch.resize(existing_len, f64::NAN);
-                self.channels.push(ch);
-            }
-        }
-
-        self.timestamps_sec.push_back(t);
-        for (idx, ch) in self.channels.iter_mut().enumerate() {
-            let val = values
-                .get(idx)
-                .copied()
-                .filter(|v| v.is_finite())
-                .unwrap_or(f64::NAN);
-            ch.push_back(val);
-        }
+        self.push_sample_with_meta(timestamp_ns, values, TimeSource::HostRx, None, None, None);
     }
 
     pub fn clear(&mut self) {
         self.timestamps_sec.clear();
         self.channels.clear();
+        self.frame_ids.clear();
+        self.seqs.clear();
+        self.gap_flags.clear();
+        self.gaps.clear();
+        self.time_source = TimeSource::HostRx;
+        self.last_seq = None;
+        self.last_seq_modulus = None;
+        self.total_missing_frames = 0;
+        self.evicted_count = 0;
     }
 
     #[must_use]
@@ -189,12 +369,15 @@ impl WaveformStore {
     ///
     /// # Capacity Contract (Zero-Allocation Guarantee)
     ///
-    /// Because up to two boundary anchor samples (one immediately preceding `x_min` and one
-    /// immediately following `x_max`) may be emitted outside the bucketed `[x_min, x_max]` span
-    /// to keep polyline segments unbroken at viewport edges, this method writes at most
-    /// `pixel_width.saturating_mul(2).saturating_add(2)` points (`2 * pixel_width + 2`).
-    /// Callers aiming for zero reallocation on hot render loops should pre-allocate `out` with
-    /// at least `2 * pixel_width + 2` capacity.
+    /// - When no protocol frame-loss gap sentinels lie inside `[x_min, x_max]`, because up to two
+    ///   boundary anchor samples (one immediately preceding `x_min` and one immediately following
+    ///   `x_max`) may be emitted outside the bucketed `[x_min, x_max]` span to keep polyline
+    ///   segments unbroken at viewport edges, this method writes at most
+    ///   `pixel_width.saturating_mul(2).saturating_add(2)` points (`2 * pixel_width + 2`).
+    /// - When explicit protocol frame-loss gap sentinels are present, each gap emits at most one
+    ///   `[gap_time_s, f64::NAN]` break separator per pixel bucket so `egui_plot` breaks the
+    ///   polyline instead of fabricating a false straight bridge; output remains strictly bounded
+    ///   by `pixel_width.saturating_mul(5).saturating_add(2)`.
     ///
     /// # Boundary Semantics
     ///
@@ -202,7 +385,7 @@ impl WaveformStore {
     ///   is non-finite, or `x_max < x_min`. Pass `pixel_width = usize::MAX` to request raw
     ///   un-downsampled finite output over a finite positive span.
     /// - When `x_max == x_min`, all samples in `lo..hi` are folded into a single Min-Max bucket
-    ///   (at most 2 extrema plus up to 2 boundary anchors = 4 points).
+    ///   (at most 2 extrema plus up to 2 boundary anchors = 4 points when gap-free).
     pub fn downsample_minmax(
         &self,
         ch: usize,
@@ -236,31 +419,70 @@ impl WaveformStore {
         let end = (hi + 1).min(n);
 
         if span > 0.0 && (hi - lo) <= pixel_width.saturating_mul(2) {
+            let mut prev_emitted_finite = false;
             for idx in start..end {
+                if self.gap_flags[idx] {
+                    if prev_emitted_finite {
+                        out.push([self.timestamps_sec[idx], f64::NAN]);
+                        prev_emitted_finite = false;
+                    }
+                    continue;
+                }
                 let v = channel[idx];
                 if v.is_finite() {
                     out.push([self.timestamps_sec[idx], v]);
+                    prev_emitted_finite = true;
                 }
+            }
+            if out.last().is_some_and(|p| !p[1].is_finite()) {
+                out.pop();
             }
             return;
         }
 
-        if start < lo {
+        let mut prev_emitted_finite = false;
+        if start < lo && !self.gap_flags[start] {
             let v = channel[start];
             if v.is_finite() {
                 out.push([self.timestamps_sec[start], v]);
+                prev_emitted_finite = true;
             }
         }
 
         let width_f64 = pixel_width as f64;
         let last_bucket = pixel_width - 1;
         let mut current_bucket: Option<usize> = None;
+        let mut last_gap_bucket: Option<usize> = None;
         let mut min_idx = 0usize;
         let mut min_val = 0.0f64;
         let mut max_idx = 0usize;
         let mut max_val = 0.0f64;
 
         for idx in lo..hi {
+            if self.gap_flags[idx] {
+                let gap_t = self.timestamps_sec[idx];
+                let gap_bucket = if span == 0.0 {
+                    0
+                } else {
+                    let norm = ((gap_t - x_min) / span).clamp(0.0, 1.0);
+                    ((norm * width_f64) as usize).min(last_bucket)
+                };
+                if last_gap_bucket == Some(gap_bucket) {
+                    continue;
+                }
+                if current_bucket.is_some() {
+                    self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
+                    current_bucket = None;
+                    prev_emitted_finite = true;
+                }
+                if prev_emitted_finite {
+                    out.push([gap_t, f64::NAN]);
+                    prev_emitted_finite = false;
+                    last_gap_bucket = Some(gap_bucket);
+                }
+                continue;
+            }
+
             let v = channel[idx];
             if !v.is_finite() {
                 continue;
@@ -286,6 +508,7 @@ impl WaveformStore {
                 }
                 Some(_) => {
                     self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
+                    prev_emitted_finite = true;
                     current_bucket = Some(bucket);
                     min_idx = idx;
                     min_val = v;
@@ -306,16 +529,28 @@ impl WaveformStore {
             self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
         }
 
-        if hi < end {
+        if hi < end && !self.gap_flags[hi] {
             let v = channel[hi];
             if v.is_finite() {
                 out.push([self.timestamps_sec[hi], v]);
             }
         }
+
+        if out.last().is_some_and(|p| !p[1].is_finite()) {
+            out.pop();
+        }
     }
 
     #[must_use]
     pub fn snap_nearest(&self, target_time_sec: f64, channel: usize) -> Option<SnappedPoint> {
+        let best_idx = self.find_nearest_finite_index(target_time_sec, channel)?;
+        Some(SnappedPoint {
+            time_sec: self.timestamps_sec[best_idx],
+            value: self.channels[channel][best_idx],
+        })
+    }
+
+    fn find_nearest_finite_index(&self, target_time_sec: f64, channel: usize) -> Option<usize> {
         if !target_time_sec.is_finite() || self.timestamps_sec.is_empty() {
             return None;
         }
@@ -326,21 +561,16 @@ impl WaveformStore {
         let left_candidate = (0..right_start).rev().find(|&idx| ch[idx].is_finite());
         let right_candidate = (right_start..n).find(|&idx| ch[idx].is_finite());
 
-        let best_idx = match (left_candidate, right_candidate) {
+        match (left_candidate, right_candidate) {
             (Some(l), Some(r)) => {
                 let dist_l = (target_time_sec - self.timestamps_sec[l]).abs();
                 let dist_r = (self.timestamps_sec[r] - target_time_sec).abs();
-                if dist_l <= dist_r { l } else { r }
+                Some(if dist_l <= dist_r { l } else { r })
             }
-            (Some(l), None) => l,
-            (None, Some(r)) => r,
-            (None, None) => return None,
-        };
-
-        Some(SnappedPoint {
-            time_sec: self.timestamps_sec[best_idx],
-            value: ch[best_idx],
-        })
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
     }
 
     pub fn export_csv<W: io::Write>(
@@ -917,5 +1147,230 @@ mod tests {
         assert_eq!(store.len(), 1);
         assert_eq!(store.channel_count(), 1);
         assert_eq!(store.time_bounds(), Some((0.001, 0.001)));
+    }
+
+    #[test]
+    fn test_detect_sequence_gap_modulus_and_unbounded_cases() {
+        // Modulo 256 (AutoLink u8)
+        assert_eq!(detect_sequence_gap(10, 11, Some(256)), 0);
+        assert_eq!(detect_sequence_gap(255, 0, Some(256)), 0);
+        assert_eq!(detect_sequence_gap(42, 42, Some(256)), 0);
+        assert_eq!(detect_sequence_gap(42, 44, Some(256)), 1);
+        assert_eq!(detect_sequence_gap(254, 1, Some(256)), 2);
+        assert_eq!(detect_sequence_gap(10, 138, Some(256)), 127);
+        // Out-of-order / backward frames must not trigger false gap alarms
+        assert_eq!(detect_sequence_gap(10, 9, Some(256)), 0);
+        assert_eq!(detect_sequence_gap(0, 255, Some(256)), 0);
+        // Defensive small modulus
+        assert_eq!(detect_sequence_gap(0, 1, Some(0)), 0);
+        assert_eq!(detect_sequence_gap(0, 1, Some(1)), 0);
+
+        // Unbounded (modulus = None)
+        assert_eq!(detect_sequence_gap(10, 11, None), 0);
+        assert_eq!(detect_sequence_gap(10, 10, None), 0);
+        assert_eq!(detect_sequence_gap(10, 9, None), 0);
+        assert_eq!(detect_sequence_gap(10, 13, None), 2);
+        assert_eq!(detect_sequence_gap(10, 10_010, None), 9_999);
+        assert_eq!(detect_sequence_gap(10, 10_011, None), 0);
+        assert_eq!(detect_sequence_gap(u64::MAX, u64::MAX, None), 0);
+    }
+
+    #[test]
+    fn test_waveform_gap_break_in_passthrough_and_bucketed_downsample_and_snap_meta() {
+        let mut store = WaveformStore::new(1_000);
+        store.push_sample_with_meta(
+            1_000_000_000,
+            &[24.5, 58.0],
+            TimeSource::DeviceSample,
+            Some(12),
+            Some(256),
+            Some(101),
+        );
+        // Jump #12 -> #14 (1 missing frame)
+        store.push_sample_with_meta(
+            1_300_000_000,
+            &[24.7, 58.5],
+            TimeSource::DeviceSample,
+            Some(14),
+            Some(256),
+            Some(102),
+        );
+
+        assert_eq!(store.time_source(), TimeSource::DeviceSample);
+        assert_eq!(store.total_missing_frames(), 1);
+        assert_eq!(store.gaps().len(), 1);
+        let gap = store.gaps()[0];
+        assert_eq!(gap.prev_seq, 12);
+        assert_eq!(gap.next_seq, 14);
+        assert_eq!(gap.missing_count, 1);
+        assert!((gap.time_s - 1.15).abs() < 1e-9);
+
+        // Passthrough downsample must emit explicit [gap_t, NaN] break between the two finite points
+        let mut out = Vec::new();
+        store.downsample_minmax(0, 0.5, 2.0, 100, &mut out);
+        assert_eq!(out.len(), 3, "expected [p1, NaN, p2], got {out:?}");
+        assert!((out[0][1] - 24.5).abs() < 1e-9);
+        assert!(out[1][1].is_nan(), "expected NaN break sentinel at index 1");
+        assert!((out[1][0] - 1.15).abs() < 1e-9);
+        assert!((out[2][1] - 24.7).abs() < 1e-9);
+
+        // Snap near p2 returns frame_id = Some(102), seq = Some(14), DeviceSample
+        let snapped = store
+            .snap_nearest_with_meta(0, 1.29)
+            .expect("expected snapped sample");
+        assert!((snapped.time_s - 1.3).abs() < 1e-9);
+        assert!((snapped.value - 24.7).abs() < 1e-9);
+        assert_eq!(snapped.frame_id, Some(102));
+        assert_eq!(snapped.seq, Some(14));
+        assert_eq!(snapped.time_source, TimeSource::DeviceSample);
+
+        // Bucketed downsample path (> 2 * pixel_width samples) must also preserve the NaN break
+        let mut dense = WaveformStore::new(500);
+        for i in 0..50u64 {
+            dense.push_sample_with_meta(
+                i * 10_000_000,
+                &[10.0 + (i as f64) * 0.1],
+                TimeSource::HostRx,
+                Some(i),
+                Some(256),
+                Some(i + 1),
+            );
+        }
+        // Skip seq 50 -> jump from 49 to 51
+        for i in 51..100u64 {
+            dense.push_sample_with_meta(
+                i * 10_000_000,
+                &[20.0 + (i as f64) * 0.1],
+                TimeSource::HostRx,
+                Some(i),
+                Some(256),
+                Some(i + 1),
+            );
+        }
+        dense.downsample_minmax(0, 0.0, 1.0, 10, &mut out);
+        let nan_pos = out
+            .iter()
+            .position(|p| p[1].is_nan())
+            .expect("bucketed downsample must preserve gap NaN break");
+        assert!(nan_pos > 0 && nan_pos + 1 < out.len());
+        assert!(out[nan_pos - 1][1].is_finite());
+        assert!(out[nan_pos + 1][1].is_finite());
+        assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+    }
+
+    #[test]
+    fn test_waveform_gap_eviction_and_clear_resets_metadata() {
+        let mut store = WaveformStore::new(4);
+        store.push_sample_with_meta(
+            1_000_000,
+            &[1.0],
+            TimeSource::DeviceSample,
+            Some(1),
+            Some(256),
+            Some(1),
+        );
+        // Gap between 1 and 3 -> pushes sentinel + sample (len = 3)
+        store.push_sample_with_meta(
+            3_000_000,
+            &[3.0],
+            TimeSource::DeviceSample,
+            Some(3),
+            Some(256),
+            Some(2),
+        );
+        assert_eq!(store.gaps().len(), 1);
+        assert_eq!(store.total_missing_frames(), 1);
+
+        // Push enough consecutive samples to evict the gap sentinel from the 4-slot ring
+        for seq in 4..=8u64 {
+            store.push_sample_with_meta(
+                seq * 1_000_000,
+                &[seq as f64],
+                TimeSource::DeviceSample,
+                Some(seq),
+                Some(256),
+                Some(seq),
+            );
+        }
+        assert_eq!(store.len(), 4);
+        assert!(
+            store.gaps().is_empty(),
+            "stale gaps must be evicted once their sentinel leaves the ring buffer"
+        );
+        assert_eq!(store.total_missing_frames(), 1);
+
+        store.clear();
+        assert_eq!(store.time_source(), TimeSource::HostRx);
+        assert_eq!(store.total_missing_frames(), 0);
+        assert!(store.gaps().is_empty());
+    }
+
+    #[test]
+    fn test_waveform_dense_gaps_bounded_wraparound_gap_and_single_channel_nan_distinction() {
+        // 1. Wraparound gap 254 -> 1 (mod 256) records missing_count = 2
+        let mut wrap_store = WaveformStore::new(100);
+        wrap_store.push_sample_with_meta(
+            1_000_000,
+            &[1.0],
+            TimeSource::HostRx,
+            Some(254),
+            Some(256),
+            Some(1),
+        );
+        wrap_store.push_sample_with_meta(
+            4_000_000,
+            &[2.0],
+            TimeSource::HostRx,
+            Some(1),
+            Some(256),
+            Some(2),
+        );
+        assert_eq!(wrap_store.gaps().len(), 1);
+        assert_eq!(wrap_store.gaps()[0].missing_count, 2);
+        assert_eq!(wrap_store.total_missing_frames(), 2);
+
+        // 2. Single-channel NaN (without gap sentinel) does NOT emit NaN break
+        let mut nan_ch_store = WaveformStore::new(100);
+        nan_ch_store.push_sample(1_000_000, &[1.0, 10.0]);
+        nan_ch_store.push_sample(2_000_000, &[f64::NAN, 20.0]);
+        nan_ch_store.push_sample(3_000_000, &[3.0, 30.0]);
+        let mut out = Vec::new();
+        nan_ch_store.downsample_minmax(0, 0.0, 0.010, 100, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|p| p[1].is_finite()));
+
+        // 3. Adversarial dense gaps packed inside pixel buckets stay strictly bounded <= 5 * w + 2
+        let mut adversarial = WaveformStore::new(2_000);
+        for i in 0..500u64 {
+            // Every sample jumps by 2 in seq -> 499 gaps in 500 samples!
+            adversarial.push_sample_with_meta(
+                i * 1_000_000,
+                &[(i % 10) as f64],
+                TimeSource::HostRx,
+                Some((i * 2) % 256),
+                Some(256),
+                Some(i + 1),
+            );
+        }
+        let pixel_width = 10usize;
+        adversarial.downsample_minmax(0, 0.0, 0.500, pixel_width, &mut out);
+        assert!(
+            out.len() <= pixel_width * 5 + 2,
+            "dense gaps exceeded 5*w+2 bound: {} > {}",
+            out.len(),
+            pixel_width * 5 + 2
+        );
+        assert!(!out.is_empty());
+        assert!(out.first().unwrap()[1].is_finite(), "no leading NaN");
+        assert!(out.last().unwrap()[1].is_finite(), "no trailing NaN");
+        assert!(
+            out.windows(2)
+                .all(|w| !(w[0][1].is_nan() && w[1][1].is_nan())),
+            "no consecutive NaNs"
+        );
+        assert!(
+            out.windows(2).all(|w| w[0][0] <= w[1][0]),
+            "timestamps must remain non-decreasing"
+        );
     }
 }

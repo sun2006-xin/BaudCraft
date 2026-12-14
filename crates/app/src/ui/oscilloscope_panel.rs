@@ -598,6 +598,7 @@ fn protocol_display_name(kind: ProtocolKind) -> &'static str {
         ProtocolKind::Raw => "Raw 透传",
         ProtocolKind::FireWater => "FireWater CSV",
         ProtocolKind::JustFloat => "JustFloat 二进制",
+        ProtocolKind::CustomTemplate => "自定义协议模板",
     }
 }
 
@@ -1481,6 +1482,11 @@ fn render_empty_state(
                             "等待 JustFloat 二进制波形数据...",
                             "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，示波器将以 60 FPS 自动绘制。",
                             &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
+                        ),
+                        ProtocolKind::CustomTemplate => (
+                            "等待自定义协议模板数据...",
+                            "打开串口或加载离线回放并按协议模板解码后，波形显示器将自动绘制并支持帧溯源。",
+                            &["支持字段解码、CRC 校验核对与丢帧断线标记。"],
                         ),
                     };
                     ui.label(

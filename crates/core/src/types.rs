@@ -183,6 +183,7 @@ pub enum ProtocolKind {
     Raw,
     FireWater,
     JustFloat,
+    CustomTemplate,
 }
 
 impl ProtocolKind {
@@ -192,6 +193,7 @@ impl ProtocolKind {
             Self::Raw => 0,
             Self::FireWater => 1,
             Self::JustFloat => 2,
+            Self::CustomTemplate => 3,
         }
     }
 
@@ -200,8 +202,108 @@ impl ProtocolKind {
         match value {
             1 => Self::FireWater,
             2 => Self::JustFloat,
+            3 => Self::CustomTemplate,
             _ => Self::Raw,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TimeSource {
+    #[default]
+    HostRx,
+    DeviceSample,
+}
+
+impl TimeSource {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::HostRx => "电脑接收时间",
+            Self::DeviceSample => "设备采样时间",
+        }
+    }
+}
+
+impl fmt::Display for TimeSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedField {
+    pub name: String,
+    pub offset: usize,
+    pub byte_len: usize,
+    pub raw_display: String,
+    pub value_display: String,
+    pub unit: String,
+    pub numeric_value: Option<f64>,
+    pub plotted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedFrameRecord {
+    pub frame_id: u64,
+    pub host_rx_ns: u64,
+    pub device_ts_ns: Option<u64>,
+    pub time_source: TimeSource,
+    pub seq: Option<u64>,
+    pub seq_modulus: Option<u64>,
+    pub node_id: Option<String>,
+    pub msg_type: Option<String>,
+    pub checksum_ok: Option<bool>,
+    pub checksum_detail: String,
+    pub raw_bytes: Vec<u8>,
+    pub header_len: usize,
+    pub checksum_len: usize,
+    pub fields: Vec<DecodedField>,
+    pub plot_channel_names: Vec<String>,
+    pub plot_values: Vec<f64>,
+}
+
+impl DecodedFrameRecord {
+    #[must_use]
+    pub const fn effective_timestamp_ns(&self) -> u64 {
+        match self.device_ts_ns {
+            Some(ts) => ts,
+            None => self.host_rx_ns,
+        }
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if let Some(seq) = self.seq {
+            parts.push(format!("#{seq}"));
+        } else {
+            parts.push(format!("F#{}", self.frame_id));
+        }
+        if let Some(node) = self.node_id.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(node.to_string());
+        }
+        if let Some(msg) = self.msg_type.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(msg.to_string());
+        }
+        if self.checksum_ok == Some(false) {
+            parts.push("✖ 校验错".to_string());
+        } else {
+            let mut value_snippets: Vec<String> = Vec::with_capacity(2);
+            for field in self.fields.iter().filter(|f| f.plotted).take(2) {
+                if field.unit.is_empty() {
+                    value_snippets.push(field.value_display.clone());
+                } else {
+                    value_snippets.push(format!("{}{}", field.value_display, field.unit));
+                }
+            }
+            if !value_snippets.is_empty() {
+                parts.push(value_snippets.join(" / "));
+            } else {
+                parts.push(format!("{}B", self.raw_bytes.len()));
+            }
+        }
+        parts.join(" · ")
     }
 }
 
@@ -221,6 +323,7 @@ pub enum DecodedEvent {
         channel_count: usize,
     },
     CodecWarning(String),
+    StructuredFrame(Box<DecodedFrameRecord>),
 }
 
 pub const DEFAULT_TCP_PORT: u16 = 9000;
@@ -904,5 +1007,75 @@ mod tests {
             ..burst
         };
         assert_eq!(index_overflow.ratio(), 1.0);
+    }
+
+    #[test]
+    fn test_protocol_kind_custom_template_and_time_source_labels() {
+        assert_eq!(ProtocolKind::CustomTemplate.as_u8(), 3);
+        assert_eq!(ProtocolKind::from_u8(3), ProtocolKind::CustomTemplate);
+
+        assert_eq!(TimeSource::default(), TimeSource::HostRx);
+        assert_eq!(TimeSource::HostRx.label(), "电脑接收时间");
+        assert_eq!(TimeSource::DeviceSample.label(), "设备采样时间");
+        assert_eq!(TimeSource::HostRx.to_string(), "电脑接收时间");
+        assert_eq!(TimeSource::DeviceSample.to_string(), "设备采样时间");
+
+        let json = serde_json::to_string(&TimeSource::DeviceSample).unwrap();
+        let parsed: TimeSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, TimeSource::DeviceSample);
+    }
+
+    #[test]
+    fn test_decoded_frame_record_effective_timestamp_summary_and_serde() {
+        let host_record = DecodedFrameRecord {
+            frame_id: 7,
+            host_rx_ns: 1_500_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(23),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("READ_SAMPLE".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: "CRC16-Modbus OK (0x1234)".to_string(),
+            raw_bytes: vec![0x01, 0x01, 0x17, 0x03],
+            header_len: 1,
+            checksum_len: 2,
+            fields: vec![DecodedField {
+                name: "粮温 (SHT31)".to_string(),
+                offset: 11,
+                byte_len: 2,
+                raw_display: "09 9C (2460)".to_string(),
+                value_display: "24.60".to_string(),
+                unit: "°C".to_string(),
+                numeric_value: Some(24.60),
+                plotted: true,
+            }],
+            plot_channel_names: vec!["粮温 (SHT31)".to_string()],
+            plot_values: vec![24.60],
+        };
+        assert_eq!(host_record.effective_timestamp_ns(), 1_500_000_000);
+        let summary = host_record.summary();
+        assert!(summary.contains("#23"), "summary was: {summary}");
+        assert!(summary.contains("READ_SAMPLE"), "summary was: {summary}");
+        assert!(summary.contains("24.60"), "summary was: {summary}");
+
+        let mut dev_record = host_record.clone();
+        dev_record.device_ts_ns = Some(2_000_000_000);
+        dev_record.time_source = TimeSource::DeviceSample;
+        dev_record.checksum_ok = Some(false);
+        assert_eq!(dev_record.effective_timestamp_ns(), 2_000_000_000);
+        let bad_summary = dev_record.summary();
+        assert!(
+            bad_summary.contains("校验") || bad_summary.contains("CRC"),
+            "bad checksum summary was: {bad_summary}"
+        );
+
+        let json = serde_json::to_string(&host_record).unwrap();
+        let decoded: DecodedFrameRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, host_record);
+
+        let ev = DecodedEvent::StructuredFrame(Box::new(host_record));
+        assert!(matches!(ev, DecodedEvent::StructuredFrame(_)));
     }
 }

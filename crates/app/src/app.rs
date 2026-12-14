@@ -1338,6 +1338,25 @@ fn apply_decoded_event(
         DecodedEvent::CodecWarning(msg) => {
             status_state.notice = Some(StatusNotice::warning(format!("协议解码警告: {msg}")));
         }
+        DecodedEvent::StructuredFrame(frame) => {
+            if frame.checksum_ok != Some(false) && !frame.plot_values.is_empty() {
+                let ts_ns = frame.effective_timestamp_ns();
+                let origin_ns = *waveform_origin_ns.get_or_insert(ts_ns);
+                let rel_ts_ns = ts_ns.saturating_sub(origin_ns);
+                waveform_store.push_sample_with_meta(
+                    rel_ts_ns,
+                    &frame.plot_values,
+                    frame.time_source,
+                    frame.seq,
+                    frame.seq_modulus,
+                    Some(frame.frame_id),
+                );
+                oscilloscope_state.ensure_channels(waveform_store.channel_count());
+                if active_protocol != ProtocolKind::Raw {
+                    *last_waveform_protocol = Some(active_protocol);
+                }
+            }
+        }
     }
 }
 
@@ -1346,6 +1365,7 @@ fn protocol_kind_label(kind: ProtocolKind) -> &'static str {
         ProtocolKind::Raw => "Raw 透传",
         ProtocolKind::FireWater => "FireWater CSV",
         ProtocolKind::JustFloat => "JustFloat 二进制",
+        ProtocolKind::CustomTemplate => "自定义协议模板",
     }
 }
 

@@ -174,6 +174,12 @@ fn test_m2_justfloat_8ch_1khz_sustained_zero_error_zero_drop() {
             DecodedEvent::CodecWarning(msg) => {
                 panic!("unexpected CodecWarning during clean 8ch JustFloat stream: {msg}");
             }
+            DecodedEvent::StructuredFrame(frame) => {
+                panic!(
+                    "unexpected StructuredFrame during clean 8ch JustFloat stream: {}",
+                    frame.summary()
+                );
+            }
         });
 
         let rx_drained = session.drain_rx_with_budget(UI_DRAIN_BUDGET, |chunk| {

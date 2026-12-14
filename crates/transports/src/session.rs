@@ -844,12 +844,18 @@ impl SessionEngine {
                     "ProtocolKind::Raw must be paired with None codec".to_string(),
                 ));
             }
-            (ProtocolKind::FireWater | ProtocolKind::JustFloat, false) => {
+            (
+                ProtocolKind::FireWater | ProtocolKind::JustFloat | ProtocolKind::CustomTemplate,
+                false,
+            ) => {
                 return Err(TransportError::Io(format!(
                     "protocol {kind:?} requires a Some(Box<dyn ProtocolCodec>) instance"
                 )));
             }
-            (ProtocolKind::FireWater | ProtocolKind::JustFloat, true) => {}
+            (
+                ProtocolKind::FireWater | ProtocolKind::JustFloat | ProtocolKind::CustomTemplate,
+                true,
+            ) => {}
         }
 
         let _switch_guard = self
@@ -1564,7 +1570,8 @@ fn spawn_decoder_thread(
                         for event in events.drain(..) {
                             match event {
                                 DecodedEvent::WaveformBatch { .. }
-                                | DecodedEvent::ChannelTopologyChanged { .. } => {
+                                | DecodedEvent::ChannelTopologyChanged { .. }
+                                | DecodedEvent::StructuredFrame(_) => {
                                     match waveform_tx.try_send(WaveformEnvelope {
                                         generation: active_generation,
                                         event,
@@ -3291,6 +3298,9 @@ mod tests {
                     assert!((channels[1] - (-2.25)).abs() < 1e-6);
                 }
                 DecodedEvent::CodecWarning(w) => panic!("unexpected warning: {w}"),
+                DecodedEvent::StructuredFrame(frame) => {
+                    panic!("unexpected structured frame: {}", frame.summary())
+                }
             }
         }
         assert!(session.try_recv_waveform().is_none());

@@ -15,11 +15,12 @@ pub const DEFAULT_MAX_ABS_VALUE: f64 = 1e12;
 
 /// Creates a boxed [`ProtocolCodec`] instance for the requested [`ProtocolKind`].
 ///
-/// Returns `None` for [`ProtocolKind::Raw`], which bypasses protocol decoding.
+/// Returns `None` for [`ProtocolKind::Raw`] (bypass) and [`ProtocolKind::CustomTemplate`]
+/// (which requires an explicit [`baudcraft_core::ProtocolTemplate`] definition).
 #[must_use]
 pub fn create_codec(kind: ProtocolKind) -> Option<Box<dyn ProtocolCodec>> {
     match kind {
-        ProtocolKind::Raw => None,
+        ProtocolKind::Raw | ProtocolKind::CustomTemplate => None,
         ProtocolKind::FireWater => Some(Box::new(FireWaterCodec::default())),
         ProtocolKind::JustFloat => Some(Box::new(JustFloatCodec::default())),
     }

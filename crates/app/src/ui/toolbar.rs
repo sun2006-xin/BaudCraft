@@ -427,6 +427,7 @@ fn protocol_short_label(kind: ProtocolKind) -> &'static str {
         ProtocolKind::Raw => "Raw 透传",
         ProtocolKind::FireWater => "FireWater",
         ProtocolKind::JustFloat => "JustFloat",
+        ProtocolKind::CustomTemplate => "自定义模板",
     }
 }
 
@@ -435,6 +436,7 @@ fn protocol_menu_label(kind: ProtocolKind) -> &'static str {
         ProtocolKind::Raw => "Raw 透传",
         ProtocolKind::FireWater => "FireWater CSV",
         ProtocolKind::JustFloat => "JustFloat 二进制",
+        ProtocolKind::CustomTemplate => "自定义协议模板",
     }
 }
 
