@@ -433,6 +433,7 @@ struct ReplaySharedState {
     playing: bool,
     speed: f64,
     loop_enabled: bool,
+    paused_in_tail_gap: bool,
     cancelled: bool,
     next_index: usize,
     record_byte_offset: usize,
@@ -502,6 +503,7 @@ impl ReplayShared {
             .saturating_add(tail_gap);
         state.next_index = 0;
         state.record_byte_offset = 0;
+        state.paused_in_tail_gap = false;
         state.anchor_offset_ns = self.base_offset_ns;
         state.last_emitted_offset_ns = self.base_offset_ns;
         state.anchor_wall = now;
@@ -513,6 +515,7 @@ impl ReplayShared {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.cancelled = true;
             state.playing = false;
+            state.paused_in_tail_gap = false;
             state.seek_epoch = state.seek_epoch.wrapping_add(1);
         }
         self.cvar.notify_all();
@@ -546,8 +549,15 @@ impl ReplayControl for ReplayControlHandle {
             }
             let now = Instant::now();
             if state.next_index >= self.shared.records.len() {
-                self.shared.reset_for_next_cycle(&mut state, now);
+                if state.paused_in_tail_gap && state.loop_enabled {
+                    state.paused_in_tail_gap = false;
+                    state.anchor_wall = now;
+                    state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                } else {
+                    self.shared.reset_for_next_cycle(&mut state, now);
+                }
             } else {
+                state.paused_in_tail_gap = false;
                 state.anchor_wall = now;
                 state.seek_epoch = state.seek_epoch.wrapping_add(1);
             }
@@ -568,6 +578,8 @@ impl ReplayControl for ReplayControlHandle {
             }
             let now = Instant::now();
             let max_offset = self.shared.max_virtual_offset_ns(&state);
+            state.paused_in_tail_gap =
+                state.loop_enabled && state.next_index >= self.shared.records.len();
             state.anchor_offset_ns = state.current_virtual_offset_ns(now).min(max_offset);
             state.anchor_wall = now;
             state.playing = false;
@@ -653,6 +665,7 @@ impl ReplayControl for ReplayControlHandle {
                 .unwrap_or_else(PoisonError::into_inner);
             state.next_index = idx;
             state.record_byte_offset = 0;
+            state.paused_in_tail_gap = false;
             state.anchor_offset_ns = target_offset_ns;
             state.last_emitted_offset_ns = target_offset_ns;
             state.anchor_wall = Instant::now();
@@ -670,6 +683,9 @@ impl ReplayControl for ReplayControlHandle {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             state.loop_enabled = enabled;
+            if !enabled {
+                state.paused_in_tail_gap = false;
+            }
         }
         self.shared.cvar.notify_all();
     }
@@ -742,6 +758,7 @@ impl ReplayReader {
             state.record_byte_offset = 0;
             if state.next_index >= shared.records.len() && !state.loop_enabled {
                 state.playing = false;
+                state.paused_in_tail_gap = false;
             }
         }
 
@@ -853,6 +870,7 @@ impl TransportReader for ReplayReader {
             // Reached end of recording (`next_index >= records.len()`).
             if !state.loop_enabled {
                 state.playing = false;
+                state.paused_in_tail_gap = false;
                 let (guard, _) = self
                     .shared
                     .cvar
@@ -1000,6 +1018,7 @@ pub fn open_replay_from_records(
             playing: false,
             speed: config.speed,
             loop_enabled: config.loop_enabled,
+            paused_in_tail_gap: false,
             cancelled: false,
             next_index: 0,
             record_byte_offset: 0,
@@ -1772,7 +1791,7 @@ mod tests {
         assert_eq!(n2, 1);
         assert_eq!(b[0], 2);
 
-        // Now inside the 200ms tail gap: wait 120ms at 1x, then call set_speed(1.0) and pause/play.
+        // Now inside the 200ms tail gap: wait 120ms at 1x, then call set_speed(1.0).
         // With tail-gap preservation, total wait remains ~200ms; if anchor were wrongly clamped
         // back to total_duration_ns (200ms), remaining would reset to 200ms => >=320ms total!
         let tail_start = Instant::now();
@@ -1802,6 +1821,54 @@ mod tests {
             after_wrap.elapsed_ns < 50_000_000,
             "elapsed_ns must reset on loop wrap, got {} ns",
             after_wrap.elapsed_ns
+        );
+
+        // 2b. Loop tail-gap mid-wait pause() -> 60ms -> play() must neither skip remaining gap
+        // nor reset the entire 200ms tail gap.
+        let n4 = loop {
+            let n = loop_reader.read_chunk(&mut b).unwrap();
+            if n > 0 {
+                break n;
+            }
+        };
+        assert_eq!(n4, 1);
+        assert_eq!(b[0], 2);
+
+        // Inside cycle 1's 200ms tail gap: wait 80ms -> pause() -> sleep 60ms -> play().
+        // Remaining tail gap after play() is ~120ms (total from record 2 ~260ms).
+        let tail_pause_start = Instant::now();
+        let loop_ctrl_pause_bg = Arc::clone(&loop_ctrl);
+        let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
+        let pause_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            loop_ctrl_pause_bg.pause();
+            thread::sleep(Duration::from_millis(60));
+            let resumed_at = Instant::now();
+            loop_ctrl_pause_bg.play();
+            resumed_tx.send(resumed_at).unwrap();
+        });
+        let n5 = loop {
+            let n = loop_reader.read_chunk(&mut b).unwrap();
+            if n > 0 {
+                break n;
+            }
+        };
+        let wrapped_at = Instant::now();
+        let resumed_at = resumed_rx.recv().unwrap();
+        pause_thread.join().unwrap();
+        assert_eq!(n5, 1);
+        assert_eq!(b[0], 1);
+        let post_resume_wait = wrapped_at.saturating_duration_since(resumed_at);
+        let total_tail_with_pause = wrapped_at.duration_since(tail_pause_start);
+        assert!(
+            post_resume_wait >= Duration::from_millis(70)
+                && post_resume_wait <= Duration::from_millis(165),
+            "tail-gap pause/play must wait remaining ~120ms (neither immediate skip nor 200ms reset), got {post_resume_wait:?}"
+        );
+        assert!(
+            total_tail_with_pause >= Duration::from_millis(240)
+                && total_tail_with_pause <= Duration::from_millis(330),
+            "tail-gap total including 60ms pause should be ~260ms, got {total_tail_with_pause:?}"
         );
         loop_reader.cancel();
 
