@@ -15,7 +15,7 @@
 ![Release](https://img.shields.io/badge/Release-v0.3.0-00B4D8)
 ![Tests](https://img.shields.io/badge/Tests-251%20Passed-38B000)
 ![Clippy](https://img.shields.io/badge/Clippy-0%20Warnings-38B000)
-![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue)
+![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
 </div>
 
@@ -127,4 +127,4 @@ BaudCraft/
 
 ## 开源许可
 
-本项目采用 **MIT OR Apache-2.0** 双许可协议开源。
+本项目采用 [Apache-2.0](LICENSE) 开源许可协议。
