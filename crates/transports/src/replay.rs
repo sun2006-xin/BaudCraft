@@ -301,11 +301,12 @@ fn parse_log_bytes(bytes: &[u8], path: &Path) -> Result<Vec<ReplayRecord>, Trans
     })?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
-    let mut records = Vec::new();
+    let mut records: Vec<ReplayRecord> = Vec::new();
     let mut day_offset_ns: u64 = 0;
     let mut prev_tod_ns: Option<u64> = None;
     let mut first_rx_abs_ns: Option<u64> = None;
     let mut last_offset_ns: u64 = 0;
+    let mut last_dir: Option<LogDir> = None;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -315,6 +316,20 @@ fn parse_log_bytes(bytes: &[u8], path: &Path) -> Result<Vec<ReplayRecord>, Trans
         }
 
         let Some((tod_ns, rest)) = parse_log_timestamp_prefix(line) else {
+            // Preserve multiline RX/TX continuation lines written by BaudCraft's `TextLog` sink
+            // (e.g. a single RX chunk containing `1.0,2.0\n3.0,4.0\n`), while still rejecting
+            // malformed timestamp headers starting with `[` or orphan lines before any record.
+            if !line.starts_with('[')
+                && let Some(prev_dir) = last_dir
+            {
+                if prev_dir == LogDir::Rx
+                    && let Some(last_rec) = records.last_mut()
+                {
+                    last_rec.data.extend_from_slice(line.as_bytes());
+                    last_rec.data.push(b'\n');
+                }
+                continue;
+            }
             return Err(TransportError::Io(format!(
                 "malformed .log timestamp at line {line_no} in '{}': expected '[HH:MM:SS.mmm]'",
                 path.display()
@@ -328,13 +343,20 @@ fn parse_log_bytes(bytes: &[u8], path: &Path) -> Result<Vec<ReplayRecord>, Trans
             )));
         };
 
-        if let Some(prev) = prev_tod_ns
-            && tod_ns < prev
-        {
-            day_offset_ns = day_offset_ns.saturating_add(NS_PER_DAY);
+        // Only treat backward jumps exceeding half a day (> 12h) as a genuine midnight rollover;
+        // small backward jitter (e.g. concurrent RX/TX 1ms reorder) stays on the same day.
+        if let Some(prev) = prev_tod_ns {
+            if prev.saturating_sub(tod_ns) > NS_PER_DAY / 2 {
+                day_offset_ns = day_offset_ns.saturating_add(NS_PER_DAY);
+                prev_tod_ns = Some(tod_ns);
+            } else {
+                prev_tod_ns = Some(prev.max(tod_ns));
+            }
+        } else {
+            prev_tod_ns = Some(tod_ns);
         }
-        prev_tod_ns = Some(tod_ns);
         let abs_ns = day_offset_ns.saturating_add(tod_ns);
+        last_dir = Some(dir);
 
         if dir != LogDir::Rx {
             continue;
@@ -463,11 +485,35 @@ impl ReplayShared {
         }
     }
 
+    fn max_virtual_offset_ns(&self, state: &ReplaySharedState) -> u64 {
+        let end = self.base_offset_ns.saturating_add(self.total_duration_ns);
+        if state.loop_enabled && state.next_index >= self.records.len() {
+            end.saturating_add(self.loop_tail_gap_ns())
+        } else {
+            end
+        }
+    }
+
+    fn reset_for_next_cycle(&self, state: &mut ReplaySharedState, now: Instant) {
+        let tail_gap = self.loop_tail_gap_ns();
+        state.cycle_base_ns = state
+            .cycle_base_ns
+            .saturating_add(self.total_duration_ns)
+            .saturating_add(tail_gap);
+        state.next_index = 0;
+        state.record_byte_offset = 0;
+        state.anchor_offset_ns = self.base_offset_ns;
+        state.last_emitted_offset_ns = self.base_offset_ns;
+        state.anchor_wall = now;
+        state.seek_epoch = state.seek_epoch.wrapping_add(1);
+    }
+
     fn cancel(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.cancelled = true;
             state.playing = false;
+            state.seek_epoch = state.seek_epoch.wrapping_add(1);
         }
         self.cvar.notify_all();
     }
@@ -498,19 +544,13 @@ impl ReplayControl for ReplayControlHandle {
             if state.cancelled || state.playing {
                 return;
             }
+            let now = Instant::now();
             if state.next_index >= self.shared.records.len() {
-                let tail_gap = self.shared.loop_tail_gap_ns();
-                state.cycle_base_ns = state
-                    .cycle_base_ns
-                    .saturating_add(self.shared.total_duration_ns)
-                    .saturating_add(tail_gap);
-                state.next_index = 0;
-                state.record_byte_offset = 0;
-                state.anchor_offset_ns = self.shared.base_offset_ns;
-                state.last_emitted_offset_ns = self.shared.base_offset_ns;
+                self.shared.reset_for_next_cycle(&mut state, now);
+            } else {
+                state.anchor_wall = now;
                 state.seek_epoch = state.seek_epoch.wrapping_add(1);
             }
-            state.anchor_wall = Instant::now();
             state.playing = true;
         }
         self.shared.cvar.notify_all();
@@ -527,13 +567,11 @@ impl ReplayControl for ReplayControlHandle {
                 return;
             }
             let now = Instant::now();
-            let max_offset = self
-                .shared
-                .base_offset_ns
-                .saturating_add(self.shared.total_duration_ns);
+            let max_offset = self.shared.max_virtual_offset_ns(&state);
             state.anchor_offset_ns = state.current_virtual_offset_ns(now).min(max_offset);
             state.anchor_wall = now;
             state.playing = false;
+            state.seek_epoch = state.seek_epoch.wrapping_add(1);
         }
         self.shared.cvar.notify_all();
     }
@@ -556,10 +594,7 @@ impl ReplayControl for ReplayControlHandle {
                 .unwrap_or_else(PoisonError::into_inner);
             if state.playing {
                 let now = Instant::now();
-                let max_offset = self
-                    .shared
-                    .base_offset_ns
-                    .saturating_add(self.shared.total_duration_ns);
+                let max_offset = self.shared.max_virtual_offset_ns(&state);
                 state.anchor_offset_ns = state.current_virtual_offset_ns(now).min(max_offset);
                 state.anchor_wall = now;
             }
@@ -649,8 +684,11 @@ impl ReplayControl for ReplayControlHandle {
         let elapsed_ns = if state.next_index >= total_records {
             state.total_duration_ns
         } else {
+            let next_offset = self.shared.records[state.next_index].offset_ns;
             state
-                .last_emitted_offset_ns
+                .current_virtual_offset_ns(Instant::now())
+                .max(state.last_emitted_offset_ns)
+                .min(next_offset)
                 .saturating_sub(self.shared.base_offset_ns)
                 .min(state.total_duration_ns)
         };
@@ -778,10 +816,13 @@ impl TransportReader for ReplayReader {
                     let wait_dur = Self::compute_wait_duration(delta_ns, state.speed);
                     if wait_dur > REPLAY_CVAR_THRESHOLD {
                         let coarse = (wait_dur - REPLAY_CVAR_MARGIN).min(REPLAY_WAIT_SLICE_CAP);
+                        let epoch_before = state.seek_epoch;
                         let (_guard, _) = self
                             .shared
                             .cvar
-                            .wait_timeout(state, coarse)
+                            .wait_timeout_while(state, coarse, |s| {
+                                s.playing && !s.cancelled && s.seek_epoch == epoch_before
+                            })
                             .unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
@@ -791,34 +832,12 @@ impl TransportReader for ReplayReader {
                         continue;
                     }
                     if !wait_dur.is_zero() {
-                        let epoch_before = state.seek_epoch;
-                        let idx_before = state.next_index;
                         drop(state);
                         self.sleeper.sleep(wait_dur);
-
-                        let mut state = self
-                            .shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        if state.cancelled {
-                            return Err(TransportError::Disconnected(
-                                "replay read cancelled".to_string(),
-                            ));
-                        }
-                        if !state.playing
-                            || state.seek_epoch != epoch_before
-                            || state.next_index != idx_before
-                        {
-                            continue;
-                        }
-                        let take = Self::deliver_current_record(
-                            &self.shared,
-                            &mut self.last_chunk_ts_ns,
-                            &mut state,
-                            buf,
-                        );
-                        return Ok(take);
+                        // Re-enter main loop to re-check virtual clock, `playing`, `cancelled`,
+                        // and `seek_epoch` so pause/play or speed changes during spin-sleep never
+                        // emit a frame early.
+                        continue;
                     }
                 }
 
@@ -863,10 +882,16 @@ impl TransportReader for ReplayReader {
                 let wait_dur = Self::compute_wait_duration(delta_ns, state.speed);
                 if wait_dur > REPLAY_CVAR_THRESHOLD {
                     let coarse = (wait_dur - REPLAY_CVAR_MARGIN).min(REPLAY_WAIT_SLICE_CAP);
+                    let epoch_before = state.seek_epoch;
                     let (_guard, _) = self
                         .shared
                         .cvar
-                        .wait_timeout(state, coarse)
+                        .wait_timeout_while(state, coarse, |s| {
+                            s.playing
+                                && s.loop_enabled
+                                && !s.cancelled
+                                && s.seek_epoch == epoch_before
+                        })
                         .unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
@@ -876,49 +901,13 @@ impl TransportReader for ReplayReader {
                     continue;
                 }
                 if !wait_dur.is_zero() {
-                    let epoch_before = state.seek_epoch;
                     drop(state);
                     self.sleeper.sleep(wait_dur);
-
-                    let mut state = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if state.cancelled {
-                        return Err(TransportError::Disconnected(
-                            "replay read cancelled".to_string(),
-                        ));
-                    }
-                    if !state.playing
-                        || !state.loop_enabled
-                        || state.seek_epoch != epoch_before
-                        || state.next_index < self.shared.records.len()
-                    {
-                        continue;
-                    }
-                    state.cycle_base_ns = state
-                        .cycle_base_ns
-                        .saturating_add(self.shared.total_duration_ns)
-                        .saturating_add(tail_gap);
-                    state.next_index = 0;
-                    state.record_byte_offset = 0;
-                    state.anchor_offset_ns = self.shared.base_offset_ns;
-                    state.anchor_wall = Instant::now();
-                    state.seek_epoch = state.seek_epoch.wrapping_add(1);
                     continue;
                 }
             }
 
-            state.cycle_base_ns = state
-                .cycle_base_ns
-                .saturating_add(self.shared.total_duration_ns)
-                .saturating_add(tail_gap);
-            state.next_index = 0;
-            state.record_byte_offset = 0;
-            state.anchor_offset_ns = self.shared.base_offset_ns;
-            state.anchor_wall = Instant::now();
-            state.seek_epoch = state.seek_epoch.wrapping_add(1);
+            self.shared.reset_for_next_cycle(&mut state, Instant::now());
         }
     }
 
@@ -1639,6 +1628,223 @@ mod tests {
         assert!(
             elapsed_dyn >= Duration::from_millis(95) && elapsed_dyn <= Duration::from_millis(160),
             "dynamic set_speed mid-playback should smoothly re-anchor (~110ms), got {elapsed_dyn:?}"
+        );
+    }
+
+    #[test]
+    fn test_log_small_backward_jitter_and_session_text_log_multiline_roundtrip() {
+        use crate::{LogSinkConfig, MockTransport, SessionCapacities};
+
+        let cfg = ReplayConfig::default();
+
+        // 1. Small 1ms concurrent RX/TX backward jitter must NOT trigger +24h midnight rollover
+        let jitter_path = unique_temp_path("jitter", "log");
+        std::fs::write(
+            &jitter_path,
+            concat!(
+                "[00:00:10.005] [RX] 1.0,2.0\n",
+                "[00:00:10.004] [TX] PING\n",
+                "[00:00:10.015] [RX] 3.0,4.0\n",
+            ),
+        )
+        .unwrap();
+        let jitter_records =
+            load_replay_records(&jitter_path, &cfg).expect("jitter .log must parse cleanly");
+        assert_eq!(jitter_records.len(), 2);
+        assert_eq!(jitter_records[0].offset_ns, 0);
+        assert_eq!(jitter_records[0].data, b"1.0,2.0\n");
+        assert_eq!(
+            jitter_records[1].offset_ns, 10_000_000,
+            "1ms backward TX jitter must not add 24 hours; expected 10ms"
+        );
+        assert_eq!(jitter_records[1].data, b"3.0,4.0\n");
+        remove_if_exists(&jitter_path);
+
+        // 2. Real SessionEngine LogSinkConfig::TextLog recording with multiline RX and TX chunks
+        let text_log_path = unique_temp_path("session_multiline", "log");
+        remove_if_exists(&text_log_path);
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_with_capacities(
+            parts,
+            SessionCapacities::default(),
+            Some(LogSinkConfig::TextLog(text_log_path.clone())),
+        );
+        let rx_multiline = b"1.0,2.0\n3.0,4.0\n";
+        let tx_multiline = b"CMD_LINE_1\nCMD_LINE_2\n";
+        harness.inject_rx(rx_multiline);
+        assert!(session.send_bytes(tx_multiline.to_vec()));
+        let rx_second = b"5.0,6.0\n";
+        thread::sleep(Duration::from_millis(5));
+        harness.inject_rx(rx_second);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let s = session.stats();
+            if s.rx_bytes == (rx_multiline.len() + rx_second.len()) as u64
+                && s.tx_bytes == tx_multiline.len() as u64
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        session.shutdown_and_flush();
+        assert_eq!(session.log_errors(), 0);
+
+        let loaded = load_replay_records(&text_log_path, &cfg)
+            .expect("load_replay_records must parse SessionEngine multiline TextLog");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].data, rx_multiline);
+        assert_eq!(loaded[1].data, rx_second);
+        remove_if_exists(&text_log_path);
+    }
+
+    #[test]
+    fn test_sparse_progress_tracking_loop_tail_gap_speed_change_and_spin_sleep_pause_fence() {
+        // 1. Sparse-frame progress reflects virtual elapsed time mid-gap and freezes on pause
+        let sparse_records = vec![
+            ReplayRecord {
+                offset_ns: 0,
+                data: vec![0xA1],
+            },
+            ReplayRecord {
+                offset_ns: 400_000_000, // 400ms sparse gap
+                data: vec![0xA2],
+            },
+        ];
+        let sparse_parts =
+            open_replay_from_records(sparse_records, &ReplayConfig::default()).unwrap();
+        let sparse_ctrl = sparse_parts.replay_control.unwrap();
+        let mut sparse_reader = sparse_parts.reader;
+
+        assert_eq!(sparse_ctrl.progress().elapsed_ns, 0);
+        sparse_ctrl.play();
+        let mut b = [0u8; 4];
+        assert_eq!(sparse_reader.read_chunk(&mut b), Ok(1));
+
+        thread::sleep(Duration::from_millis(120));
+        sparse_ctrl.pause();
+        let paused_progress = sparse_ctrl.progress();
+        assert!(
+            paused_progress.elapsed_ns >= 80_000_000 && paused_progress.elapsed_ns <= 250_000_000,
+            "sparse mid-gap progress must reflect virtual position (~120ms), got {} ns",
+            paused_progress.elapsed_ns
+        );
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            sparse_ctrl.progress().elapsed_ns,
+            paused_progress.elapsed_ns,
+            "elapsed_ns must remain frozen while paused"
+        );
+        sparse_reader.cancel();
+
+        // 2. Loop tail-gap mid-wait set_speed preserves already-waited progress & resets elapsed_ns on wrap
+        let loop_records = vec![
+            ReplayRecord {
+                offset_ns: 0,
+                data: vec![1],
+            },
+            ReplayRecord {
+                offset_ns: 200_000_000, // total_duration = 200ms, tail_gap = 200ms
+                data: vec![2],
+            },
+        ];
+        let loop_parts = open_replay_from_records(
+            loop_records,
+            &ReplayConfig {
+                speed: 1.0,
+                loop_enabled: true,
+                ..ReplayConfig::default()
+            },
+        )
+        .unwrap();
+        let loop_ctrl = loop_parts.replay_control.unwrap();
+        let mut loop_reader = loop_parts.reader;
+        loop_ctrl.play();
+        assert_eq!(loop_reader.read_chunk(&mut b), Ok(1));
+        assert_eq!(b[0], 1);
+        // Deliver second record at t ~ 200ms
+        let n2 = loop {
+            let n = loop_reader.read_chunk(&mut b).unwrap();
+            if n > 0 {
+                break n;
+            }
+        };
+        assert_eq!(n2, 1);
+        assert_eq!(b[0], 2);
+
+        // Now inside the 200ms tail gap: wait 120ms at 1x, then call set_speed(1.0) and pause/play.
+        // With tail-gap preservation, total wait remains ~200ms; if anchor were wrongly clamped
+        // back to total_duration_ns (200ms), remaining would reset to 200ms => >=320ms total!
+        let tail_start = Instant::now();
+        let loop_ctrl_bg = Arc::clone(&loop_ctrl);
+        let tail_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            loop_ctrl_bg.set_speed(1.0).unwrap();
+        });
+        let n3 = loop {
+            let n = loop_reader.read_chunk(&mut b).unwrap();
+            if n > 0 {
+                break n;
+            }
+        };
+        let tail_elapsed = tail_start.elapsed();
+        tail_thread.join().unwrap();
+        assert_eq!(n3, 1);
+        assert_eq!(b[0], 1);
+        assert!(
+            tail_elapsed >= Duration::from_millis(180)
+                && tail_elapsed <= Duration::from_millis(260),
+            "tail-gap set_speed must preserve waited progress (~200ms, not >=320ms reset), got {tail_elapsed:?}"
+        );
+        // Right after wrap + delivering record 0 at offset 0, elapsed_ns must be near 0 (not stuck at 200ms)
+        let after_wrap = loop_ctrl.progress();
+        assert!(
+            after_wrap.elapsed_ns < 50_000_000,
+            "elapsed_ns must reset on loop wrap, got {} ns",
+            after_wrap.elapsed_ns
+        );
+        loop_reader.cancel();
+
+        // 3. Pause + resume during short <= 8ms SpinSleeper window must NOT emit frame early
+        let spin_records = vec![
+            ReplayRecord {
+                offset_ns: 0,
+                data: vec![0x11],
+            },
+            ReplayRecord {
+                offset_ns: 7_000_000, // 7ms -> enters <= 8ms SpinSleeper window directly
+                data: vec![0x22],
+            },
+        ];
+        let spin_parts = open_replay_from_records(spin_records, &ReplayConfig::default()).unwrap();
+        let spin_ctrl = spin_parts.replay_control.unwrap();
+        let mut spin_reader = spin_parts.reader;
+        spin_ctrl.play();
+        assert_eq!(spin_reader.read_chunk(&mut b), Ok(1));
+        assert_eq!(b[0], 0x11);
+
+        let spin_ctrl_bg = Arc::clone(&spin_ctrl);
+        let pause_dur = Duration::from_millis(40);
+        let pause_started = Instant::now();
+        let pauser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            spin_ctrl_bg.pause();
+            thread::sleep(pause_dur);
+            spin_ctrl_bg.play();
+        });
+        let n_spin = loop {
+            let n = spin_reader.read_chunk(&mut b).unwrap();
+            if n > 0 {
+                break n;
+            }
+        };
+        let spin_total = pause_started.elapsed();
+        pauser.join().unwrap();
+        assert_eq!(n_spin, 1);
+        assert_eq!(b[0], 0x22);
+        assert!(
+            spin_total >= Duration::from_millis(38),
+            "pause/resume during SpinSleeper window must honor pause duration (~47ms) without early emit, got {spin_total:?}"
         );
     }
 }
