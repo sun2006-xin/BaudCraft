@@ -21,7 +21,8 @@ use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
 use crate::theme::{self, ThemeMode, ThemePalette};
 use crate::ui::oscilloscope_panel::{
-    OscilloscopeAction, OscilloscopeState, export_waveform_csv, render_oscilloscope_panel,
+    HighlightedFrame, OscilloscopeAction, OscilloscopeState, export_waveform_csv,
+    render_oscilloscope_panel,
 };
 use crate::ui::send_panel::{
     MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
@@ -146,6 +147,8 @@ pub struct BaudCraftApp {
     protocol_kind: ProtocolKind,
     last_waveform_protocol: Option<ProtocolKind>,
     waveform_origin_ns: Option<u64>,
+    waveform_origin_time_source: Option<TimeSource>,
+    waveform_host_origin_ns: Option<u64>,
     workspace_preset: WorkspacePreset,
     transport_state: TransportState,
     session: Option<SessionEngine>,
@@ -198,6 +201,8 @@ impl BaudCraftApp {
             protocol_kind: ProtocolKind::default(),
             last_waveform_protocol: None,
             waveform_origin_ns: None,
+            waveform_origin_time_source: None,
+            waveform_host_origin_ns: None,
             workspace_preset,
             transport_state: TransportState::Disconnected,
             session: None,
@@ -487,6 +492,8 @@ impl BaudCraftApp {
                             event,
                             self.protocol_kind,
                             &mut self.waveform_origin_ns,
+                            &mut self.waveform_origin_time_source,
+                            &mut self.waveform_host_origin_ns,
                             &mut self.last_waveform_protocol,
                             &mut self.waveform_store,
                             &mut self.frame_history,
@@ -525,6 +532,8 @@ impl BaudCraftApp {
                         event,
                         self.protocol_kind,
                         &mut self.waveform_origin_ns,
+                        &mut self.waveform_origin_time_source,
+                        &mut self.waveform_host_origin_ns,
                         &mut self.last_waveform_protocol,
                         &mut self.waveform_store,
                         &mut self.frame_history,
@@ -701,26 +710,45 @@ impl BaudCraftApp {
         self.frame_history.clear();
         self.selected_frame_id = None;
         self.waveform_origin_ns = None;
+        self.waveform_origin_time_source = None;
+        self.waveform_host_origin_ns = None;
         self.last_waveform_protocol = None;
         self.oscilloscope_state.on_waveform_cleared();
     }
 
-    fn highlighted_frame(&self) -> Option<(u64, f64)> {
+    fn highlighted_frame(&self) -> Option<HighlightedFrame> {
         let fid = self.selected_frame_id?;
         if let Some(rec) = self.frame_history.find_by_frame_id(fid) {
-            let ts_ns = match rec.time_source {
-                TimeSource::DeviceSample => rec.device_ts_ns.unwrap_or(rec.host_rx_ns),
-                TimeSource::HostRx => rec.host_rx_ns,
-            };
-            let origin_ns = self.waveform_origin_ns.unwrap_or(ts_ns);
+            let origin_src = self.waveform_origin_time_source.unwrap_or(rec.time_source);
             #[allow(clippy::cast_precision_loss)]
-            let rel_s = ts_ns.saturating_sub(origin_ns) as f64 / 1_000_000_000.0;
-            return Some((fid, rel_s));
+            let rel_s = if rec.time_source == origin_src {
+                let rec_ts = match rec.time_source {
+                    TimeSource::DeviceSample => rec.device_ts_ns.unwrap_or(rec.host_rx_ns),
+                    TimeSource::HostRx => rec.host_rx_ns,
+                };
+                let origin_ns = self.waveform_origin_ns.unwrap_or(rec_ts);
+                (i128::from(rec_ts) - i128::from(origin_ns)) as f64 / 1_000_000_000.0
+            } else {
+                // Mixed-epoch fallback: e.g., waveform anchored on DeviceSample while selected
+                // frame is a HostRx-only bad-CRC or READ_INFO packet without a device timestamp.
+                // Map via `waveform_host_origin_ns` so the target guide aligns with arrival time.
+                let host_origin_ns = self.waveform_host_origin_ns.unwrap_or(rec.host_rx_ns);
+                (i128::from(rec.host_rx_ns) - i128::from(host_origin_ns)) as f64 / 1_000_000_000.0
+            };
+            return Some(HighlightedFrame {
+                frame_id: fid,
+                seq: rec.seq,
+                time_s: rel_s,
+            });
         }
         self.oscilloscope_state
             .selected_sample
             .filter(|(_, sample)| sample.frame_id == Some(fid))
-            .map(|(_, sample)| (fid, sample.time_s))
+            .map(|(_, sample)| HighlightedFrame {
+                frame_id: fid,
+                seq: sample.seq,
+                time_s: sample.time_s,
+            })
     }
 
     fn apply_protocol_selection(&mut self, kind: ProtocolKind) {
@@ -1221,7 +1249,7 @@ struct WorkbenchTabViewer<'a> {
     send_state: &'a mut SendPanelState,
     oscilloscope_state: &'a mut OscilloscopeState,
     protocol_kind: ProtocolKind,
-    highlighted_frame: Option<(u64, f64)>,
+    highlighted_frame: Option<HighlightedFrame>,
     transport_state: &'a TransportState,
     available_port_count: usize,
     is_periodic_running: bool,
@@ -1354,6 +1382,8 @@ fn apply_decoded_event(
     event: DecodedEvent,
     active_protocol: ProtocolKind,
     waveform_origin_ns: &mut Option<u64>,
+    waveform_origin_time_source: &mut Option<TimeSource>,
+    waveform_host_origin_ns: &mut Option<u64>,
     last_waveform_protocol: &mut Option<ProtocolKind>,
     waveform_store: &mut WaveformStore,
     frame_history: &mut FrameHistoryStore,
@@ -1365,7 +1395,16 @@ fn apply_decoded_event(
             timestamp_ns,
             channels,
         } => {
+            if waveform_origin_time_source.is_some_and(|src| src != TimeSource::HostRx) {
+                waveform_store.clear();
+                *waveform_origin_ns = None;
+                *waveform_origin_time_source = None;
+                *waveform_host_origin_ns = None;
+                oscilloscope_state.on_waveform_cleared();
+            }
             let origin_ns = *waveform_origin_ns.get_or_insert(timestamp_ns);
+            waveform_origin_time_source.get_or_insert(TimeSource::HostRx);
+            waveform_host_origin_ns.get_or_insert(timestamp_ns);
             let rel_ts_ns = timestamp_ns.saturating_sub(origin_ns);
             waveform_store.push_sample(rel_ts_ns, &channels);
             oscilloscope_state.ensure_channels(waveform_store.channel_count());
@@ -1384,11 +1423,21 @@ fn apply_decoded_event(
         }
         DecodedEvent::StructuredFrame(frame) => {
             if frame.checksum_ok != Some(false) && !frame.plot_values.is_empty() {
+                if waveform_origin_time_source.is_some_and(|src| src != frame.time_source) {
+                    // Prevent cross-epoch aliasing if stream switches between HostRx and DeviceSample.
+                    waveform_store.clear();
+                    *waveform_origin_ns = None;
+                    *waveform_origin_time_source = None;
+                    *waveform_host_origin_ns = None;
+                    oscilloscope_state.on_waveform_cleared();
+                }
                 let ts_ns = match frame.time_source {
                     TimeSource::DeviceSample => frame.device_ts_ns.unwrap_or(frame.host_rx_ns),
                     TimeSource::HostRx => frame.host_rx_ns,
                 };
                 let origin_ns = *waveform_origin_ns.get_or_insert(ts_ns);
+                waveform_origin_time_source.get_or_insert(frame.time_source);
+                waveform_host_origin_ns.get_or_insert(frame.host_rx_ns);
                 let rel_ts_ns = ts_ns.saturating_sub(origin_ns);
                 waveform_store.push_sample_with_meta(
                     rel_ts_ns,
@@ -1453,6 +1502,8 @@ mod tests {
             protocol_kind: ProtocolKind::Raw,
             last_waveform_protocol: None,
             waveform_origin_ns: None,
+            waveform_origin_time_source: None,
+            waveform_host_origin_ns: None,
             workspace_preset: WorkspacePreset::Workbench,
             transport_state: TransportState::Connected,
             session: Some(session),
@@ -2014,6 +2065,8 @@ mod tests {
                 },
                 app.protocol_kind,
                 &mut app.waveform_origin_ns,
+                &mut app.waveform_origin_time_source,
+                &mut app.waveform_host_origin_ns,
                 &mut app.last_waveform_protocol,
                 &mut app.waveform_store,
                 &mut app.frame_history,
@@ -2048,6 +2101,8 @@ mod tests {
             },
             app.protocol_kind,
             &mut app.waveform_origin_ns,
+            &mut app.waveform_origin_time_source,
+            &mut app.waveform_host_origin_ns,
             &mut app.last_waveform_protocol,
             &mut app.waveform_store,
             &mut app.frame_history,
@@ -2341,6 +2396,8 @@ mod tests {
                     ev,
                     app.protocol_kind,
                     &mut app.waveform_origin_ns,
+                    &mut app.waveform_origin_time_source,
+                    &mut app.waveform_host_origin_ns,
                     &mut app.last_waveform_protocol,
                     &mut app.waveform_store,
                     &mut app.frame_history,
@@ -2360,6 +2417,7 @@ mod tests {
             .expect("frame #24 with bad CRC must be retained in frame_history");
         assert_eq!(bad_crc_frame.checksum_ok, Some(false));
         assert!(bad_crc_frame.plot_values.is_empty());
+        let bad_crc_id = bad_crc_frame.frame_id;
 
         // Channel names updated from template
         assert_eq!(
@@ -2497,11 +2555,12 @@ mod tests {
         // Feed SelectFrame back into BaudCraftApp controller
         app.handle_oscilloscope_actions(emitted);
         assert_eq!(app.selected_frame_id, Some(frame23_id));
-        let (hl_fid, hl_t) = app
+        let hl = app
             .highlighted_frame()
             .expect("highlighted_frame must resolve selected frame");
-        assert_eq!(hl_fid, frame23_id);
-        assert!((hl_t - frame23_rel_t).abs() < 1e-9);
+        assert_eq!(hl.frame_id, frame23_id);
+        assert_eq!(hl.seq, Some(23));
+        assert!((hl.time_s - frame23_rel_t).abs() < 1e-9);
 
         let notice = app
             .status_state
@@ -2512,6 +2571,59 @@ mod tests {
             notice.message.contains("#23") && notice.message.contains("99.00%RH"),
             "unexpected status notice: {}",
             notice.message
+        );
+
+        // Selecting the bad-CRC frame (#24, frame_id=23 because #13 was dropped!) must carry
+        // seq=Some(24) and render `🎯 帧 #24` rather than falsely reusing `frame_id` as `帧 #23`.
+        assert_eq!(bad_crc_id, 23);
+        app.selected_frame_id = Some(bad_crc_id);
+        let bad_hl = app
+            .highlighted_frame()
+            .expect("highlighted_frame for bad CRC frame");
+        assert_eq!(bad_hl.frame_id, 23);
+        assert_eq!(bad_hl.seq, Some(24));
+        let mut out_bad = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.20),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_oscilloscope_panel(
+                        ui,
+                        &mut app.oscilloscope_state,
+                        &app.waveform_store,
+                        app.protocol_kind,
+                        Some(bad_hl),
+                        &palette,
+                    );
+                });
+            },
+        );
+        out_bad.textures_delta.clear();
+        let mut bad_texts = Vec::new();
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect_texts(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out_bad.shapes {
+            collect_texts(&clipped.shape, &mut bad_texts);
+        }
+        assert!(
+            bad_texts.iter().any(|s| s == "🎯 帧 #24"),
+            "bad-CRC frame (frame_id=23, seq=24) must display '🎯 帧 #24', got {bad_texts:?}"
+        );
+        assert!(
+            !bad_texts.iter().any(|s| s == "🎯 帧 #23"),
+            "bad-CRC frame must NEVER alias frame_id=23 as '🎯 帧 #23', got {bad_texts:?}"
         );
 
         // Verify source frame lookup retrieves exact 99.00%RH + SENSOR_ERR fields
@@ -2537,15 +2649,202 @@ mod tests {
             source.fields
         );
 
-        // Clear waveform resets frame_history, selected_frame_id, and template channel names
+        // Clear waveform resets frame_history, selected_frame_id, origins, and template channel names
         app.clear_waveform();
         assert!(app.waveform_store.is_empty());
         assert!(app.frame_history.is_empty());
         assert_eq!(app.selected_frame_id, None);
+        assert_eq!(app.waveform_origin_ns, None);
+        assert_eq!(app.waveform_origin_time_source, None);
+        assert_eq!(app.waveform_host_origin_ns, None);
         assert_eq!(app.highlighted_frame(), None);
         assert_eq!(
             app.oscilloscope_state.channel_names,
             vec!["CH1".to_string(), "CH2".to_string()]
         );
+    }
+
+    #[test]
+    fn test_mixed_epoch_device_sample_highlight_and_pre_origin_negative_time() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::CustomTemplate;
+
+        let host_t0: u64 = 1_700_000_000_000_000_000;
+        let dev_t0: u64 = 10_000_000_000; // 10.0s device uptime
+
+        // 1. Pre-waveform bad-CRC frame arriving 0.5s BEFORE the first valid DeviceSample frame
+        let pre_origin_frame = DecodedFrameRecord {
+            frame_id: 1,
+            host_rx_ns: host_t0 - 500_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(1),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("READ_SAMPLE".to_string()),
+            checksum_ok: Some(false),
+            checksum_detail: "CRC mismatch".to_string(),
+            raw_bytes: vec![0x01, 0x01, 0x01],
+            header_len: 1,
+            checksum_len: 2,
+            fields: Vec::new(),
+            plot_channel_names: Vec::new(),
+            plot_values: Vec::new(),
+        };
+
+        // 2. First valid DeviceSample frame (anchors device origin=10.0s and host origin=host_t0)
+        let first_valid = DecodedFrameRecord {
+            frame_id: 2,
+            host_rx_ns: host_t0,
+            device_ts_ns: Some(dev_t0),
+            time_source: TimeSource::DeviceSample,
+            seq: Some(2),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("READ_SAMPLE".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: "CRC OK".to_string(),
+            raw_bytes: vec![0x01, 0x01, 0x02],
+            header_len: 1,
+            checksum_len: 2,
+            fields: Vec::new(),
+            plot_channel_names: vec!["Temp".to_string()],
+            plot_values: vec![25.0],
+        };
+
+        // 3. Bad-CRC frame arriving 1.5s later (HostRx-only, no device_ts_ns)
+        let later_bad_crc = DecodedFrameRecord {
+            frame_id: 3,
+            host_rx_ns: host_t0 + 1_500_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(3),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("READ_SAMPLE".to_string()),
+            checksum_ok: Some(false),
+            checksum_detail: "CRC mismatch".to_string(),
+            raw_bytes: vec![0x01, 0x01, 0x03],
+            header_len: 1,
+            checksum_len: 2,
+            fields: Vec::new(),
+            plot_channel_names: Vec::new(),
+            plot_values: Vec::new(),
+        };
+
+        for rec in [pre_origin_frame, first_valid, later_bad_crc] {
+            apply_decoded_event(
+                DecodedEvent::StructuredFrame(Box::new(rec)),
+                app.protocol_kind,
+                &mut app.waveform_origin_ns,
+                &mut app.waveform_origin_time_source,
+                &mut app.waveform_host_origin_ns,
+                &mut app.last_waveform_protocol,
+                &mut app.waveform_store,
+                &mut app.frame_history,
+                &mut app.oscilloscope_state,
+                &mut app.status_state,
+            );
+        }
+
+        assert_eq!(app.waveform_origin_ns, Some(dev_t0));
+        assert_eq!(
+            app.waveform_origin_time_source,
+            Some(TimeSource::DeviceSample)
+        );
+        assert_eq!(app.waveform_host_origin_ns, Some(host_t0));
+
+        // Bad-CRC HostRx frame 1.5s after first sample MUST highlight at ~1.5s (NEVER ~1.7e9s / 54 years!)
+        app.selected_frame_id = Some(3);
+        let hl_bad = app
+            .highlighted_frame()
+            .expect("highlight for mixed-epoch bad-CRC frame");
+        assert_eq!(hl_bad.frame_id, 3);
+        assert_eq!(hl_bad.seq, Some(3));
+        assert!(
+            (hl_bad.time_s - 1.5).abs() < 1e-9,
+            "expected ~1.5s relative time for HostRx bad-CRC frame on DeviceSample plot, got {}",
+            hl_bad.time_s
+        );
+
+        // Pre-origin frame arriving 0.5s before first sample MUST highlight at -0.5s (not clamped to 0.0s)
+        app.selected_frame_id = Some(1);
+        let hl_pre = app
+            .highlighted_frame()
+            .expect("highlight for pre-origin frame");
+        assert!(
+            (hl_pre.time_s - (-0.5)).abs() < 1e-9,
+            "expected -0.5s signed relative time for pre-origin frame, got {}",
+            hl_pre.time_s
+        );
+
+        // Same-epoch earlier DeviceSample frame (e.g. device_ts = 9.25s < origin 10.0s) also yields -0.75s
+        let earlier_dev = DecodedFrameRecord {
+            frame_id: 4,
+            host_rx_ns: host_t0 + 2_000_000_000,
+            device_ts_ns: Some(9_250_000_000),
+            time_source: TimeSource::DeviceSample,
+            seq: None,
+            seq_modulus: None,
+            node_id: None,
+            msg_type: None,
+            checksum_ok: Some(true),
+            checksum_detail: String::new(),
+            raw_bytes: vec![0x01],
+            header_len: 1,
+            checksum_len: 0,
+            fields: Vec::new(),
+            plot_channel_names: Vec::new(),
+            plot_values: Vec::new(),
+        };
+        app.frame_history.push(earlier_dev);
+        app.selected_frame_id = Some(4);
+        let hl_dev_neg = app
+            .highlighted_frame()
+            .expect("highlight for earlier DeviceSample");
+        assert_eq!(hl_dev_neg.seq, None);
+        assert!(
+            (hl_dev_neg.time_s - (-0.75)).abs() < 1e-9,
+            "expected -0.75s signed delta for earlier DeviceSample, got {}",
+            hl_dev_neg.time_s
+        );
+
+        // Switching valid stream from DeviceSample to HostRx resets waveform & origins cleanly
+        let switched_host_frame = DecodedFrameRecord {
+            frame_id: 5,
+            host_rx_ns: host_t0 + 5_000_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(1),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("READ_SAMPLE".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: String::new(),
+            raw_bytes: vec![0x01],
+            header_len: 1,
+            checksum_len: 0,
+            fields: Vec::new(),
+            plot_channel_names: vec!["Temp".to_string()],
+            plot_values: vec![26.5],
+        };
+        apply_decoded_event(
+            DecodedEvent::StructuredFrame(Box::new(switched_host_frame)),
+            app.protocol_kind,
+            &mut app.waveform_origin_ns,
+            &mut app.waveform_origin_time_source,
+            &mut app.waveform_host_origin_ns,
+            &mut app.last_waveform_protocol,
+            &mut app.waveform_store,
+            &mut app.frame_history,
+            &mut app.oscilloscope_state,
+            &mut app.status_state,
+        );
+        assert_eq!(app.waveform_origin_time_source, Some(TimeSource::HostRx));
+        assert_eq!(app.waveform_origin_ns, Some(host_t0 + 5_000_000_000));
+        assert_eq!(app.waveform_store.len(), 1);
+        assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 0.0)));
     }
 }

@@ -92,6 +92,15 @@ pub enum OscilloscopeAction {
     SelectFrame(u64),
 }
 
+/// Bidirectional frame-selection highlight context passed from the application controller into
+/// the waveform plotter (enabling synced targeting from both curve clicks and the frame inspector).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HighlightedFrame {
+    pub frame_id: u64,
+    pub seq: Option<u64>,
+    pub time_s: f64,
+}
+
 /// Persistent UI state and pre-allocated per-channel downsampling scratch buffers for the
 /// real-time waveform plotter panel.
 #[derive(Debug, Clone)]
@@ -438,9 +447,9 @@ impl OscilloscopeState {
             let range = normalized_range_from_points(raw_buf, x_min, x_max);
             let (min_v, max_v) = range.unwrap_or((0.0, 0.0));
             for &[t, v] in raw_buf.iter() {
-                // Strictly preserve protocol frame-loss NaN break sentinels so normalized overlay
-                // never fabricates a false straight bridge across missing frames.
-                let y = if v.is_nan() {
+                // Strictly preserve non-finite protocol frame-loss break sentinels so normalized
+                // overlay never fabricates a false straight bridge across missing frames.
+                let y = if !v.is_finite() {
                     f64::NAN
                 } else {
                     normalize_value(v, min_v, max_v)
@@ -610,11 +619,11 @@ pub fn detect_cursor_hit(
 /// For every visible channel, snaps to the nearest finite raw sample at `click_plot_x` via
 /// [`WaveformStore::snap_nearest_with_meta`], projects `(sample.time_s, display_y)` into screen
 /// pixels using `transform` (honoring `norm_ranges` when normalized overlay is active), and selects
-/// the candidate with the smallest 2D Euclidean distance to `click_screen_pos`.
+/// the candidate with the smallest 2D Euclidean distance to `click_screen_pos` strictly within
+/// `max_radius_px` (`CLICK_PICK_RADIUS_PX`).
 ///
-/// - Prefers the closest visible candidate within `max_radius_px` (`CLICK_PICK_RADIUS_PX`).
-/// - If no channel falls within `max_radius_px`, falls back to the closest visible channel only
-///   when `click_plot_x` lies within the buffered time bounds `[first_t, last_t]`.
+/// Returns `None` when clicking blank canvas space farther than `max_radius_px` from every
+/// visible trace so blank-area clicks and double-click resets never falsely emit `SelectFrame`.
 #[must_use]
 pub fn pick_clicked_sample_2d(
     store: &WaveformStore,
@@ -641,7 +650,6 @@ pub fn pick_clicked_sample_2d(
     }
 
     let mut best_in_radius: Option<(f32, usize, SnappedSample)> = None;
-    let mut best_overall: Option<(f32, usize, SnappedSample)> = None;
 
     for ch in 0..store.channel_count() {
         if !visible_channels.get(ch).copied().unwrap_or(false) {
@@ -661,23 +669,9 @@ pub fn pick_clicked_sample_2d(
         if dist <= max_radius_px && best_in_radius.is_none_or(|(best_d, _, _)| dist < best_d) {
             best_in_radius = Some((dist, ch, sample));
         }
-        if best_overall.is_none_or(|(best_d, _, _)| dist < best_d) {
-            best_overall = Some((dist, ch, sample));
-        }
     }
 
-    if let Some((_, ch, sample)) = best_in_radius {
-        return Some((ch, sample));
-    }
-
-    let in_time_bounds = store
-        .time_bounds()
-        .is_some_and(|(first, last)| click_plot_x >= first && click_plot_x <= last);
-    if in_time_bounds && let Some((_, ch, sample)) = best_overall {
-        return Some((ch, sample));
-    }
-
-    None
+    best_in_radius.map(|(_, ch, sample)| (ch, sample))
 }
 
 /// Snaps cursor timestamps `cursor_a_x` and `cursor_b_x` directly against the raw high-resolution
@@ -827,15 +821,15 @@ impl OscilloscopeLayoutProbe {
 /// Renders the 60 FPS real-time waveform plotter panel and returns any emitted
 /// [`OscilloscopeAction`]s.
 ///
-/// `highlighted_frame` accepts an optional `(frame_id, rel_time_s)` from the application
-/// controller (e.g. synced with the protocol frame inspector) to render a target vertical guide,
-/// channel dot marker, and top badge.
+/// `highlighted_frame` accepts an optional [`HighlightedFrame`] from the application controller
+/// (e.g. synced with the protocol frame inspector) to render a target vertical guide, channel dot
+/// marker, and top badge.
 pub fn render_oscilloscope_panel(
     ui: &mut egui::Ui,
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
-    highlighted_frame: Option<(u64, f64)>,
+    highlighted_frame: Option<HighlightedFrame>,
     palette: &ThemePalette,
 ) -> Vec<OscilloscopeAction> {
     render_oscilloscope_panel_inner(
@@ -855,7 +849,7 @@ fn render_oscilloscope_panel_inner(
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
-    highlighted_frame: Option<(u64, f64)>,
+    highlighted_frame: Option<HighlightedFrame>,
     palette: &ThemePalette,
     #[cfg(test)] mut probe: Option<&mut OscilloscopeLayoutProbe>,
 ) -> Vec<OscilloscopeAction> {
@@ -1099,7 +1093,8 @@ fn render_oscilloscope_panel_inner(
         #[cfg(not(test))]
         drop(telemetry_resp);
 
-        // Time-source badge (DeviceSample vs HostRx) with non-wrapping Extend mode
+        // Time-source badge (DeviceSample vs HostRx): pre-measured via `render_badge_pill` so
+        // `horizontal_wrapped` wraps it cleanly to the next row without right-edge overflow.
         let time_source = store.time_source();
         let (ts_text, ts_fg, ts_bg, ts_border, ts_hover) = match time_source {
             TimeSource::DeviceSample => (
@@ -1117,19 +1112,8 @@ fn render_oscilloscope_panel_inner(
                 "横轴按电脑串口收到字节的相对时间绘制；切换带设备时间戳的协议模板可自动切换为设备采样时间",
             ),
         };
-        let ts_badge_resp = egui::Frame::new()
-            .fill(ts_bg)
-            .stroke(Stroke::new(1.0, ts_border))
-            .corner_radius(control_radius)
-            .inner_margin(egui::Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(ts_text).small().color(ts_fg))
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                )
-            })
-            .response
-            .on_hover_text(ts_hover);
+        let ts_badge_resp =
+            render_badge_pill(ui, ts_text, ts_fg, ts_bg, ts_border, control_radius, ts_hover);
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("time_source", ts_badge_resp.rect);
@@ -1141,24 +1125,16 @@ fn render_oscilloscope_panel_inner(
         let missing_frames = store.total_missing_frames();
         if missing_frames > 0 {
             let gap_tooltip = format_gap_summary_tooltip(store);
-            let gap_badge_resp = egui::Frame::new()
-                .fill(palette.warning_surface_bg())
-                .stroke(Stroke::new(1.0, palette.tx_amber))
-                .corner_radius(control_radius)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("⚠ 丢 {missing_frames} 帧"))
-                                .small()
-                                .strong()
-                                .color(palette.tx_amber),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                })
-                .response
-                .on_hover_text(gap_tooltip);
+            let gap_text = format!("⚠ 丢 {missing_frames} 帧");
+            let gap_badge_resp = render_badge_pill(
+                ui,
+                &gap_text,
+                palette.tx_amber,
+                palette.warning_surface_bg(),
+                palette.tx_amber,
+                control_radius,
+                gap_tooltip,
+            );
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record("gap_badge", gap_badge_resp.rect);
@@ -1290,6 +1266,7 @@ fn render_oscilloscope_panel_inner(
         pointer_on_plot_layer,
     };
 
+    let was_dragging_cursor = state.dragging_cursor.is_some();
     if !state.cursors_enabled || !pointer_ctx.primary_down {
         state.dragging_cursor = None;
     }
@@ -1383,9 +1360,8 @@ fn render_oscilloscope_panel_inner(
     });
 
     // Resolve bidirectional highlighted-frame target (stack-allocated `[PlotPoint; 1]` dot)
-    let resolved_highlight = highlighted_frame.map(|(fid, hl_t)| {
-        resolve_highlight_target(state, store, channel_count, fid, hl_t, palette)
-    });
+    let resolved_highlight = highlighted_frame
+        .map(|hl| resolve_highlight_target(state, store, channel_count, hl, palette));
 
     // 7. Render egui_plot::Plot with full bounds takeover and cursor drag interception
     let allow_y_nav = !state.normalized_overlay;
@@ -1561,12 +1537,10 @@ fn render_oscilloscope_panel_inner(
             ui.ctx().request_repaint();
         } else if state.sync_after_user_interaction(target_bounds, *plot_resp.transform.bounds()) {
             ui.ctx().request_repaint();
-        } else if hovered_cursor.is_none()
-            && plot_resp.response.clicked()
-            && let Some(click_pos) = plot_resp
-                .response
-                .interact_pointer_pos()
-                .or(pointer_ctx.pointer_pos)
+        } else if !was_dragging_cursor
+            && hovered_cursor.is_none()
+            && plot_resp.response.clicked_by(egui::PointerButton::Primary)
+            && let Some(click_pos) = plot_resp.response.interact_pointer_pos()
             && let Some((ch, snapped)) = pick_clicked_sample_2d(
                 store,
                 &state.visible_channels,
@@ -1632,7 +1606,7 @@ fn render_oscilloscope_panel_inner(
                 .x;
             let tag_label = match hl.seq {
                 Some(seq) => format!("🎯 帧 #{seq}"),
-                None => format!("🎯 帧 #{}", hl.frame_id),
+                None => format!("🎯 F#{}", hl.frame_id),
             };
             if let Some(rect) = paint_canvas_badge(
                 &painter,
@@ -1680,6 +1654,37 @@ fn render_oscilloscope_panel_inner(
     actions
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_badge_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    corner_radius: CornerRadius,
+    hover_text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font_id, fg);
+    let desired_size = Vec2::new(galley.size().x + 12.0, (galley.size().y + 4.0).max(20.0));
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            corner_radius,
+            bg,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    response.on_hover_text(hover_text)
+}
+
 struct ResolvedHighlight {
     frame_id: u64,
     seq: Option<u64>,
@@ -1691,12 +1696,11 @@ fn resolve_highlight_target(
     state: &OscilloscopeState,
     store: &WaveformStore,
     channel_count: usize,
-    frame_id: u64,
-    fallback_time_s: f64,
+    hl: HighlightedFrame,
     palette: &ThemePalette,
 ) -> ResolvedHighlight {
     if let Some((ch, sample)) = state.selected_sample
-        && sample.frame_id == Some(frame_id)
+        && sample.frame_id == Some(hl.frame_id)
         && ch < channel_count
         && state.visible_channels.get(ch).copied().unwrap_or(false)
     {
@@ -1704,8 +1708,8 @@ fn resolve_highlight_target(
         let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
         let dy = cursor_snap_display_y(sample.value, norm_range);
         return ResolvedHighlight {
-            frame_id,
-            seq: sample.seq,
+            frame_id: hl.frame_id,
+            seq: sample.seq.or(hl.seq),
             time_s: sample.time_s,
             marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
         };
@@ -1724,24 +1728,24 @@ fn resolve_highlight_target(
     };
 
     if let Some(ch) = preferred_ch
-        && let Some(sample) = store.snap_nearest_with_meta(ch, fallback_time_s)
-        && sample.frame_id == Some(frame_id)
+        && let Some(sample) = store.snap_nearest_with_meta(ch, hl.time_s)
+        && sample.frame_id == Some(hl.frame_id)
     {
         let color = palette.channel_colors[ch % palette.channel_colors.len()];
         let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
         let dy = cursor_snap_display_y(sample.value, norm_range);
         return ResolvedHighlight {
-            frame_id,
-            seq: sample.seq,
+            frame_id: hl.frame_id,
+            seq: sample.seq.or(hl.seq),
             time_s: sample.time_s,
             marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
         };
     }
 
     ResolvedHighlight {
-        frame_id,
-        seq: None,
-        time_s: fallback_time_s,
+        frame_id: hl.frame_id,
+        seq: hl.seq,
+        time_s: hl.time_s,
         marker: None,
     }
 }
@@ -3527,6 +3531,11 @@ mod tests {
             state.cursor_b_time = 0.3;
 
             let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 560.0));
+            let hl_14 = HighlightedFrame {
+                frame_id: 14,
+                seq: Some(14),
+                time_s: 0.3,
+            };
             let out = run_headless_frame(
                 &ctx,
                 egui::RawInput {
@@ -3540,7 +3549,7 @@ mod tests {
                             &mut state,
                             &store,
                             ProtocolKind::CustomTemplate,
-                            Some((14, 0.3)),
+                            Some(hl_14),
                             &palette,
                         );
                     });
@@ -3573,13 +3582,44 @@ mod tests {
                 "{mode:?}: expected cursor B seq annotation (#14), got {texts:?}"
             );
 
+            // Non-seq frame highlight (e.g. protocol without sequence field) must display `🎯 F#<id>`
+            let hl_no_seq = HighlightedFrame {
+                frame_id: 99,
+                seq: None,
+                time_s: 0.45,
+            };
+            let out_no_seq = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            Some(hl_no_seq),
+                            &palette,
+                        );
+                    });
+                },
+            );
+            let no_seq_texts = collect_text_shapes(&out_no_seq.shapes);
+            assert!(
+                no_seq_texts.iter().any(|(_, s)| s == "🎯 F#99"),
+                "{mode:?}: frame without seq must render '🎯 F#99', got {no_seq_texts:?}"
+            );
+
             // Responsive control strip with BOTH time-source and gap badges must stay zero-overlap
-            // and inside fixed screen_rect across all narrow..wide splits
+            // and strictly inside fixed screen_rect across narrow (430px) to wide (1280px) widths
             for (label, pane_width) in [
-                ("split_900_right", 450.0_f32),
-                ("split_1280_right", 640.0_f32),
-                ("split_1600_right", 820.0_f32),
-                ("split_1920_right", 1000.0_f32),
+                ("narrow_430", 430.0_f32),
+                ("split_580", 580.0_f32),
+                ("mid_900", 900.0_f32),
+                ("wide_1280", 1280.0_f32),
             ] {
                 let mut probe = OscilloscopeLayoutProbe::default();
                 let split_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pane_width, 520.0));
@@ -3602,7 +3642,7 @@ mod tests {
                                     &mut state,
                                     &store,
                                     ProtocolKind::CustomTemplate,
-                                    Some((14, 0.3)),
+                                    Some(hl_14),
                                     &palette,
                                     Some(&mut probe),
                                 );
@@ -3687,6 +3727,289 @@ mod tests {
         assert!(
             gap_tag_count <= MAX_VISIBLE_GAP_TAGS,
             "visible gap tags must be capped at {MAX_VISIBLE_GAP_TAGS}, got {gap_tag_count}"
+        );
+    }
+
+    #[test]
+    fn test_blank_click_double_click_cursor_release_and_canvas_drag_never_emit_select_frame() {
+        let mut store = WaveformStore::new(128);
+        // Flat curve at y = 20.0 across t = 0.0..=1.0s (frame_id = 1..=11)
+        for i in 0..=10u64 {
+            store.push_sample_with_meta(
+                i * 100_000_000,
+                &[20.0],
+                TimeSource::HostRx,
+                Some(i + 1),
+                Some(256),
+                Some(i + 1),
+            );
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let mut state = OscilloscopeState::new();
+        state.follow_latest = false;
+        state.y_auto_fit = false;
+        state.x_bounds = (0.0, 1.0);
+        state.y_bounds = (0.0, 100.0);
+        state.set_cursors_enabled(true);
+        state.cursor_a_time = 0.3;
+        state.cursor_b_time = 0.8;
+
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 560.0));
+        let mut plot_id = None;
+
+        // Warm up 2 frames so PlotMemory settles
+        for idx in 0..2 {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(idx as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        plot_id = Some(ui.make_persistent_id("baudcraft_oscilloscope_plot"));
+                        let _ = render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        );
+                    });
+                },
+            );
+        }
+
+        let tf = PlotMemory::load(&ctx, plot_id.expect("plot id"))
+            .expect("PlotMemory")
+            .transform();
+
+        // 1. Single click in blank canvas space at (t=0.5, y=85.0) — strictly inside time_bounds,
+        //    but >> 36px away from the y=20.0 trace -> MUST emit 0 SelectFrame actions.
+        let blank_pos = tf.position_from_point(&PlotPoint::new(0.5, 85.0));
+        let curve_pos_at_05 = tf.position_from_point(&PlotPoint::new(0.5, 20.0));
+        assert!(
+            blank_pos.distance(curve_pos_at_05) > CLICK_PICK_RADIUS_PX * 2.0,
+            "test setup must place blank click well outside 36px pick radius"
+        );
+        let mut actions = Vec::new();
+        for (i, pressed) in [(0, true), (1, false)] {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.10 + i as f64 * 0.02),
+                    events: vec![
+                        egui::Event::PointerMoved(blank_pos),
+                        egui::Event::PointerButton {
+                            pos: blank_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        actions.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            actions.is_empty(),
+            "single click in blank canvas area (>36px from curve) must emit 0 SelectFrame, got {actions:?}"
+        );
+
+        // 2. Click-and-release directly on Cursor A RIGHT AT the curve intersection (t=0.3, y=20.0)
+        //    -> `was_dragging_cursor` guard MUST prevent SelectFrame leak-through on release!
+        let cursor_a_on_curve = tf.position_from_point(&PlotPoint::new(0.3, 20.0));
+        let mut cursor_actions = Vec::new();
+        for (i, pressed) in [(0, true), (1, false)] {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.30 + i as f64 * 0.02),
+                    events: vec![
+                        egui::Event::PointerMoved(cursor_a_on_curve),
+                        egui::Event::PointerButton {
+                            pos: cursor_a_on_curve,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        cursor_actions.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            cursor_actions.is_empty(),
+            "cursor click/release over curve intersection must never leak SelectFrame, got {cursor_actions:?}"
+        );
+
+        // 3. Canvas pan starting on the curve at (t=0.5, y=20.0) and dragging 60px right -> 0 SelectFrame
+        let drag_end = curve_pos_at_05 + Vec2::new(60.0, 0.0);
+        let mut drag_actions = Vec::new();
+        for (step, evs) in [
+            (
+                0,
+                vec![
+                    egui::Event::PointerMoved(curve_pos_at_05),
+                    egui::Event::PointerButton {
+                        pos: curve_pos_at_05,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            (1, vec![egui::Event::PointerMoved(drag_end)]),
+            (
+                2,
+                vec![egui::Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.50 + step as f64 * 0.02),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        drag_actions.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            drag_actions.is_empty(),
+            "canvas pan drag starting on curve must emit 0 SelectFrame, got {drag_actions:?}"
+        );
+
+        // 4. Right-click directly on curve -> 0 SelectFrame (primary button only)
+        let mut rclick_actions = Vec::new();
+        for (i, pressed) in [(0, true), (1, false)] {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.70 + i as f64 * 0.02),
+                    events: vec![
+                        egui::Event::PointerMoved(curve_pos_at_05),
+                        egui::Event::PointerButton {
+                            pos: curve_pos_at_05,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        rclick_actions.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            rclick_actions.is_empty(),
+            "secondary right-click on curve must emit 0 SelectFrame, got {rclick_actions:?}"
+        );
+
+        // 5. Double-click blank canvas to reset view -> restores follow_latest & y_auto_fit AND emits 0 SelectFrame
+        let mut dbl_actions = Vec::new();
+        for (i, pressed) in [(0, true), (1, false), (2, true), (3, false)] {
+            let _ = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(1.00 + i as f64 * 0.03),
+                    events: vec![
+                        egui::Event::PointerMoved(blank_pos),
+                        egui::Event::PointerButton {
+                            pos: blank_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        dbl_actions.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            None,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+        }
+        assert!(
+            state.follow_latest,
+            "double-click blank area must reset follow_latest"
+        );
+        assert!(
+            state.y_auto_fit,
+            "double-click blank area must reset y_auto_fit"
+        );
+        assert!(
+            dbl_actions.is_empty(),
+            "double-click blank area reset must emit 0 SelectFrame, got {dbl_actions:?}"
         );
     }
 }
