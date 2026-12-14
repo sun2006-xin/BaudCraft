@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use baudcraft_core::{
-    DecodedEvent, PortInfo, ProtocolKind, SerialConfig, TerminalBuffer, TransportError,
-    TransportState, WaveformStore,
+    DecodedEvent, DecodedFrameRecord, FrameHistoryStore, PortInfo, ProtocolKind, SerialConfig,
+    TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
 };
 use baudcraft_protocols::create_codec;
 use baudcraft_transports::{
@@ -52,7 +52,7 @@ impl PanelTab {
         match self {
             Self::Terminal => "收发终端",
             Self::SendControl => "发送控制",
-            Self::Oscilloscope => "实时示波器",
+            Self::Oscilloscope => "波形显示器",
         }
     }
 
@@ -84,7 +84,7 @@ impl WorkspacePreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::SerialOnly => "纯串口",
-            Self::Oscilloscope => "示波器",
+            Self::Oscilloscope => "波形显示",
             Self::Workbench => "全能分栏",
         }
     }
@@ -153,6 +153,8 @@ pub struct BaudCraftApp {
     next_open_attempt_id: u64,
     terminal_buffer: TerminalBuffer,
     waveform_store: WaveformStore,
+    frame_history: FrameHistoryStore,
+    selected_frame_id: Option<u64>,
     toolbar_state: ToolbarState,
     terminal_state: TerminalPanelState,
     send_state: SendPanelState,
@@ -203,6 +205,8 @@ impl BaudCraftApp {
             next_open_attempt_id: 1,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
+            frame_history: FrameHistoryStore::default(),
+            selected_frame_id: None,
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
@@ -485,6 +489,7 @@ impl BaudCraftApp {
                             &mut self.waveform_origin_ns,
                             &mut self.last_waveform_protocol,
                             &mut self.waveform_store,
+                            &mut self.frame_history,
                             &mut self.oscilloscope_state,
                             &mut self.status_state,
                         );
@@ -522,6 +527,7 @@ impl BaudCraftApp {
                         &mut self.waveform_origin_ns,
                         &mut self.last_waveform_protocol,
                         &mut self.waveform_store,
+                        &mut self.frame_history,
                         &mut self.oscilloscope_state,
                         &mut self.status_state,
                     );
@@ -692,9 +698,29 @@ impl BaudCraftApp {
 
     fn clear_waveform(&mut self) {
         self.waveform_store.clear();
+        self.frame_history.clear();
+        self.selected_frame_id = None;
         self.waveform_origin_ns = None;
         self.last_waveform_protocol = None;
         self.oscilloscope_state.on_waveform_cleared();
+    }
+
+    fn highlighted_frame(&self) -> Option<(u64, f64)> {
+        let fid = self.selected_frame_id?;
+        if let Some(rec) = self.frame_history.find_by_frame_id(fid) {
+            let ts_ns = match rec.time_source {
+                TimeSource::DeviceSample => rec.device_ts_ns.unwrap_or(rec.host_rx_ns),
+                TimeSource::HostRx => rec.host_rx_ns,
+            };
+            let origin_ns = self.waveform_origin_ns.unwrap_or(ts_ns);
+            #[allow(clippy::cast_precision_loss)]
+            let rel_s = ts_ns.saturating_sub(origin_ns) as f64 / 1_000_000_000.0;
+            return Some((fid, rel_s));
+        }
+        self.oscilloscope_state
+            .selected_sample
+            .filter(|(_, sample)| sample.frame_id == Some(fid))
+            .map(|(_, sample)| (fid, sample.time_s))
     }
 
     fn apply_protocol_selection(&mut self, kind: ProtocolKind) {
@@ -747,7 +773,7 @@ impl BaudCraftApp {
             match action {
                 OscilloscopeAction::ClearWaveform => {
                     self.clear_waveform();
-                    self.status_state.notice = Some(StatusNotice::info("已清空示波器波形缓冲"));
+                    self.status_state.notice = Some(StatusNotice::info("已清空波形显示器缓冲"));
                 }
                 OscilloscopeAction::ExportCsv(path) => {
                     match export_waveform_csv(
@@ -768,6 +794,16 @@ impl BaudCraftApp {
                             )));
                         }
                     }
+                }
+                OscilloscopeAction::SelectFrame(fid) => {
+                    self.selected_frame_id = Some(fid);
+                    let detail = self
+                        .frame_history
+                        .find_by_frame_id(fid)
+                        .map(DecodedFrameRecord::summary)
+                        .unwrap_or_else(|| format!("F#{fid}"));
+                    self.status_state.notice =
+                        Some(StatusNotice::info(format!("已定位帧 {detail}")));
                 }
             }
         }
@@ -985,11 +1021,13 @@ impl BaudCraftApp {
                             ));
                         }
                         PanelTab::Oscilloscope => {
+                            let highlighted = self.highlighted_frame();
                             oscilloscope_actions.extend(render_oscilloscope_panel(
                                 ui,
                                 &mut self.oscilloscope_state,
                                 &self.waveform_store,
                                 self.protocol_kind,
+                                highlighted,
                                 palette,
                             ));
                         }
@@ -1124,6 +1162,7 @@ impl eframe::App for BaudCraftApp {
         let mut oscilloscope_actions = Vec::new();
         let mut detach_requests = Vec::new();
 
+        let highlighted_frame = self.highlighted_frame();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())
@@ -1139,6 +1178,7 @@ impl eframe::App for BaudCraftApp {
                     send_state: &mut self.send_state,
                     oscilloscope_state: &mut self.oscilloscope_state,
                     protocol_kind: self.protocol_kind,
+                    highlighted_frame,
                     transport_state: &self.transport_state,
                     available_port_count: self.toolbar_state.ports.len(),
                     is_periodic_running: self.cached_periodic_running,
@@ -1181,6 +1221,7 @@ struct WorkbenchTabViewer<'a> {
     send_state: &'a mut SendPanelState,
     oscilloscope_state: &'a mut OscilloscopeState,
     protocol_kind: ProtocolKind,
+    highlighted_frame: Option<(u64, f64)>,
     transport_state: &'a TransportState,
     available_port_count: usize,
     is_periodic_running: bool,
@@ -1246,6 +1287,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.oscilloscope_state,
                     self.waveform_store,
                     self.protocol_kind,
+                    self.highlighted_frame,
                     self.palette,
                 ));
             }
@@ -1307,12 +1349,14 @@ fn build_detached_viewport_builder(
     builder
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_decoded_event(
     event: DecodedEvent,
     active_protocol: ProtocolKind,
     waveform_origin_ns: &mut Option<u64>,
     last_waveform_protocol: &mut Option<ProtocolKind>,
     waveform_store: &mut WaveformStore,
+    frame_history: &mut FrameHistoryStore,
     oscilloscope_state: &mut OscilloscopeState,
     status_state: &mut StatusBarState,
 ) {
@@ -1340,7 +1384,10 @@ fn apply_decoded_event(
         }
         DecodedEvent::StructuredFrame(frame) => {
             if frame.checksum_ok != Some(false) && !frame.plot_values.is_empty() {
-                let ts_ns = frame.effective_timestamp_ns();
+                let ts_ns = match frame.time_source {
+                    TimeSource::DeviceSample => frame.device_ts_ns.unwrap_or(frame.host_rx_ns),
+                    TimeSource::HostRx => frame.host_rx_ns,
+                };
                 let origin_ns = *waveform_origin_ns.get_or_insert(ts_ns);
                 let rel_ts_ns = ts_ns.saturating_sub(origin_ns);
                 waveform_store.push_sample_with_meta(
@@ -1352,10 +1399,14 @@ fn apply_decoded_event(
                     Some(frame.frame_id),
                 );
                 oscilloscope_state.ensure_channels(waveform_store.channel_count());
+                if !frame.plot_channel_names.is_empty() {
+                    oscilloscope_state.set_channel_names(&frame.plot_channel_names);
+                }
                 if active_protocol != ProtocolKind::Raw {
                     *last_waveform_protocol = Some(active_protocol);
                 }
             }
+            frame_history.push(*frame);
         }
     }
 }
@@ -1409,6 +1460,8 @@ mod tests {
             next_open_attempt_id: 1,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
+            frame_history: FrameHistoryStore::default(),
+            selected_frame_id: None,
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
@@ -1963,6 +2016,7 @@ mod tests {
                 &mut app.waveform_origin_ns,
                 &mut app.last_waveform_protocol,
                 &mut app.waveform_store,
+                &mut app.frame_history,
                 &mut app.oscilloscope_state,
                 &mut app.status_state,
             );
@@ -1996,6 +2050,7 @@ mod tests {
             &mut app.waveform_origin_ns,
             &mut app.last_waveform_protocol,
             &mut app.waveform_store,
+            &mut app.frame_history,
             &mut app.oscilloscope_state,
             &mut app.status_state,
         );
@@ -2206,6 +2261,7 @@ mod tests {
                         .show(ui, |ui| {
                             let dock_style =
                                 theme::dock_style_for_mode(ui.style().as_ref(), app.theme_mode);
+                            let highlighted_frame = app.highlighted_frame();
                             let mut viewer = WorkbenchTabViewer {
                                 terminal_buffer: &mut app.terminal_buffer,
                                 waveform_store: &app.waveform_store,
@@ -2213,6 +2269,7 @@ mod tests {
                                 send_state: &mut app.send_state,
                                 oscilloscope_state: &mut app.oscilloscope_state,
                                 protocol_kind: app.protocol_kind,
+                                highlighted_frame,
                                 transport_state: &app.transport_state,
                                 available_port_count: app.toolbar_state.ports.len(),
                                 is_periodic_running: app.cached_periodic_running,
@@ -2252,5 +2309,243 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_terminology_renamed_to_waveform_plotter() {
+        assert_eq!(PanelTab::Oscilloscope.title(), "波形显示器");
+        assert_eq!(WorkspacePreset::Oscilloscope.label(), "波形显示");
+    }
+
+    #[test]
+    fn test_autolink_v22_grainsilo_38_frames_end_to_end_gap_crc_and_click_traceback() {
+        use baudcraft_core::{ProtocolCodec, build_grainsilo_demo_records};
+        use baudcraft_protocols::TemplateCodec;
+
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::CustomTemplate;
+
+        let mut codec = TemplateCodec::autolink_v22_grainsilo();
+        let demo = build_grainsilo_demo_records();
+        assert_eq!(demo.len(), 38);
+
+        let base_ts_ns: u64 = 1_700_000_000_000_000_000;
+        let mut events = Vec::new();
+        for rec in &demo {
+            events.clear();
+            codec.decode(&rec.data, base_ts_ns + rec.offset_ns, &mut events);
+            for ev in events.drain(..) {
+                apply_decoded_event(
+                    ev,
+                    app.protocol_kind,
+                    &mut app.waveform_origin_ns,
+                    &mut app.last_waveform_protocol,
+                    &mut app.waveform_store,
+                    &mut app.frame_history,
+                    &mut app.oscilloscope_state,
+                    &mut app.status_state,
+                );
+            }
+        }
+
+        // All 38 frames recorded in frame_history (including #24 bad CRC and #39 READ_INFO)
+        assert_eq!(app.frame_history.len(), 38);
+        assert_eq!(app.frame_history.checksum_error_count(), 1);
+        let bad_crc_frame = app
+            .frame_history
+            .iter()
+            .find(|f| f.seq == Some(24))
+            .expect("frame #24 with bad CRC must be retained in frame_history");
+        assert_eq!(bad_crc_frame.checksum_ok, Some(false));
+        assert!(bad_crc_frame.plot_values.is_empty());
+
+        // Channel names updated from template
+        assert_eq!(
+            app.oscilloscope_state.channel_names,
+            vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
+        );
+
+        // WaveformStore recorded #12 -> #14 wire-loss gap AND #23 -> #25 CRC-excluded gap
+        // (#24 had bad CRC and was excluded from waveform_store, so 36 valid samples + 2 sentinels).
+        let gaps: Vec<(u64, u64, u64)> = app
+            .waveform_store
+            .gaps()
+            .iter()
+            .map(|g| (g.prev_seq, g.next_seq, g.missing_count))
+            .collect();
+        assert!(
+            gaps.contains(&(12, 14, 1)),
+            "expected #12 -> #14 frame-loss gap, got {gaps:?}"
+        );
+        assert!(
+            gaps.contains(&(23, 25, 1)),
+            "expected #23 -> #25 gap across CRC-rejected #24, got {gaps:?}"
+        );
+        assert_eq!(app.waveform_store.total_missing_frames(), 2);
+        assert_eq!(app.waveform_store.len(), 38); // 36 plotted samples + 2 gap sentinels
+
+        // Verify #24 is NOT plotted into waveform_store
+        let frame23 = app
+            .frame_history
+            .iter()
+            .find(|f| f.seq == Some(23))
+            .expect("frame #23");
+        let frame23_id = frame23.frame_id;
+        let frame23_rel_t = (frame23.host_rx_ns - app.waveform_origin_ns.unwrap()) as f64 / 1e9;
+        let snapped_rh = app
+            .waveform_store
+            .snap_nearest_with_meta(1, frame23_rel_t)
+            .expect("snap #23 RH");
+        assert_eq!(snapped_rh.frame_id, Some(frame23_id));
+        assert!((snapped_rh.value - 99.0).abs() < 1e-9);
+
+        // Render waveform panel headlessly and click directly on the #23 99.00%RH spike on channel 1
+        // (even though primary_channel is channel 0 = 24.60°C!)
+        app.oscilloscope_state.primary_channel = 0;
+        app.oscilloscope_state.follow_latest = false;
+        app.oscilloscope_state.y_auto_fit = false;
+        app.oscilloscope_state.x_bounds = (0.0, 6.0);
+        app.oscilloscope_state.y_bounds = (0.0, 110.0);
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(960.0, 560.0));
+        let mut plot_id = None;
+
+        // Warm-up 2 frames so PlotMemory settles
+        for i in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        plot_id = Some(ui.make_persistent_id("baudcraft_oscilloscope_plot"));
+                        let highlighted = app.highlighted_frame();
+                        let _ = render_oscilloscope_panel(
+                            ui,
+                            &mut app.oscilloscope_state,
+                            &app.waveform_store,
+                            app.protocol_kind,
+                            highlighted,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        let tf = egui_plot::PlotMemory::load(&ctx, plot_id.expect("plot id"))
+            .expect("PlotMemory")
+            .transform();
+        let spike_screen_pos =
+            tf.position_from_point(&egui_plot::PlotPoint::new(frame23_rel_t, 99.0));
+
+        // Press then release primary mouse button at spike_screen_pos (clean single click)
+        let mut emitted = Vec::new();
+        for (idx, pressed) in [(0, true), (1, false)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.10 + idx as f64 * 0.02),
+                    events: vec![
+                        egui::Event::PointerMoved(spike_screen_pos),
+                        egui::Event::PointerButton {
+                            pos: spike_screen_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let highlighted = app.highlighted_frame();
+                        emitted.extend(render_oscilloscope_panel(
+                            ui,
+                            &mut app.oscilloscope_state,
+                            &app.waveform_store,
+                            app.protocol_kind,
+                            highlighted,
+                            &palette,
+                        ));
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(
+            emitted,
+            vec![OscilloscopeAction::SelectFrame(frame23_id)],
+            "clicking #23 99%RH spike must emit SelectFrame({frame23_id})"
+        );
+        assert_eq!(
+            app.oscilloscope_state.selected_sample.map(|(ch, _)| ch),
+            Some(1),
+            "2D click pick must select channel 1 (RH) even when primary_channel == 0"
+        );
+
+        // Feed SelectFrame back into BaudCraftApp controller
+        app.handle_oscilloscope_actions(emitted);
+        assert_eq!(app.selected_frame_id, Some(frame23_id));
+        let (hl_fid, hl_t) = app
+            .highlighted_frame()
+            .expect("highlighted_frame must resolve selected frame");
+        assert_eq!(hl_fid, frame23_id);
+        assert!((hl_t - frame23_rel_t).abs() < 1e-9);
+
+        let notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("status notice must summarize located frame");
+        assert!(
+            notice.message.contains("#23") && notice.message.contains("99.00%RH"),
+            "unexpected status notice: {}",
+            notice.message
+        );
+
+        // Verify source frame lookup retrieves exact 99.00%RH + SENSOR_ERR fields
+        let source = app
+            .frame_history
+            .find_by_frame_id(frame23_id)
+            .expect("source frame in frame_history");
+        assert_eq!(source.seq, Some(23));
+        assert!(
+            source
+                .fields
+                .iter()
+                .any(|f| f.name.contains("粮湿") && f.value_display == "99.00"),
+            "expected 99.00%RH field in source frame: {:?}",
+            source.fields
+        );
+        assert!(
+            source
+                .fields
+                .iter()
+                .any(|f| f.name.contains("状态") && f.value_display.contains("SENSOR_ERR")),
+            "expected SENSOR_ERR status in source frame: {:?}",
+            source.fields
+        );
+
+        // Clear waveform resets frame_history, selected_frame_id, and template channel names
+        app.clear_waveform();
+        assert!(app.waveform_store.is_empty());
+        assert!(app.frame_history.is_empty());
+        assert_eq!(app.selected_frame_id, None);
+        assert_eq!(app.highlighted_frame(), None);
+        assert_eq!(
+            app.oscilloscope_state.channel_names,
+            vec!["CH1".to_string(), "CH2".to_string()]
+        );
     }
 }

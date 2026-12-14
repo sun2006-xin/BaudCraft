@@ -1,11 +1,15 @@
-//! 60 FPS real-time oscilloscope panel backed by `egui_plot`, Min-Max peak-preserving
-//! downsampling, normalized multi-channel overlay, dual A/B measurement cursors, and CSV export.
+//! 60 FPS real-time waveform plotter panel backed by `egui_plot`, Min-Max peak-preserving
+//! downsampling, normalized multi-channel overlay, dual A/B measurement cursors, time-source &
+//! frame-gap annotations, click-to-frame traceback, and CSV export.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use baudcraft_core::{CursorMeasurement, MAX_WAVEFORM_CHANNELS, ProtocolKind, WaveformStore};
+use baudcraft_core::{
+    CursorMeasurement, FrameGap, MAX_WAVEFORM_CHANNELS, ProtocolKind, SnappedPoint, SnappedSample,
+    TimeSource, WaveformStore,
+};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Vec2, pos2,
 };
@@ -18,6 +22,14 @@ use crate::theme::{self, ThemePalette};
 
 /// Screen-space horizontal hit radius (in logical pixels) around cursor A / B vertical lines.
 pub const CURSOR_HIT_RADIUS_PX: f32 = 8.0;
+
+/// Screen-space 2D hit radius (in logical pixels) used when picking the closest plotted sample
+/// on a single canvas click.
+pub const CLICK_PICK_RADIUS_PX: f32 = 36.0;
+
+/// Maximum number of per-gap corner badges painted along the top edge of the plot canvas to
+/// prevent visual clutter when many frame drops occur within a single viewport.
+pub const MAX_VISIBLE_GAP_TAGS: usize = 8;
 
 /// Fixed Y-axis bounds used when normalized overlay (`[0.0, 1.0]`) is active.
 pub const NORMALIZED_Y_BOUNDS: (f64, f64) = (-0.08, 1.08);
@@ -72,15 +84,16 @@ impl TimeWindow {
     }
 }
 
-/// Controller actions emitted by the oscilloscope panel.
+/// Controller actions emitted by the waveform plotter panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscilloscopeAction {
     ClearWaveform,
     ExportCsv(PathBuf),
+    SelectFrame(u64),
 }
 
 /// Persistent UI state and pre-allocated per-channel downsampling scratch buffers for the
-/// real-time oscilloscope panel.
+/// real-time waveform plotter panel.
 #[derive(Debug, Clone)]
 pub struct OscilloscopeState {
     pub follow_latest: bool,
@@ -102,6 +115,12 @@ pub struct OscilloscopeState {
     pub y_bounds: (f64, f64),
     pub visible_channels: Vec<bool>,
     pub channel_names: Vec<String>,
+    /// Last plotted sample clicked by the user (`(channel_index, sample)`), retained so the
+    /// target dot stays pinned on the exact clicked trace even across multi-channel views.
+    pub selected_sample: Option<(usize, SnappedSample)>,
+    /// Per-channel normalization ranges cached during the current frame for zero-allocation 2D
+    /// click picking and target dot alignment.
+    channel_norm_ranges: Vec<Option<(f64, f64)>>,
     /// Reusable per-channel scratch buffers passed to [`WaveformStore::downsample_minmax`].
     downsample_scratch: Vec<Vec<[f64; 2]>>,
     /// Reusable per-channel `PlotPoint` scratch buffers borrowed directly by `egui_plot::Line`.
@@ -133,6 +152,8 @@ impl OscilloscopeState {
             y_bounds: DEFAULT_FALLBACK_Y_BOUNDS,
             visible_channels: Vec::new(),
             channel_names: Vec::new(),
+            selected_sample: None,
+            channel_norm_ranges: Vec::new(),
             downsample_scratch: Vec::new(),
             plot_points_scratch: Vec::new(),
         }
@@ -146,6 +167,7 @@ impl OscilloscopeState {
             let idx = self.visible_channels.len();
             self.visible_channels.push(true);
             self.channel_names.push(format!("CH{}", idx + 1));
+            self.channel_norm_ranges.push(None);
             self.downsample_scratch.push(Vec::new());
             self.plot_points_scratch.push(Vec::new());
         }
@@ -154,11 +176,24 @@ impl OscilloscopeState {
         }
     }
 
+    /// Updates human-readable channel labels (e.g. from a decoded protocol template) while
+    /// preserving default `"CHn"` fallback names for any empty entries.
+    pub fn set_channel_names(&mut self, names: &[String]) {
+        let target = names.len().min(MAX_WAVEFORM_CHANNELS);
+        self.ensure_channels(target);
+        for (idx, name) in names.iter().take(target).enumerate() {
+            if !name.is_empty() && self.channel_names[idx] != *name {
+                self.channel_names[idx].clone_from(name);
+            }
+        }
+    }
+
     /// Resets transient per-capture state after the backing [`WaveformStore`] is cleared while
     /// keeping user preferences (time window, normalization, cursor enablement).
     pub fn on_waveform_cleared(&mut self) {
         self.dragging_cursor = None;
         self.primary_channel = 0;
+        self.selected_sample = None;
         self.follow_latest = true;
         self.y_auto_fit = true;
         self.x_bounds = (
@@ -168,6 +203,13 @@ impl OscilloscopeState {
                 .unwrap_or(DEFAULT_FALLBACK_X_SPAN),
         );
         self.y_bounds = DEFAULT_FALLBACK_Y_BOUNDS;
+        for (idx, name) in self.channel_names.iter_mut().enumerate() {
+            let default_name = format!("CH{}", idx + 1);
+            if *name != default_name {
+                *name = default_name;
+            }
+        }
+        self.channel_norm_ranges.fill(None);
         for buf in &mut self.downsample_scratch {
             buf.clear();
         }
@@ -374,7 +416,11 @@ impl OscilloscopeState {
             // Channel was never registered via `ensure_channels` (or exceeds the cap): nothing to draw.
             return (&[], None);
         }
-        let required_cap = pixel_width.saturating_mul(2).saturating_add(2);
+        let required_cap = if store.gaps().is_empty() {
+            pixel_width.saturating_mul(2).saturating_add(2)
+        } else {
+            pixel_width.saturating_mul(6).saturating_add(2)
+        };
         let raw_buf = &mut self.downsample_scratch[ch];
         if raw_buf.capacity() < required_cap {
             raw_buf.reserve(required_cap - raw_buf.len());
@@ -382,8 +428,9 @@ impl OscilloscopeState {
         store.downsample_minmax(ch, x_min, x_max, pixel_width, raw_buf);
 
         let plot_buf = &mut self.plot_points_scratch[ch];
-        if plot_buf.capacity() < required_cap {
-            plot_buf.reserve(required_cap - plot_buf.len());
+        let needed_plot_cap = raw_buf.len().max(required_cap);
+        if plot_buf.capacity() < needed_plot_cap {
+            plot_buf.reserve(needed_plot_cap - plot_buf.len());
         }
         plot_buf.clear();
 
@@ -391,7 +438,14 @@ impl OscilloscopeState {
             let range = normalized_range_from_points(raw_buf, x_min, x_max);
             let (min_v, max_v) = range.unwrap_or((0.0, 0.0));
             for &[t, v] in raw_buf.iter() {
-                plot_buf.push(PlotPoint::new(t, normalize_value(v, min_v, max_v)));
+                // Strictly preserve protocol frame-loss NaN break sentinels so normalized overlay
+                // never fabricates a false straight bridge across missing frames.
+                let y = if v.is_nan() {
+                    f64::NAN
+                } else {
+                    normalize_value(v, min_v, max_v)
+                };
+                plot_buf.push(PlotPoint::new(t, y));
             }
             range
         } else {
@@ -551,8 +605,108 @@ pub fn detect_cursor_hit(
     }
 }
 
+/// Picks the best `(channel_index, SnappedSample)` near a canvas click in 2D screen space.
+///
+/// For every visible channel, snaps to the nearest finite raw sample at `click_plot_x` via
+/// [`WaveformStore::snap_nearest_with_meta`], projects `(sample.time_s, display_y)` into screen
+/// pixels using `transform` (honoring `norm_ranges` when normalized overlay is active), and selects
+/// the candidate with the smallest 2D Euclidean distance to `click_screen_pos`.
+///
+/// - Prefers the closest visible candidate within `max_radius_px` (`CLICK_PICK_RADIUS_PX`).
+/// - If no channel falls within `max_radius_px`, falls back to the closest visible channel only
+///   when `click_plot_x` lies within the buffered time bounds `[first_t, last_t]`.
+#[must_use]
+pub fn pick_clicked_sample_2d(
+    store: &WaveformStore,
+    visible_channels: &[bool],
+    norm_ranges: &[Option<(f64, f64)>],
+    transform: &PlotTransform,
+    click_screen_pos: Pos2,
+    max_radius_px: f32,
+) -> Option<(usize, SnappedSample)> {
+    if !click_screen_pos.x.is_finite()
+        || !click_screen_pos.y.is_finite()
+        || !max_radius_px.is_finite()
+        || max_radius_px < 0.0
+    {
+        return None;
+    }
+    if !transform.frame().contains(click_screen_pos) {
+        return None;
+    }
+
+    let click_plot_x = transform.value_from_position(click_screen_pos).x;
+    if !click_plot_x.is_finite() {
+        return None;
+    }
+
+    let mut best_in_radius: Option<(f32, usize, SnappedSample)> = None;
+    let mut best_overall: Option<(f32, usize, SnappedSample)> = None;
+
+    for ch in 0..store.channel_count() {
+        if !visible_channels.get(ch).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(sample) = store.snap_nearest_with_meta(ch, click_plot_x) else {
+            continue;
+        };
+        let norm_range = norm_ranges.get(ch).copied().flatten();
+        let display_y = cursor_snap_display_y(sample.value, norm_range);
+        let screen_pt = transform.position_from_point(&PlotPoint::new(sample.time_s, display_y));
+        let dist = screen_pt.distance(click_screen_pos);
+        if !dist.is_finite() {
+            continue;
+        }
+
+        if dist <= max_radius_px && best_in_radius.is_none_or(|(best_d, _, _)| dist < best_d) {
+            best_in_radius = Some((dist, ch, sample));
+        }
+        if best_overall.is_none_or(|(best_d, _, _)| dist < best_d) {
+            best_overall = Some((dist, ch, sample));
+        }
+    }
+
+    if let Some((_, ch, sample)) = best_in_radius {
+        return Some((ch, sample));
+    }
+
+    let in_time_bounds = store
+        .time_bounds()
+        .is_some_and(|(first, last)| click_plot_x >= first && click_plot_x <= last);
+    if in_time_bounds && let Some((_, ch, sample)) = best_overall {
+        return Some((ch, sample));
+    }
+
+    None
+}
+
+/// Snaps cursor timestamps `cursor_a_x` and `cursor_b_x` directly against the raw high-resolution
+/// [`WaveformStore`] samples of `primary_channel` and returns `(measurement, seq_a, seq_b)`.
+#[must_use]
+pub fn measure_cursors_with_meta(
+    store: &WaveformStore,
+    primary_channel: usize,
+    cursor_a_x: f64,
+    cursor_b_x: f64,
+) -> Option<(CursorMeasurement, Option<u64>, Option<u64>)> {
+    let a = store.snap_nearest_with_meta(primary_channel, cursor_a_x)?;
+    let b = store.snap_nearest_with_meta(primary_channel, cursor_b_x)?;
+    let measurement = CursorMeasurement::compute(
+        SnappedPoint {
+            time_sec: a.time_s,
+            value: a.value,
+        },
+        SnappedPoint {
+            time_sec: b.time_s,
+            value: b.value,
+        },
+    );
+    Some((measurement, a.seq, b.seq))
+}
+
 /// Snaps cursor timestamps `cursor_a_x` and `cursor_b_x` directly against the raw high-resolution
 /// [`WaveformStore`] samples of `primary_channel` and computes `ΔX`, `ΔY`, and frequency `f`.
+#[cfg(test)]
 #[must_use]
 pub fn measure_cursors(
     store: &WaveformStore,
@@ -560,9 +714,7 @@ pub fn measure_cursors(
     cursor_a_x: f64,
     cursor_b_x: f64,
 ) -> Option<CursorMeasurement> {
-    let a = store.snap_nearest(cursor_a_x, primary_channel)?;
-    let b = store.snap_nearest(cursor_b_x, primary_channel)?;
-    Some(CursorMeasurement::compute(a, b))
+    measure_cursors_with_meta(store, primary_channel, cursor_a_x, cursor_b_x).map(|(m, _, _)| m)
 }
 
 /// Exports the full raw waveform store to a UTF-8 CSV file at `path` via buffered I/O,
@@ -672,12 +824,18 @@ impl OscilloscopeLayoutProbe {
     }
 }
 
-/// Renders the 60 FPS real-time oscilloscope panel and returns any emitted [`OscilloscopeAction`]s.
+/// Renders the 60 FPS real-time waveform plotter panel and returns any emitted
+/// [`OscilloscopeAction`]s.
+///
+/// `highlighted_frame` accepts an optional `(frame_id, rel_time_s)` from the application
+/// controller (e.g. synced with the protocol frame inspector) to render a target vertical guide,
+/// channel dot marker, and top badge.
 pub fn render_oscilloscope_panel(
     ui: &mut egui::Ui,
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
+    highlighted_frame: Option<(u64, f64)>,
     palette: &ThemePalette,
 ) -> Vec<OscilloscopeAction> {
     render_oscilloscope_panel_inner(
@@ -685,6 +843,7 @@ pub fn render_oscilloscope_panel(
         state,
         store,
         active_protocol,
+        highlighted_frame,
         palette,
         #[cfg(test)]
         None,
@@ -696,6 +855,7 @@ fn render_oscilloscope_panel_inner(
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
+    highlighted_frame: Option<(u64, f64)>,
     palette: &ThemePalette,
     #[cfg(test)] mut probe: Option<&mut OscilloscopeLayoutProbe>,
 ) -> Vec<OscilloscopeAction> {
@@ -882,7 +1042,7 @@ fn render_oscilloscope_panel_inner(
                     .stroke(Stroke::new(1.0, palette.border))
                     .corner_radius(control_radius),
             )
-            .on_hover_text("清空示波器历史缓冲波形");
+            .on_hover_text("清空波形显示器历史缓冲");
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("clear", clear_resp.rect);
@@ -938,6 +1098,74 @@ fn render_oscilloscope_panel_inner(
         }
         #[cfg(not(test))]
         drop(telemetry_resp);
+
+        // Time-source badge (DeviceSample vs HostRx) with non-wrapping Extend mode
+        let time_source = store.time_source();
+        let (ts_text, ts_fg, ts_bg, ts_border, ts_hover) = match time_source {
+            TimeSource::DeviceSample => (
+                "⏱ 设备采样时间",
+                palette.accent,
+                palette.info_surface_bg(),
+                palette.accent,
+                "横轴按协议帧内设备硬件采样时间戳绘制（精确反映设备采样节拍）",
+            ),
+            TimeSource::HostRx => (
+                "🖥 电脑接收时间",
+                palette.text_muted,
+                palette.bg_elevated,
+                palette.border,
+                "横轴按电脑串口收到字节的相对时间绘制；切换带设备时间戳的协议模板可自动切换为设备采样时间",
+            ),
+        };
+        let ts_badge_resp = egui::Frame::new()
+            .fill(ts_bg)
+            .stroke(Stroke::new(1.0, ts_border))
+            .corner_radius(control_radius)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(ts_text).small().color(ts_fg))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+            })
+            .response
+            .on_hover_text(ts_hover);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("time_source", ts_badge_resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(ts_badge_resp);
+
+        // Prominent amber frame-loss badge whenever sequence gaps have been detected
+        let missing_frames = store.total_missing_frames();
+        if missing_frames > 0 {
+            let gap_tooltip = format_gap_summary_tooltip(store);
+            let gap_badge_resp = egui::Frame::new()
+                .fill(palette.warning_surface_bg())
+                .stroke(Stroke::new(1.0, palette.tx_amber))
+                .corner_radius(control_radius)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ 丢 {missing_frames} 帧"))
+                                .small()
+                                .strong()
+                                .color(palette.tx_amber),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                })
+                .response
+                .on_hover_text(gap_tooltip);
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("gap_badge", gap_badge_resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(gap_badge_resp);
+        }
     });
 
     // 2. Channel legend strip (visibility checkbox, color dot, latest readout, primary selector)
@@ -1102,15 +1330,18 @@ fn render_oscilloscope_panel_inner(
     let allow_canvas_drag = !dragging_cursor && hovered_cursor.is_none();
 
     // Raw-buffer cursor measurement (always displays physical units even when normalized)
-    let measurement = if state.cursors_enabled {
-        measure_cursors(store, state.primary_channel, cursor_a_x, cursor_b_x)
+    let cursor_meta = if state.cursors_enabled {
+        measure_cursors_with_meta(store, state.primary_channel, cursor_a_x, cursor_b_x)
     } else {
         None
     };
+    let measurement = cursor_meta.map(|(m, _, _)| m);
+    let cursor_a_seq = cursor_meta.and_then(|(_, sa, _)| sa);
+    let cursor_b_seq = cursor_meta.and_then(|(_, _, sb)| sb);
 
     // 5. Dual cursor measurement readout strip
     if state.cursors_enabled {
-        render_cursor_readout_strip(ui, state, measurement, palette);
+        render_cursor_readout_strip(ui, state, measurement, cursor_a_seq, cursor_b_seq, palette);
         ui.add_space(4.0);
     }
 
@@ -1125,9 +1356,14 @@ fn render_oscilloscope_panel_inner(
             // and returns the exact normalization range used for this channel.
             let (_, norm_range) =
                 state.prepare_channel_points(store, ch, view_x_min, view_x_max, pixel_width);
+            if let Some(slot) = state.channel_norm_ranges.get_mut(ch) {
+                *slot = norm_range;
+            }
             if ch == state.primary_channel {
                 primary_norm_range = norm_range;
             }
+        } else if let Some(slot) = state.channel_norm_ranges.get_mut(ch) {
+            *slot = None;
         }
     }
 
@@ -1146,8 +1382,14 @@ fn render_oscilloscope_panel_inner(
         )
     });
 
+    // Resolve bidirectional highlighted-frame target (stack-allocated `[PlotPoint; 1]` dot)
+    let resolved_highlight = highlighted_frame.map(|(fid, hl_t)| {
+        resolve_highlight_target(state, store, channel_count, fid, hl_t, palette)
+    });
+
     // 7. Render egui_plot::Plot with full bounds takeover and cursor drag interception
     let allow_y_nav = !state.normalized_overlay;
+    let x_axis_label = format!("{} (s)", store.time_source().label());
     let plot = Plot::new("baudcraft_oscilloscope_plot")
         .id(plot_id)
         .auto_bounds([false, false])
@@ -1161,7 +1403,7 @@ fn render_oscilloscope_panel_inner(
         .allow_axis_zoom_drag([!dragging_cursor, !dragging_cursor && allow_y_nav])
         .allow_double_click_reset(false)
         .grid_color(palette.border)
-        .x_axis_label("时间 (s)")
+        .x_axis_label(x_axis_label)
         .y_axis_label(if state.normalized_overlay {
             "归一化 (0..1)"
         } else {
@@ -1183,16 +1425,68 @@ fn render_oscilloscope_panel_inner(
             }
             let color = palette.channel_colors[ch % palette.channel_colors.len()];
             let name = state.channel_names.get(ch).map_or("CH", String::as_str);
-            plot_ui.line(
-                Line::new(name, PlotPoints::Borrowed(points))
-                    .color(color)
-                    .width(if state.cursors_enabled && ch == state.primary_channel {
-                        2.0
-                    } else {
-                        1.5
-                    })
+            let line_width = if state.cursors_enabled && ch == state.primary_channel {
+                2.0
+            } else {
+                1.5
+            };
+            // Split on NaN frame-loss sentinels into strictly finite borrowed segments so
+            // `egui_plot 0.39` / `emath 0.38` never compares NaN screen positions while keeping
+            // polylines cleanly broken across missing frames (zero heap allocations).
+            for segment in points.split(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                if segment.is_empty() {
+                    continue;
+                }
+                if segment.len() == 1 {
+                    plot_ui.points(
+                        Points::new(name, PlotPoints::Borrowed(segment))
+                            .color(color)
+                            .radius(2.2)
+                            .shape(MarkerShape::Circle)
+                            .allow_hover(false),
+                    );
+                } else {
+                    plot_ui.line(
+                        Line::new(name, PlotPoints::Borrowed(segment))
+                            .color(color)
+                            .width(line_width)
+                            .allow_hover(false),
+                    );
+                }
+            }
+        }
+
+        // Visible protocol frame-loss gap markers (amber dashed vertical lines)
+        for gap in store.gaps() {
+            if gap.time_s >= view_x_min && gap.time_s <= view_x_max {
+                plot_ui.vline(
+                    VLine::new("frame_gap", gap.time_s)
+                        .color(palette.tx_amber)
+                        .width(1.2)
+                        .style(LineStyle::dashed_dense())
+                        .allow_hover(false),
+                );
+            }
+        }
+
+        // Bidirectional highlighted-frame guide line + stack-allocated target dot
+        if let Some(ref hl) = resolved_highlight {
+            plot_ui.vline(
+                VLine::new("selected_frame_vline", hl.time_s)
+                    .color(palette.accent)
+                    .width(1.6)
+                    .style(LineStyle::dashed_loose())
                     .allow_hover(false),
             );
+            if let Some((dot_color, ref dot_pts)) = hl.marker {
+                plot_ui.points(
+                    Points::new("selected_frame_point", PlotPoints::Borrowed(dot_pts))
+                        .color(dot_color)
+                        .radius(5.5)
+                        .shape(MarkerShape::Circle)
+                        .allow_hover(false),
+                );
+            }
         }
 
         if state.cursors_enabled {
@@ -1235,7 +1529,8 @@ fn render_oscilloscope_panel_inner(
         }
     });
 
-    // 8. Reconcile fallback cursor dragging (e.g. frame resize mid-drag) or user pan/zoom interaction
+    // 8. Reconcile fallback cursor dragging (e.g. frame resize mid-drag), user pan/zoom, or
+    //    single-click 2D sample pick for frame traceback
     let plot_frame = *plot_resp.transform.frame();
     if let Some(active_cursor) = state.dragging_cursor {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -1266,40 +1561,217 @@ fn render_oscilloscope_panel_inner(
             ui.ctx().request_repaint();
         } else if state.sync_after_user_interaction(target_bounds, *plot_resp.transform.bounds()) {
             ui.ctx().request_repaint();
+        } else if hovered_cursor.is_none()
+            && plot_resp.response.clicked()
+            && let Some(click_pos) = plot_resp
+                .response
+                .interact_pointer_pos()
+                .or(pointer_ctx.pointer_pos)
+            && let Some((ch, snapped)) = pick_clicked_sample_2d(
+                store,
+                &state.visible_channels,
+                &state.channel_norm_ranges,
+                &plot_resp.transform,
+                click_pos,
+                CLICK_PICK_RADIUS_PX,
+            )
+            && let Some(fid) = snapped.frame_id
+        {
+            state.selected_sample = Some((ch, snapped));
+            actions.push(OscilloscopeAction::SelectFrame(fid));
+            ui.ctx().request_repaint();
         }
     }
 
-    // 9. Paint crisp A/B cursor tags along the top border of the plot canvas
-    if state.cursors_enabled && plot_frame.width() > 16.0 && plot_frame.height() > 24.0 {
+    // 9. Paint crisp top-border badges (cursor A/B tags, highlighted frame target, and up to 8
+    //    visible frame-gap corner badges) clipped to the plot canvas with zero overlap
+    if plot_frame.width() > 16.0 && plot_frame.height() > 24.0 {
         let final_bounds = plot_resp.transform.bounds();
-        let (final_a_x, final_b_x) =
-            state.active_cursor_times(final_bounds.min()[0], final_bounds.max()[0]);
+        let final_x_min = final_bounds.min()[0];
+        let final_x_max = final_bounds.max()[0];
         let painter = ui.painter().with_clip_rect(plot_frame);
-        paint_cursor_tag(
-            &painter,
-            plot_frame,
-            plot_resp
+        let mut occupied_tags: Vec<Rect> = Vec::with_capacity(11);
+
+        if state.cursors_enabled {
+            let (final_a_x, final_b_x) = state.active_cursor_times(final_x_min, final_x_max);
+            if let Some(rect_a) = paint_cursor_tag(
+                &painter,
+                plot_frame,
+                plot_resp
+                    .transform
+                    .position_from_point(&PlotPoint::new(final_a_x, 0.0))
+                    .x,
+                "A",
+                palette.accent,
+                palette.accent_fg,
+            ) {
+                occupied_tags.push(rect_a);
+            }
+            if let Some(rect_b) = paint_cursor_tag(
+                &painter,
+                plot_frame,
+                plot_resp
+                    .transform
+                    .position_from_point(&PlotPoint::new(final_b_x, 0.0))
+                    .x,
+                "B",
+                palette.tx_amber,
+                palette.bg_panel,
+            ) {
+                occupied_tags.push(rect_b);
+            }
+        }
+
+        if let Some(ref hl) = resolved_highlight
+            && hl.time_s >= final_x_min
+            && hl.time_s <= final_x_max
+        {
+            let sx = plot_resp
                 .transform
-                .position_from_point(&PlotPoint::new(final_a_x, 0.0))
-                .x,
-            "A",
-            palette.accent,
-            palette.accent_fg,
-        );
-        paint_cursor_tag(
-            &painter,
-            plot_frame,
-            plot_resp
+                .position_from_point(&PlotPoint::new(hl.time_s, 0.0))
+                .x;
+            let tag_label = match hl.seq {
+                Some(seq) => format!("🎯 帧 #{seq}"),
+                None => format!("🎯 帧 #{}", hl.frame_id),
+            };
+            if let Some(rect) = paint_canvas_badge(
+                &painter,
+                plot_frame,
+                sx,
+                &tag_label,
+                palette.accent,
+                Stroke::NONE,
+                palette.accent_fg,
+                &occupied_tags,
+            ) {
+                occupied_tags.push(rect);
+            }
+        }
+
+        let mut painted_gaps = 0usize;
+        for gap in store.gaps() {
+            if painted_gaps >= MAX_VISIBLE_GAP_TAGS {
+                break;
+            }
+            if gap.time_s < final_x_min || gap.time_s > final_x_max {
+                continue;
+            }
+            let sx = plot_resp
                 .transform
-                .position_from_point(&PlotPoint::new(final_b_x, 0.0))
-                .x,
-            "B",
-            palette.tx_amber,
-            palette.bg_panel,
-        );
+                .position_from_point(&PlotPoint::new(gap.time_s, 0.0))
+                .x;
+            let gap_label = format_gap_badge_label(gap);
+            if let Some(rect) = paint_canvas_badge(
+                &painter,
+                plot_frame,
+                sx,
+                &gap_label,
+                palette.warning_surface_bg(),
+                Stroke::new(1.0, palette.tx_amber),
+                palette.tx_amber,
+                &occupied_tags,
+            ) {
+                occupied_tags.push(rect);
+                painted_gaps += 1;
+            }
+        }
     }
 
     actions
+}
+
+struct ResolvedHighlight {
+    frame_id: u64,
+    seq: Option<u64>,
+    time_s: f64,
+    marker: Option<(Color32, [PlotPoint; 1])>,
+}
+
+fn resolve_highlight_target(
+    state: &OscilloscopeState,
+    store: &WaveformStore,
+    channel_count: usize,
+    frame_id: u64,
+    fallback_time_s: f64,
+    palette: &ThemePalette,
+) -> ResolvedHighlight {
+    if let Some((ch, sample)) = state.selected_sample
+        && sample.frame_id == Some(frame_id)
+        && ch < channel_count
+        && state.visible_channels.get(ch).copied().unwrap_or(false)
+    {
+        let color = palette.channel_colors[ch % palette.channel_colors.len()];
+        let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
+        let dy = cursor_snap_display_y(sample.value, norm_range);
+        return ResolvedHighlight {
+            frame_id,
+            seq: sample.seq,
+            time_s: sample.time_s,
+            marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
+        };
+    }
+
+    let preferred_ch = if state.primary_channel < channel_count
+        && state
+            .visible_channels
+            .get(state.primary_channel)
+            .copied()
+            .unwrap_or(false)
+    {
+        Some(state.primary_channel)
+    } else {
+        (0..channel_count).find(|&ch| state.visible_channels.get(ch).copied().unwrap_or(false))
+    };
+
+    if let Some(ch) = preferred_ch
+        && let Some(sample) = store.snap_nearest_with_meta(ch, fallback_time_s)
+        && sample.frame_id == Some(frame_id)
+    {
+        let color = palette.channel_colors[ch % palette.channel_colors.len()];
+        let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
+        let dy = cursor_snap_display_y(sample.value, norm_range);
+        return ResolvedHighlight {
+            frame_id,
+            seq: sample.seq,
+            time_s: sample.time_s,
+            marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
+        };
+    }
+
+    ResolvedHighlight {
+        frame_id,
+        seq: None,
+        time_s: fallback_time_s,
+        marker: None,
+    }
+}
+
+fn format_gap_badge_label(gap: &FrameGap) -> String {
+    format!(
+        "⚠ -{} (#{}→#{})",
+        gap.missing_count, gap.prev_seq, gap.next_seq
+    )
+}
+
+fn format_gap_summary_tooltip(store: &WaveformStore) -> String {
+    let total = store.total_missing_frames();
+    let gaps = store.gaps();
+    if gaps.is_empty() {
+        return format!("检测到序列号跳变丢帧（累计丢 {total} 帧，早期丢帧记录已滑出环形缓冲）");
+    }
+    let mut lines = Vec::with_capacity(gaps.len().min(6) + 2);
+    lines.push(format!("检测到序列号跳变丢帧（累计丢 {total} 帧）："));
+    let recent_start = gaps.len().saturating_sub(5);
+    for gap in gaps.iter().skip(recent_start) {
+        lines.push(format!(
+            "• #{} → #{}（丢 {} 帧 @ {:.3}s）",
+            gap.prev_seq, gap.next_seq, gap.missing_count, gap.time_s
+        ));
+    }
+    if recent_start > 0 {
+        lines.push(format!("… 以及更早的 {recent_start} 处丢帧区间"));
+    }
+    lines.join("\n")
 }
 
 fn paint_cursor_tag(
@@ -1309,12 +1781,12 @@ fn paint_cursor_tag(
     label: &str,
     fill: Color32,
     text_color: Color32,
-) {
+) -> Option<Rect> {
     if !screen_x.is_finite()
         || screen_x < plot_frame.left() - 12.0
         || screen_x > plot_frame.right() + 12.0
     {
-        return;
+        return None;
     }
     let tag_size = Vec2::new(18.0, 16.0);
     let clamped_cx = screen_x.clamp(
@@ -1333,12 +1805,76 @@ fn paint_cursor_tag(
         FontId::monospace(11.0),
         text_color,
     );
+    Some(tag_rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_canvas_badge(
+    painter: &egui::Painter,
+    plot_frame: Rect,
+    screen_x: f32,
+    label: &str,
+    fill: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+    occupied: &[Rect],
+) -> Option<Rect> {
+    if !screen_x.is_finite()
+        || screen_x < plot_frame.left() - 16.0
+        || screen_x > plot_frame.right() + 16.0
+    {
+        return None;
+    }
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::monospace(10.5), text_color);
+    let tag_size = Vec2::new(
+        (galley.size().x + 10.0).min((plot_frame.width() - 6.0).max(24.0)),
+        17.0,
+    );
+    let half_w = tag_size.x * 0.5;
+    let min_cx = plot_frame.left() + half_w + 2.0;
+    let max_cx = plot_frame.right() - half_w - 2.0;
+    if min_cx > max_cx {
+        return None;
+    }
+    let clamped_cx = screen_x.clamp(min_cx, max_cx);
+
+    let candidate_ys = [
+        plot_frame.top() + tag_size.y * 0.5 + 3.0,
+        plot_frame.top() + tag_size.y * 1.5 + 6.0,
+    ];
+    let chosen_rect = candidate_ys.into_iter().find_map(|cy| {
+        let candidate = Rect::from_center_size(Pos2::new(clamped_cx, cy), tag_size);
+        let padded = candidate.expand2(Vec2::new(3.0, 1.0));
+        if candidate.bottom() <= plot_frame.bottom() - 4.0
+            && !occupied.iter().any(|r| r.intersects(padded))
+        {
+            Some(candidate)
+        } else {
+            None
+        }
+    })?;
+
+    painter.rect(
+        chosen_rect,
+        CornerRadius::same(4),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        chosen_rect.center().x - galley.size().x * 0.5,
+        chosen_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, text_color);
+    Some(chosen_rect)
 }
 
 fn render_cursor_readout_strip(
     ui: &mut egui::Ui,
     state: &OscilloscopeState,
     measurement: Option<CursorMeasurement>,
+    cursor_a_seq: Option<u64>,
+    cursor_b_seq: Option<u64>,
     palette: &ThemePalette,
 ) {
     let primary_color =
@@ -1367,29 +1903,45 @@ fn render_cursor_readout_strip(
                     .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 if let Some(m) = measurement {
+                    let a_text = match cursor_a_seq {
+                        Some(seq) => format!(
+                            "A: t={:.4}s (#{seq})  y={}",
+                            m.cursor_a.time_sec,
+                            format_value_compact(m.cursor_a.value)
+                        ),
+                        None => format!(
+                            "A: t={:.4}s  y={}",
+                            m.cursor_a.time_sec,
+                            format_value_compact(m.cursor_a.value)
+                        ),
+                    };
+                    let b_text = match cursor_b_seq {
+                        Some(seq) => format!(
+                            "B: t={:.4}s (#{seq})  y={}",
+                            m.cursor_b.time_sec,
+                            format_value_compact(m.cursor_b.value)
+                        ),
+                        None => format!(
+                            "B: t={:.4}s  y={}",
+                            m.cursor_b.time_sec,
+                            format_value_compact(m.cursor_b.value)
+                        ),
+                    };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "A: t={:.4}s  y={}",
-                                m.cursor_a.time_sec,
-                                format_value_compact(m.cursor_a.value)
-                            ))
-                            .small()
-                            .monospace()
-                            .color(palette.accent),
+                            RichText::new(a_text)
+                                .small()
+                                .monospace()
+                                .color(palette.accent),
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "B: t={:.4}s  y={}",
-                                m.cursor_b.time_sec,
-                                format_value_compact(m.cursor_b.value)
-                            ))
-                            .small()
-                            .monospace()
-                            .color(palette.tx_amber),
+                            RichText::new(b_text)
+                                .small()
+                                .monospace()
+                                .color(palette.tx_amber),
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
@@ -1466,21 +2018,22 @@ fn render_empty_state(
                     ui.add_space(12.0);
                     let (title, subtitle, hints): (&str, &str, &[&str]) = match active_protocol {
                         ProtocolKind::Raw => (
-                            "示波器待机 — 当前为 Raw 透传模式",
-                            "请在顶部工具栏将「协议」切换为 FireWater CSV 或 JustFloat 二进制，实时解析串口流并绘制波形。",
+                            "波形显示器待机 — 当前为 Raw 透传模式",
+                            "请在顶部工具栏将「协议」切换为 FireWater CSV、JustFloat 二进制或 AutoLink / 自定义模板，实时解析串口流并绘制波形。",
                             &[
                                 "FireWater 示例:  ch1,ch2,ch3\\n",
                                 "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
+                                "AutoLink / 自定义模板:  二进制帧解码 + 丢帧/溯源",
                             ],
                         ),
                         ProtocolKind::FireWater => (
                             "等待 FireWater CSV 波形数据...",
-                            "打开串口并接收逗号分隔数值行（如 1.25,3.30,-0.45\\n）后，示波器将以 60 FPS 自动绘制。",
+                            "打开串口并接收逗号分隔数值行（如 1.25,3.30,-0.45\\n）后，波形显示器将以 60 FPS 自动绘制。",
                             &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
                         ),
                         ProtocolKind::JustFloat => (
                             "等待 JustFloat 二进制波形数据...",
-                            "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，示波器将以 60 FPS 自动绘制。",
+                            "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，波形显示器将以 60 FPS 自动绘制。",
                             &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
                         ),
                         ProtocolKind::CustomTemplate => (
@@ -1730,6 +2283,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::Raw,
+                        None,
                         &palette,
                     );
                     assert!(actions.is_empty());
@@ -1753,6 +2307,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                     assert!(actions.is_empty());
@@ -1871,6 +2426,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -1926,6 +2482,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -1978,6 +2535,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2098,6 +2656,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2120,6 +2679,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2155,6 +2715,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2201,6 +2762,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2221,6 +2783,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2241,6 +2804,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2267,6 +2831,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2291,7 +2856,14 @@ mod tests {
         let paint_with_popup = |raw_input: egui::RawInput, state: &mut OscilloscopeState| {
             let _ = run_headless_frame(&ctx, raw_input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    render_oscilloscope_panel(ui, state, &store, ProtocolKind::FireWater, &palette);
+                    render_oscilloscope_panel(
+                        ui,
+                        state,
+                        &store,
+                        ProtocolKind::FireWater,
+                        None,
+                        &palette,
+                    );
                 });
                 egui::Area::new(ui.make_persistent_id("mock_dropdown_popup"))
                     .order(egui::Order::Foreground)
@@ -2426,6 +2998,7 @@ mod tests {
                             &mut state,
                             &store,
                             ProtocolKind::FireWater,
+                            None,
                             &palette,
                         );
                     });
@@ -2465,6 +3038,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2489,6 +3063,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2542,6 +3117,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2577,6 +3153,7 @@ mod tests {
                             &mut state,
                             &store,
                             ProtocolKind::FireWater,
+                            None,
                             &palette,
                         );
                     });
@@ -2664,6 +3241,7 @@ mod tests {
                         &mut state,
                         &store,
                         ProtocolKind::FireWater,
+                        None,
                         &palette,
                     );
                 });
@@ -2707,6 +3285,7 @@ mod tests {
                                 &mut state,
                                 &store,
                                 ProtocolKind::Raw,
+                                None,
                                 &palette,
                                 Some(&mut probe),
                             );
@@ -2740,11 +3319,12 @@ mod tests {
                 "{label}: telemetry label wrapped mid-phrase! rect={tel_rect:?}"
             );
 
-            // Raw empty state must render two separate clean single-line protocol example hints
+            // Raw empty state must render three separate clean single-line protocol example hints
+            // (FireWater, JustFloat, and AutoLink / CustomTemplate).
             assert_eq!(
                 probe.empty_hint_rects.len(),
-                2,
-                "{label}: expected two separate Raw protocol example lines"
+                3,
+                "{label}: expected three separate Raw protocol example lines"
             );
             for (idx, hint_rect) in probe.empty_hint_rects.iter().enumerate() {
                 assert!(
@@ -2758,5 +3338,355 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_normalized_mode_preserves_gap_nan_break_and_ignores_nan_in_range() {
+        let mut store = WaveformStore::new(128);
+        store.push_sample_with_meta(
+            1_000_000_000,
+            &[10.0],
+            baudcraft_core::TimeSource::DeviceSample,
+            Some(12),
+            Some(256),
+            Some(12),
+        );
+        // Missing seq #13 -> gap break sentinel [1.15, NaN]
+        store.push_sample_with_meta(
+            1_300_000_000,
+            &[30.0],
+            baudcraft_core::TimeSource::DeviceSample,
+            Some(14),
+            Some(256),
+            Some(14),
+        );
+        store.push_sample_with_meta(
+            1_600_000_000,
+            &[20.0],
+            baudcraft_core::TimeSource::DeviceSample,
+            Some(15),
+            Some(256),
+            Some(15),
+        );
+
+        let mut state = OscilloscopeState::new();
+        state.ensure_channels(1);
+        state.normalized_overlay = true;
+
+        let (pts, norm_range) = state.prepare_channel_points(&store, 0, 0.5, 2.0, 200);
+        assert_eq!(
+            norm_range,
+            Some((10.0, 30.0)),
+            "normalized_range_from_points must ignore gap NaN sentinels"
+        );
+        assert_eq!(pts.len(), 4, "expected [10, NaN, 30, 20], got {pts:?}");
+        assert!((pts[0].y - 0.0).abs() < 1e-9);
+        assert!(
+            pts[1].y.is_nan(),
+            "normalized mode must preserve NaN break sentinel instead of mapping it to 0.5; got {:?}",
+            pts[1]
+        );
+        assert!((pts[1].x - 1.15).abs() < 1e-9);
+        assert!((pts[2].y - 1.0).abs() < 1e-9);
+        assert!((pts[3].y - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_pick_clicked_sample_2d_selects_nearest_channel_across_multichannel_spike() {
+        let mut store = WaveformStore::new(128);
+        // Channel 0: nominal temperature (~24.6 °C); Channel 1: humidity (~58.5 %RH) with spike
+        // to 99.0 %RH on seq #23 (frame_id = 23).
+        for &(seq, temp, rh) in &[
+            (21u64, 24.5, 58.4),
+            (22u64, 24.5, 58.6),
+            (23u64, 24.6, 99.0),
+            (24u64, 24.6, 58.5),
+        ] {
+            let ts_ns = (seq - 20) * 150_000_000;
+            store.push_sample_with_meta(
+                ts_ns,
+                &[temp, rh],
+                TimeSource::HostRx,
+                Some(seq),
+                Some(256),
+                Some(seq),
+            );
+        }
+
+        let plot_frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let bounds = PlotBounds::from_min_max([0.0, 0.0], [1.0, 110.0]);
+        let tf = PlotTransform::new(plot_frame, bounds, [false, false]);
+        let visible = [true, true];
+        let no_norm = [None, None];
+
+        // Click near (t_23 = 0.45s, 99.0 %RH) -> MUST pick channel 1 with frame_id = 23
+        let spike_px = tf.position_from_point(&PlotPoint::new(0.45, 99.0)) + Vec2::new(4.0, -5.0);
+        let (picked_ch, picked_sample) = pick_clicked_sample_2d(
+            &store,
+            &visible,
+            &no_norm,
+            &tf,
+            spike_px,
+            CLICK_PICK_RADIUS_PX,
+        )
+        .expect("expected 2D click pick on channel 1 spike");
+        assert_eq!(picked_ch, 1);
+        assert_eq!(picked_sample.frame_id, Some(23));
+        assert_eq!(picked_sample.seq, Some(23));
+        assert!((picked_sample.value - 99.0).abs() < 1e-9);
+
+        // Click near (t_23 = 0.45s, 24.6 °C) -> MUST pick channel 0 with frame_id = 23
+        let temp_px = tf.position_from_point(&PlotPoint::new(0.45, 24.6)) + Vec2::new(-3.0, 4.0);
+        let (picked_ch0, picked_sample0) = pick_clicked_sample_2d(
+            &store,
+            &visible,
+            &no_norm,
+            &tf,
+            temp_px,
+            CLICK_PICK_RADIUS_PX,
+        )
+        .expect("expected 2D click pick on channel 0");
+        assert_eq!(picked_ch0, 0);
+        assert_eq!(picked_sample0.frame_id, Some(23));
+        assert!((picked_sample0.value - 24.6).abs() < 1e-9);
+
+        // Normalized mode: channel 0 in [24.5, 24.6] -> 1.0, channel 1 in [58.4, 99.0] -> 1.0 at #23,
+        // while at #22 channel 0 is 0.0 and channel 1 is ~0.005; at #21 channel 0 is 0.0 and #24 ch0=1.0, ch1~0.0025.
+        let norm_bounds =
+            PlotBounds::from_min_max([0.0, NORMALIZED_Y_BOUNDS.0], [1.0, NORMALIZED_Y_BOUNDS.1]);
+        let norm_tf = PlotTransform::new(plot_frame, norm_bounds, [false, false]);
+        let norm_ranges = [Some((24.5, 24.6)), Some((58.4, 99.0))];
+        // At t_24 = 0.60s: ch0 normalized = 1.0, ch1 normalized ~= 0.0025 -> click near y=0.0 picks ch1
+        let norm_ch1_px = norm_tf.position_from_point(&PlotPoint::new(0.60, 0.01));
+        let (norm_ch, norm_sample) = pick_clicked_sample_2d(
+            &store,
+            &visible,
+            &norm_ranges,
+            &norm_tf,
+            norm_ch1_px,
+            CLICK_PICK_RADIUS_PX,
+        )
+        .expect("expected normalized 2D click pick");
+        assert_eq!(norm_ch, 1);
+        assert_eq!(norm_sample.frame_id, Some(24));
+
+        // Click outside data time range and beyond pick radius returns None
+        let empty_margin_px = tf.position_from_point(&PlotPoint::new(0.95, 10.0));
+        assert_eq!(
+            pick_clicked_sample_2d(
+                &store,
+                &visible,
+                &no_norm,
+                &tf,
+                empty_margin_px,
+                CLICK_PICK_RADIUS_PX,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_waveform_panel_headless_time_source_gap_markers_highlight_and_responsive_both_themes() {
+        let mut store = WaveformStore::new(256);
+        store.push_sample_with_meta(
+            0,
+            &[24.5, 58.4],
+            TimeSource::DeviceSample,
+            Some(12),
+            Some(256),
+            Some(12),
+        );
+        // Drop seq #13 -> gap #12 -> #14
+        store.push_sample_with_meta(
+            300_000_000,
+            &[24.6, 99.0],
+            TimeSource::DeviceSample,
+            Some(14),
+            Some(256),
+            Some(14),
+        );
+        store.push_sample_with_meta(
+            600_000_000,
+            &[24.7, 58.8],
+            TimeSource::DeviceSample,
+            Some(15),
+            Some(256),
+            Some(15),
+        );
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, mode);
+            let palette = ThemePalette::for_mode(mode);
+            let mut state = OscilloscopeState::new();
+            state.set_channel_names(&["粮温".to_string(), "粮湿".to_string()]);
+            state.follow_latest = false;
+            state.x_bounds = (0.0, 1.0);
+            state.set_cursors_enabled(true);
+            state.cursor_a_time = 0.0;
+            state.cursor_b_time = 0.3;
+
+            let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 560.0));
+            let out = run_headless_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_oscilloscope_panel(
+                            ui,
+                            &mut state,
+                            &store,
+                            ProtocolKind::CustomTemplate,
+                            Some((14, 0.3)),
+                            &palette,
+                        );
+                    });
+                },
+            );
+
+            let texts = collect_text_shapes(&out.shapes);
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("设备采样时间")),
+                "{mode:?}: expected DeviceSample badge/axis label, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("丢 1 帧")),
+                "{mode:?}: expected frame-loss count badge, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("🎯 帧 #14")),
+                "{mode:?}: expected highlighted frame target badge, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("⚠ -1 (#12→#14)")),
+                "{mode:?}: expected top gap corner badge, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("(#12)")),
+                "{mode:?}: expected cursor A seq annotation (#12), got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(_, s)| s.contains("(#14)")),
+                "{mode:?}: expected cursor B seq annotation (#14), got {texts:?}"
+            );
+
+            // Responsive control strip with BOTH time-source and gap badges must stay zero-overlap
+            // and inside fixed screen_rect across all narrow..wide splits
+            for (label, pane_width) in [
+                ("split_900_right", 450.0_f32),
+                ("split_1280_right", 640.0_f32),
+                ("split_1600_right", 820.0_f32),
+                ("split_1920_right", 1000.0_f32),
+            ] {
+                let mut probe = OscilloscopeLayoutProbe::default();
+                let split_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pane_width, 520.0));
+                let _ = run_headless_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(split_rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::central_panel(ui.style())
+                                    .fill(palette.bg_panel)
+                                    .inner_margin(egui::Margin::same(10)),
+                            )
+                            .show(ui, |ui| {
+                                render_oscilloscope_panel_inner(
+                                    ui,
+                                    &mut state,
+                                    &store,
+                                    ProtocolKind::CustomTemplate,
+                                    Some((14, 0.3)),
+                                    &palette,
+                                    Some(&mut probe),
+                                );
+                            });
+                    },
+                );
+
+                for (name, rect) in &probe.controls {
+                    assert!(
+                        rect.left() >= split_rect.left() - 0.5
+                            && rect.right() <= split_rect.right() + 0.5,
+                        "{mode:?} {label}: control '{name}' overflowed split_rect: rect={rect:?}, split={split_rect:?}"
+                    );
+                }
+                for i in 0..probe.controls.len() {
+                    for j in (i + 1)..probe.controls.len() {
+                        let (na, ra) = probe.controls[i];
+                        let (nb, rb) = probe.controls[j];
+                        assert!(
+                            !ra.intersects(rb),
+                            "{mode:?} {label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify HostRx badge, normalized-mode rendering with gaps (zero NaN panic), and
+        // MAX_VISIBLE_GAP_TAGS (8) cap when >8 gaps appear in one viewport.
+        let mut dense_gaps_store = WaveformStore::new(256);
+        for i in 0..13u64 {
+            dense_gaps_store.push_sample_with_meta(
+                i * 100_000_000,
+                &[10.0 + (i as f64) * 5.0],
+                TimeSource::HostRx,
+                Some(i * 2 + 1), // jumps by 2 every sample -> 12 gaps of 1 frame each
+                Some(256),
+                Some(i + 1),
+            );
+        }
+        assert_eq!(dense_gaps_store.total_missing_frames(), 12);
+
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let mut norm_state = OscilloscopeState::new();
+        norm_state.follow_latest = false;
+        norm_state.x_bounds = (0.0, 1.3);
+        norm_state.normalized_overlay = true;
+        let out = run_headless_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 560.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_oscilloscope_panel(
+                        ui,
+                        &mut norm_state,
+                        &dense_gaps_store,
+                        ProtocolKind::CustomTemplate,
+                        None,
+                        &palette,
+                    );
+                });
+            },
+        );
+        let texts = collect_text_shapes(&out.shapes);
+        assert!(
+            texts.iter().any(|(_, s)| s.contains("电脑接收时间")),
+            "expected HostRx badge/axis label, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(_, s)| s.contains("丢 12 帧")),
+            "expected total missing count badge '丢 12 帧', got {texts:?}"
+        );
+        let gap_tag_count = texts
+            .iter()
+            .filter(|(_, s)| s.starts_with("⚠ -") && s.contains('→'))
+            .count();
+        assert!(
+            gap_tag_count <= MAX_VISIBLE_GAP_TAGS,
+            "visible gap tags must be capped at {MAX_VISIBLE_GAP_TAGS}, got {gap_tag_count}"
+        );
     }
 }

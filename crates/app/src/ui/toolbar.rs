@@ -1030,6 +1030,7 @@ fn render_protocol_and_preset_group(
                         ProtocolKind::Raw,
                         ProtocolKind::FireWater,
                         ProtocolKind::JustFloat,
+                        ProtocolKind::CustomTemplate,
                     ] {
                         ui.selectable_value(
                             &mut selected_protocol,
@@ -1068,7 +1069,7 @@ fn render_protocol_and_preset_group(
             }
         })
         .response
-        .on_hover_text("一键切换工作台视图预设（纯串口 / 示波器 / 全能分栏）");
+        .on_hover_text("一键切换工作台视图预设（纯串口 / 波形显示 / 全能分栏）");
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.record("preset_combo", preset_combo_resp.rect);
