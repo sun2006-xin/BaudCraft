@@ -374,10 +374,11 @@ impl WaveformStore {
     ///   `x_max`) may be emitted outside the bucketed `[x_min, x_max]` span to keep polyline
     ///   segments unbroken at viewport edges, this method writes at most
     ///   `pixel_width.saturating_mul(2).saturating_add(2)` points (`2 * pixel_width + 2`).
-    /// - When explicit protocol frame-loss gap sentinels are present, each gap emits at most one
-    ///   `[gap_time_s, f64::NAN]` break separator per pixel bucket so `egui_plot` breaks the
-    ///   polyline instead of fabricating a false straight bridge; output remains strictly bounded
-    ///   by `pixel_width.saturating_mul(5).saturating_add(2)`.
+    /// - When explicit protocol frame-loss gap sentinels are present, each pixel bucket emits at
+    ///   most one in-bucket `[gap_time_s, f64::NAN]` break separator plus at most one deferred
+    ///   cross-bucket exit `[gap_time_s, f64::NAN]` separator so `egui_plot` breaks the polyline
+    ///   instead of fabricating a false straight bridge across buckets; output remains strictly
+    ///   bounded by `pixel_width.saturating_mul(6).saturating_add(2)`.
     ///
     /// # Boundary Semantics
     ///
@@ -453,6 +454,7 @@ impl WaveformStore {
         let last_bucket = pixel_width - 1;
         let mut current_bucket: Option<usize> = None;
         let mut last_gap_bucket: Option<usize> = None;
+        let mut pending_exit_gap: Option<f64> = None;
         let mut min_idx = 0usize;
         let mut min_val = 0.0f64;
         let mut max_idx = 0usize;
@@ -468,6 +470,9 @@ impl WaveformStore {
                     ((norm * width_f64) as usize).min(last_bucket)
                 };
                 if last_gap_bucket == Some(gap_bucket) {
+                    if current_bucket.is_some() || prev_emitted_finite {
+                        pending_exit_gap = Some(gap_t);
+                    }
                     continue;
                 }
                 if current_bucket.is_some() {
@@ -475,6 +480,7 @@ impl WaveformStore {
                     current_bucket = None;
                     prev_emitted_finite = true;
                 }
+                pending_exit_gap = None;
                 if prev_emitted_finite {
                     out.push([gap_t, f64::NAN]);
                     prev_emitted_finite = false;
@@ -497,6 +503,7 @@ impl WaveformStore {
 
             match current_bucket {
                 Some(b) if b == bucket => {
+                    pending_exit_gap = None;
                     if v < min_val {
                         min_val = v;
                         min_idx = idx;
@@ -509,6 +516,10 @@ impl WaveformStore {
                 Some(_) => {
                     self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
                     prev_emitted_finite = true;
+                    if let Some(exit_gap_t) = pending_exit_gap.take() {
+                        out.push([exit_gap_t, f64::NAN]);
+                        prev_emitted_finite = false;
+                    }
                     current_bucket = Some(bucket);
                     min_idx = idx;
                     min_val = v;
@@ -516,6 +527,14 @@ impl WaveformStore {
                     max_val = v;
                 }
                 None => {
+                    if last_gap_bucket == Some(bucket) {
+                        pending_exit_gap = None;
+                    } else if let Some(exit_gap_t) = pending_exit_gap.take()
+                        && prev_emitted_finite
+                    {
+                        out.push([exit_gap_t, f64::NAN]);
+                        prev_emitted_finite = false;
+                    }
                     current_bucket = Some(bucket);
                     min_idx = idx;
                     min_val = v;
@@ -527,6 +546,12 @@ impl WaveformStore {
 
         if current_bucket.is_some() {
             self.emit_bucket_extrema(out, min_idx, min_val, max_idx, max_val);
+            prev_emitted_finite = true;
+        }
+        if let Some(exit_gap_t) = pending_exit_gap.take()
+            && prev_emitted_finite
+        {
+            out.push([exit_gap_t, f64::NAN]);
         }
 
         if hi < end && !self.gap_flags[hi] {
@@ -588,8 +613,11 @@ impl WaveformStore {
         }
         writer.write_all(b"\n")?;
 
-        let row_count = self.timestamps_sec.len();
-        for row_idx in 0..row_count {
+        let mut written_rows = 0usize;
+        for row_idx in 0..self.timestamps_sec.len() {
+            if self.gap_flags[row_idx] {
+                continue;
+            }
             write!(writer, "{}", self.timestamps_sec[row_idx])?;
             for ch in &self.channels {
                 writer.write_all(b",")?;
@@ -599,9 +627,10 @@ impl WaveformStore {
                 }
             }
             writer.write_all(b"\n")?;
+            written_rows += 1;
         }
 
-        Ok(row_count)
+        Ok(written_rows)
     }
 
     #[inline]
@@ -1355,10 +1384,10 @@ mod tests {
         let pixel_width = 10usize;
         adversarial.downsample_minmax(0, 0.0, 0.500, pixel_width, &mut out);
         assert!(
-            out.len() <= pixel_width * 5 + 2,
-            "dense gaps exceeded 5*w+2 bound: {} > {}",
+            out.len() <= pixel_width * 6 + 2,
+            "dense gaps exceeded 6*w+2 bound: {} > {}",
             out.len(),
-            pixel_width * 5 + 2
+            pixel_width * 6 + 2
         );
         assert!(!out.is_empty());
         assert!(out.first().unwrap()[1].is_finite(), "no leading NaN");
@@ -1371,6 +1400,169 @@ mod tests {
         assert!(
             out.windows(2).all(|w| w[0][0] <= w[1][0]),
             "timestamps must remain non-decreasing"
+        );
+    }
+
+    #[test]
+    fn test_export_csv_skips_internal_gap_sentinels_and_returns_real_sample_count() {
+        let mut store = WaveformStore::new(100);
+        store.push_sample_with_meta(
+            1_000_000_000,
+            &[24.5, 58.0],
+            TimeSource::DeviceSample,
+            Some(12),
+            Some(256),
+            Some(1),
+        );
+        // Sequence jump #12 -> #14 inserts an internal gap sentinel at midpoint 1.15s
+        store.push_sample_with_meta(
+            1_300_000_000,
+            &[24.7, 58.5],
+            TimeSource::DeviceSample,
+            Some(14),
+            Some(256),
+            Some(2),
+        );
+        assert_eq!(store.gaps().len(), 1);
+
+        let names = vec!["Temp".to_string(), "RH".to_string()];
+        let mut buf = Vec::new();
+        let written = store.export_csv(&mut buf, &names).unwrap();
+        assert_eq!(written, 2, "must count only real samples, not gap sentinel");
+
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text, "time_s,Temp,RH\n1,24.5,58\n1.3,24.7,58.5\n");
+    }
+
+    #[test]
+    fn test_downsample_bucketed_preserves_exit_gap_when_two_gaps_occur_in_same_bucket() {
+        // Counterexample 1: two gaps inside bucket 0 (0.0..1.0) in bucketed Min-Max path
+        let mut store = WaveformStore::new(200);
+        store.push_sample_with_meta(
+            100_000_000, // 0.1s
+            &[10.0],
+            TimeSource::HostRx,
+            Some(1),
+            Some(256),
+            Some(1),
+        );
+        // Gap #1 at 0.25s (bucket 0), sample at 0.4s (bucket 0)
+        store.push_sample_with_meta(
+            400_000_000, // 0.4s
+            &[20.0],
+            TimeSource::HostRx,
+            Some(3),
+            Some(256),
+            Some(2),
+        );
+        // Gap #2 at 0.90s (bucket 0), sample at 1.4s (bucket 1)
+        store.push_sample_with_meta(
+            1_400_000_000, // 1.4s
+            &[80.0],
+            TimeSource::HostRx,
+            Some(5),
+            Some(256),
+            Some(3),
+        );
+        // Push seq 6..=30 across 1.5s..9.5s so (hi - lo) > 2 * pixel_width (forces bucketed path)
+        for idx in 0..25u64 {
+            let seq = 6 + idx;
+            let ts_ns = 1_500_000_000 + idx * 320_000_000;
+            store.push_sample_with_meta(
+                ts_ns,
+                &[80.0 + idx as f64],
+                TimeSource::HostRx,
+                Some(seq),
+                Some(256),
+                Some(4 + idx),
+            );
+        }
+
+        let mut out = Vec::new();
+        store.downsample_minmax(0, 0.0, 10.0, 10, &mut out);
+
+        let pos_20 = out
+            .iter()
+            .position(|p| (p[0] - 0.4).abs() < 1e-9 && (p[1] - 20.0).abs() < 1e-9)
+            .expect("expected sample [0.4, 20.0]");
+        let pos_80 = out
+            .iter()
+            .position(|p| (p[0] - 1.4).abs() < 1e-9 && (p[1] - 80.0).abs() < 1e-9)
+            .expect("expected sample [1.4, 80.0]");
+        assert!(pos_20 < pos_80);
+        assert!(
+            out[pos_20 + 1..pos_80].iter().any(|p| p[1].is_nan()),
+            "must emit NaN break between [0.4, 20.0] and [1.4, 80.0], got {out:?}"
+        );
+        assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+
+        // Counterexample 2: left viewport anchor followed by gap at start of bucket 0 + exit gap at end of bucket 0
+        let mut anchored = WaveformStore::new(200);
+        anchored.push_sample_with_meta(
+            500_000_000, // 0.5s (left anchor for viewport [1.0, 11.0])
+            &[5.0],
+            TimeSource::HostRx,
+            Some(1),
+            Some(256),
+            Some(1),
+        );
+        // Gap #1 at 1.1s (bucket 0), sample at 1.7s (bucket 0)
+        anchored.push_sample_with_meta(
+            1_700_000_000, // 1.7s
+            &[20.0],
+            TimeSource::HostRx,
+            Some(3),
+            Some(256),
+            Some(2),
+        );
+        // Gap #2 at 1.9s (bucket 0), sample at 2.1s (bucket 1)
+        anchored.push_sample_with_meta(
+            2_100_000_000, // 2.1s
+            &[80.0],
+            TimeSource::HostRx,
+            Some(5),
+            Some(256),
+            Some(3),
+        );
+        for idx in 0..25u64 {
+            let seq = 6 + idx;
+            let ts_ns = 2_200_000_000 + idx * 320_000_000;
+            anchored.push_sample_with_meta(
+                ts_ns,
+                &[80.0 + idx as f64],
+                TimeSource::HostRx,
+                Some(seq),
+                Some(256),
+                Some(4 + idx),
+            );
+        }
+
+        anchored.downsample_minmax(0, 1.0, 11.0, 10, &mut out);
+        let p_anchor = out
+            .iter()
+            .position(|p| (p[0] - 0.5).abs() < 1e-9 && (p[1] - 5.0).abs() < 1e-9)
+            .expect("expected left anchor [0.5, 5.0]");
+        let p_mid = out
+            .iter()
+            .position(|p| (p[0] - 1.7).abs() < 1e-9 && (p[1] - 20.0).abs() < 1e-9)
+            .expect("expected bucket-0 sample [1.7, 20.0]");
+        let p_next = out
+            .iter()
+            .position(|p| (p[0] - 2.1).abs() < 1e-9 && (p[1] - 80.0).abs() < 1e-9)
+            .expect("expected bucket-1 sample [2.1, 80.0]");
+        assert!(
+            out[p_anchor + 1..p_mid].iter().any(|p| p[1].is_nan()),
+            "must emit NaN break between left anchor and bucket-0 sample, got {out:?}"
+        );
+        assert!(
+            out[p_mid + 1..p_next].iter().any(|p| p[1].is_nan()),
+            "must emit NaN break between bucket-0 sample and bucket-1 sample, got {out:?}"
+        );
+        assert!(out.windows(2).all(|w| w[0][0] <= w[1][0]));
+        assert!(
+            out.windows(2)
+                .all(|w| !(w[0][1].is_nan() && w[1][1].is_nan())),
+            "must never emit consecutive NaNs"
         );
     }
 }
