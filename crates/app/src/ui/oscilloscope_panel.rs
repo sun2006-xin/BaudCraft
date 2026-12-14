@@ -90,6 +90,7 @@ pub enum OscilloscopeAction {
     ClearWaveform,
     ExportCsv(PathBuf),
     SelectFrame(u64),
+    LoadGrainSiloDemo,
 }
 
 /// Bidirectional frame-selection highlight context passed from the application controller into
@@ -1225,6 +1226,7 @@ fn render_oscilloscope_panel_inner(
             ui,
             active_protocol,
             palette,
+            &mut actions,
             #[cfg(test)]
             &mut probe,
         );
@@ -2004,6 +2006,7 @@ fn render_empty_state(
     ui: &mut egui::Ui,
     active_protocol: ProtocolKind,
     palette: &ThemePalette,
+    actions: &mut Vec<OscilloscopeAction>,
     #[cfg(test)] probe: &mut Option<&mut OscilloscopeLayoutProbe>,
 ) {
     let available = ui.available_size();
@@ -2071,6 +2074,27 @@ fn render_empty_state(
                         }
                         #[cfg(not(test))]
                         drop(resp);
+                    }
+                    if active_protocol == ProtocolKind::Raw {
+                        ui.add_space(12.0);
+                        let demo_btn = egui::Button::new(
+                            RichText::new("▶ 体验「AutoLink 粮仓探杆」故障溯源演示")
+                                .strong()
+                                .color(palette.accent_fg),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(theme::CORNER_RADIUS));
+                        let demo_resp = ui.add(demo_btn).on_hover_text(
+                            "无需硬件：一键回放 38 帧真实 AutoLink v2.2.0 粮仓探杆数据，体验温湿度曲线、丢帧竖标、99%RH 突跳与 CRC 错帧溯源",
+                        );
+                        #[cfg(test)]
+                        if let Some(p) = probe.as_deref_mut() {
+                            p.record("demo_cta", demo_resp.rect);
+                        }
+                        if demo_resp.clicked() {
+                            actions.push(OscilloscopeAction::LoadGrainSiloDemo);
+                        }
                     }
                 });
             });

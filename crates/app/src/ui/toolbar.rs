@@ -1,30 +1,74 @@
-//! Top serial configuration toolbar: port discovery, VID:PID reconnect matching,
-//! preset + custom baud rate validation, framing parameters, and live DTR/RTS control.
+//! Top workbench toolbar: Serial vs Offline Replay mode switch, port discovery, VID:PID reconnect
+//! matching, preset + custom baud rate validation, framing parameters, live DTR/RTS control,
+//! offline recording playback bar, and one-click GrainSilo demo launch.
+
+use std::path::PathBuf;
 
 use baudcraft_core::{
-    DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, ProtocolKind, SerialConfig,
-    StopBitsMode, TransportState,
+    DataBits, FlowControlMode, PRESET_BAUD_RATES, ParityMode, PortInfo, ProtocolKind,
+    ReplayProgress, SerialConfig, StopBitsMode, TransportState,
 };
 use egui::{CornerRadius, RichText, Stroke, Vec2};
 
 use crate::app::WorkspacePreset;
 use crate::theme::{self, ThemeMode, ThemePalette};
 
+/// Active top-level transport operating mode in the workbench toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppTransportMode {
+    #[default]
+    Serial,
+    Replay,
+}
+
+/// Supported playback speed multipliers in the offline replay toolbar.
+pub const REPLAY_SPEED_OPTIONS: &[f64] = &[0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
+
+/// Read-only replay session state passed to [`render_toolbar`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplayToolbarView<'a> {
+    pub active: bool,
+    pub loading: bool,
+    pub source_label: Option<&'a str>,
+    pub progress: Option<ReplayProgress>,
+}
+
 /// Minimum remaining horizontal width required to right-align the utility controls
 /// (`重置布局` + theme toggle) on the current toolbar row without overlapping preceding widgets.
 pub const RIGHT_CONTROLS_MIN_WIDTH: f32 = 188.0;
 
-/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when using a preset baud rate.
-pub const SINGLE_ROW_MIN_WIDTH: f32 = 1360.0;
+pub const SINGLE_ROW_MIN_WIDTH: f32 = 1410.0;
 
-/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when the inline custom baud input is expanded (disconnected).
-pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1480.0;
+pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1510.0;
 
-/// Minimum toolbar inner width required to fit all controls cleanly on a single row
+/// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when both the inline custom baud input and the live "应用" button are visible.
-pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1540.0;
+pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1560.0;
+
+/// Minimum toolbar inner width required to fit Replay-mode controls on one row while idle.
+pub const REPLAY_IDLE_SINGLE_ROW_MIN_WIDTH: f32 = 1040.0;
+
+/// Minimum toolbar inner width required to fit Replay-mode controls on one row while a recording
+/// is actively loaded (including playback controls and interactive seek slider).
+pub const REPLAY_ACTIVE_SINGLE_ROW_MIN_WIDTH: f32 = 1480.0;
+
+/// Returns `true` when Replay mode has enough horizontal room for a single crisp toolbar row.
+#[must_use]
+pub fn should_use_single_row_replay_toolbar(available_width: f32, replay_active: bool) -> bool {
+    if !available_width.is_finite() {
+        return false;
+    }
+    let threshold = if replay_active {
+        REPLAY_ACTIVE_SINGLE_ROW_MIN_WIDTH
+    } else {
+        REPLAY_IDLE_SINGLE_ROW_MIN_WIDTH
+    };
+    available_width >= threshold
+}
 
 /// Returns `true` when `available_width` on the current toolbar row is wide enough to safely
 /// right-align the utility controls; otherwise callers must emit them inline so
@@ -59,8 +103,9 @@ pub fn should_use_single_row_toolbar(
 }
 
 /// User-triggered actions emitted by the top toolbar for the application controller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ToolbarAction {
+    SetTransportMode(AppTransportMode),
     RefreshPorts,
     Connect,
     Disconnect,
@@ -69,11 +114,19 @@ pub enum ToolbarAction {
     ApplyBaudRate(u32),
     SetProtocol(ProtocolKind),
     SetWorkspacePreset(WorkspacePreset),
+    OpenReplayFile(PathBuf),
+    LoadGrainSiloDemo,
+    ReplayPlay,
+    ReplayPause,
+    ReplaySetSpeed(f64),
+    ReplaySetLoop(bool),
+    ReplaySeekRatio(f64),
+    CloseReplay,
     ResetLayout,
     ToggleTheme,
 }
 
-/// Persistent UI state for the top serial configuration bar.
+/// Persistent UI state for the top serial & offline replay bar.
 #[derive(Debug, Clone)]
 pub struct ToolbarState {
     pub ports: Vec<PortInfo>,
@@ -83,6 +136,7 @@ pub struct ToolbarState {
     pub custom_baud_mode: bool,
     pub dtr_active: bool,
     pub rts_active: bool,
+    pub replay_seek_draft: Option<f64>,
 }
 
 impl Default for ToolbarState {
@@ -96,6 +150,7 @@ impl Default for ToolbarState {
             custom_baud_mode: !PRESET_BAUD_RATES.contains(&default_cfg.baud_rate),
             dtr_active: default_cfg.initial_dtr,
             rts_active: default_cfg.initial_rts,
+            replay_seek_draft: None,
         }
     }
 }
@@ -440,12 +495,15 @@ fn protocol_menu_label(kind: ProtocolKind) -> &'static str {
     }
 }
 
-/// Renders the top serial parameter & control bar and collects any emitted [`ToolbarAction`]s.
+/// Renders the top workbench toolbar (Serial or Offline Replay mode) and collects any emitted
+/// [`ToolbarAction`]s.
 #[allow(clippy::too_many_arguments)]
 pub fn render_toolbar(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
+    app_mode: AppTransportMode,
+    replay_view: ReplayToolbarView<'_>,
     transport_state: &TransportState,
     active_protocol: ProtocolKind,
     active_preset: WorkspacePreset,
@@ -456,6 +514,8 @@ pub fn render_toolbar(
         ui,
         state,
         config,
+        app_mode,
+        replay_view,
         transport_state,
         active_protocol,
         active_preset,
@@ -526,6 +586,327 @@ fn render_brand(
     }
     #[cfg(not(test))]
     drop(resp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mode_toggle(
+    ui: &mut egui::Ui,
+    app_mode: AppTransportMode,
+    disabled: bool,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let serial_active = app_mode == AppTransportMode::Serial;
+    let replay_active = app_mode == AppTransportMode::Replay;
+
+    let serial_btn = egui::Button::new(RichText::new("串口实时").small().color(if serial_active {
+        palette.accent_fg
+    } else {
+        palette.text_primary
+    }))
+    .fill(if serial_active {
+        palette.accent
+    } else {
+        palette.bg_elevated
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if serial_active {
+            palette.accent
+        } else {
+            palette.border
+        },
+    ))
+    .corner_radius(control_radius);
+    let serial_resp = ui
+        .add_enabled(!disabled, serial_btn)
+        .on_hover_text("实时连接物理串口收发与在线诊断");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("mode_serial", serial_resp.rect);
+    }
+    if serial_resp.clicked() && !serial_active {
+        actions.push(ToolbarAction::SetTransportMode(AppTransportMode::Serial));
+    }
+
+    let replay_btn = egui::Button::new(RichText::new("离线回放").small().color(if replay_active {
+        palette.accent_fg
+    } else {
+        palette.text_primary
+    }))
+    .fill(if replay_active {
+        palette.accent
+    } else {
+        palette.bg_elevated
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if replay_active {
+            palette.accent
+        } else {
+            palette.border
+        },
+    ))
+    .corner_radius(control_radius);
+    let replay_resp = ui
+        .add_enabled(!disabled, replay_btn)
+        .on_hover_text("加载 .bcrec / .log / .bin 录制文件或一键体验粮仓探杆离线演示");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("mode_replay", replay_resp.rect);
+    }
+    if replay_resp.clicked() && !replay_active {
+        actions.push(ToolbarAction::SetTransportMode(AppTransportMode::Replay));
+    }
+}
+
+fn format_speed_label(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 1e-6 {
+        format!("{:.0}×", speed.round())
+    } else if ((speed * 10.0) - (speed * 10.0).round()).abs() < 1e-6 {
+        format!("{speed:.1}×")
+    } else {
+        format!("{speed:.2}×")
+    }
+}
+
+fn format_duration_short(ns: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let secs = (ns as f64) / 1_000_000_000.0;
+    if secs >= 60.0 {
+        let mins = (secs / 60.0).floor();
+        let rem = secs - mins * 60.0;
+        format!("{mins:.0}m{rem:04.1}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_replay_source_buttons(
+    ui: &mut egui::Ui,
+    replay_view: ReplayToolbarView<'_>,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let open_label = if replay_view.loading {
+        "加载中..."
+    } else {
+        "打开录制"
+    };
+    let open_btn = egui::Button::new(RichText::new(open_label).color(palette.text_primary))
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(control_radius);
+    let open_hover = match replay_view.source_label {
+        Some(src) => format!("选择 .bcrec / .log / .bin 离线录制文件（当前：{src}）"),
+        None => "选择 .bcrec / .log / .bin 离线录制文件进行回放复查".to_string(),
+    };
+    let open_resp = ui
+        .add_enabled(!replay_view.loading, open_btn)
+        .on_hover_text(open_hover);
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_open", open_resp.rect);
+    }
+    if open_resp.clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .set_title("打开离线录制文件")
+            .add_filter("BaudCraft 录制/抓包", &["bcrec", "jsonl", "log", "bin"])
+            .pick_file()
+    {
+        actions.push(ToolbarAction::OpenReplayFile(path));
+    }
+
+    let demo_btn = egui::Button::new(
+        RichText::new("▶ 粮仓探杆演示")
+            .strong()
+            .color(palette.accent_fg),
+    )
+    .fill(palette.accent)
+    .stroke(Stroke::NONE)
+    .corner_radius(control_radius);
+    let demo_resp = ui
+        .add_enabled(!replay_view.loading, demo_btn)
+        .on_hover_text(
+            "一键加载内置 38 帧 AutoLink v2.2.0 粮仓探杆演示（含丢帧、99%RH 突跳与 CRC 错帧）",
+        );
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_demo", demo_resp.rect);
+    }
+    if demo_resp.clicked() {
+        actions.push(ToolbarAction::LoadGrainSiloDemo);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_replay_close_button(
+    ui: &mut egui::Ui,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let close_btn = egui::Button::new(RichText::new("关闭回放").strong().color(palette.alert_red))
+        .fill(palette.error_surface_bg())
+        .stroke(Stroke::new(1.0, palette.alert_red))
+        .corner_radius(control_radius);
+    let close_resp = ui
+        .add(close_btn)
+        .on_hover_text("停止当前离线回放并释放回放会话");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_close", close_resp.rect);
+    }
+    if close_resp.clicked() {
+        actions.push(ToolbarAction::CloseReplay);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_replay_transport_controls(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    progress: ReplayProgress,
+    slider_width: f32,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let play_btn = if progress.playing {
+        egui::Button::new(
+            RichText::new("⏸ 暂停")
+                .strong()
+                .color(palette.warning_text_fg()),
+        )
+        .fill(palette.warning_surface_bg())
+        .stroke(Stroke::new(1.0, palette.tx_amber))
+        .corner_radius(control_radius)
+    } else {
+        egui::Button::new(RichText::new("▶ 播放").strong().color(palette.rx_green))
+            .fill(palette.success_surface_bg())
+            .stroke(Stroke::new(1.0, palette.rx_green))
+            .corner_radius(control_radius)
+    };
+    let play_resp = ui.add(play_btn).on_hover_text(if progress.playing {
+        "暂停离线回放"
+    } else {
+        "开始或继续离线回放"
+    });
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_play_pause", play_resp.rect);
+    }
+    if play_resp.clicked() {
+        if progress.playing {
+            actions.push(ToolbarAction::ReplayPause);
+        } else {
+            actions.push(ToolbarAction::ReplayPlay);
+        }
+    }
+
+    let mut chosen_speed = progress.speed;
+    let speed_resp = egui::ComboBox::from_id_salt("toolbar_replay_speed")
+        .selected_text(format_speed_label(progress.speed))
+        .width(56.0)
+        .show_ui(ui, |ui| {
+            for &spd in REPLAY_SPEED_OPTIONS {
+                let is_curr = (progress.speed - spd).abs() < 1e-6;
+                if ui
+                    .selectable_label(is_curr, format_speed_label(spd))
+                    .clicked()
+                {
+                    chosen_speed = spd;
+                }
+            }
+        })
+        .response
+        .on_hover_text("调节离线回放倍速 (0.25× ~ 10×)");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_speed", speed_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(speed_resp);
+    if (chosen_speed - progress.speed).abs() > 1e-6 {
+        actions.push(ToolbarAction::ReplaySetSpeed(chosen_speed));
+    }
+
+    let mut loop_val = progress.loop_enabled;
+    let loop_resp = ui
+        .add(egui::Checkbox::new(&mut loop_val, "循环"))
+        .on_hover_text("播放到录制末尾后自动循环重播");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_loop", loop_resp.rect);
+    }
+    if loop_resp.changed() {
+        actions.push(ToolbarAction::ReplaySetLoop(loop_val));
+    }
+
+    let mut slider_ratio = state
+        .replay_seek_draft
+        .unwrap_or_else(|| progress.ratio())
+        .clamp(0.0, 1.0);
+    let slider_resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            ui.add(
+                egui::Slider::new(&mut slider_ratio, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+        })
+        .inner
+        .on_hover_text("拖动跳转到录制任意位置（跳转时自动清空旧波形并重置解码器状态）");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_slider", slider_resp.rect);
+    }
+    if slider_resp.dragged() {
+        state.replay_seek_draft = Some(slider_ratio);
+    } else if slider_resp.drag_stopped() {
+        let target = state.replay_seek_draft.take().unwrap_or(slider_ratio);
+        actions.push(ToolbarAction::ReplaySeekRatio(target.clamp(0.0, 1.0)));
+    } else if slider_resp.changed() {
+        state.replay_seek_draft = None;
+        actions.push(ToolbarAction::ReplaySeekRatio(slider_ratio.clamp(0.0, 1.0)));
+    }
+
+    let pct = (slider_ratio * 100.0).round() as u32;
+    let progress_text = if progress.total_duration_ns > 0 {
+        format!(
+            "{}/{} ({pct}% · {}/{})",
+            progress.current_index,
+            progress.total_records,
+            format_duration_short(progress.elapsed_ns),
+            format_duration_short(progress.total_duration_ns)
+        )
+    } else {
+        format!(
+            "{}/{} ({pct}%)",
+            progress.current_index, progress.total_records
+        )
+    };
+    let prog_resp = nowrap_label(
+        ui,
+        RichText::new(progress_text)
+            .small()
+            .monospace()
+            .color(palette.text_muted),
+    );
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("replay_progress", prog_resp.rect);
+    }
+    #[cfg(not(test))]
+    drop(prog_resp);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -644,7 +1025,7 @@ fn render_baud_group(
         .add_enabled_ui(!is_connecting, |ui| {
             egui::ComboBox::from_id_salt("toolbar_baud_preset")
                 .selected_text(baud_combo_label)
-                .width(if show_custom_input { 74.0 } else { 84.0 })
+                .width(if show_custom_input { 66.0 } else { 84.0 })
                 .show_ui(ui, |ui| {
                     for &rate in PRESET_BAUD_RATES {
                         let selected = !state.custom_baud_mode
@@ -695,7 +1076,7 @@ fn render_baud_group(
                 ui.add_enabled(
                     !is_connecting,
                     egui::TextEdit::singleline(&mut state.baud_input)
-                        .desired_width(74.0)
+                        .desired_width(64.0)
                         .frame(egui::Frame::NONE)
                         .hint_text("自定义 bps"),
                 )
@@ -813,7 +1194,7 @@ fn render_framing_group(
         drop(stop_resp);
 
         let flow_label = flow_control_label(config.flow_control);
-        let flow_width = 96.0;
+        let flow_width = 92.0;
         let flow_resp = ui
             .allocate_ui_with_layout(
                 Vec2::new(flow_width, ui.spacing().interact_size.y),
@@ -944,13 +1325,7 @@ fn render_primary_cta(
             actions.push(ToolbarAction::Disconnect);
         }
     } else if is_connecting {
-        let connecting_fg = if palette.is_dark() {
-            palette.tx_amber
-        } else {
-            // Deep amber-800 delivers >= 7:1 contrast on the Light warning surface without
-            // `add_enabled(false)` dimming.
-            egui::Color32::from_rgb(0x92, 0x40, 0x0E)
-        };
+        let connecting_fg = palette.warning_text_fg();
         let resp = ui
             .add(
                 egui::Button::new(RichText::new("连接中...").strong().color(connecting_fg))
@@ -1024,7 +1399,7 @@ fn render_protocol_and_preset_group(
         .add_enabled_ui(!is_connecting, |ui| {
             egui::ComboBox::from_id_salt("toolbar_protocol_combo")
                 .selected_text(protocol_short_label(active_protocol))
-                .width(92.0)
+                .width(86.0)
                 .show_ui(ui, |ui| {
                     for kind in [
                         ProtocolKind::Raw,
@@ -1062,7 +1437,7 @@ fn render_protocol_and_preset_group(
     let mut selected_preset = active_preset;
     let preset_combo_resp = egui::ComboBox::from_id_salt("toolbar_workspace_preset")
         .selected_text(active_preset.label())
-        .width(82.0)
+        .width(76.0)
         .show_ui(ui, |ui| {
             for preset in WorkspacePreset::ALL {
                 ui.selectable_value(&mut selected_preset, preset, preset.label());
@@ -1174,6 +1549,8 @@ fn render_toolbar_inner(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
+    app_mode: AppTransportMode,
+    replay_view: ReplayToolbarView<'_>,
     transport_state: &TransportState,
     active_protocol: ProtocolKind,
     active_preset: WorkspacePreset,
@@ -1184,10 +1561,191 @@ fn render_toolbar_inner(
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
     let is_connecting = matches!(transport_state, TransportState::Connecting);
-    let params_editable = !is_connected && !is_connecting;
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
-    let show_custom_input = state.custom_baud_mode || state.baud_error.is_some();
     let total_width = ui.available_width();
+
+    if app_mode == AppTransportMode::Replay {
+        let single_row = should_use_single_row_replay_toolbar(total_width, replay_view.active);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.used_single_row = single_row;
+        }
+
+        if single_row {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                render_brand(
+                    ui,
+                    palette,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_mode_toggle(
+                    ui,
+                    app_mode,
+                    replay_view.loading,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_replay_source_buttons(
+                    ui,
+                    replay_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                if replay_view.active
+                    && let Some(progress) = replay_view.progress
+                {
+                    ui.separator();
+                    let slider_w = (total_width * 0.08).clamp(84.0, 140.0);
+                    render_replay_transport_controls(
+                        ui,
+                        state,
+                        progress,
+                        slider_w,
+                        control_radius,
+                        palette,
+                        &mut actions,
+                        #[cfg(test)]
+                        &mut probe,
+                    );
+                    render_replay_close_button(
+                        ui,
+                        control_radius,
+                        palette,
+                        &mut actions,
+                        #[cfg(test)]
+                        &mut probe,
+                    );
+                }
+                ui.separator();
+                render_protocol_and_preset_group(
+                    ui,
+                    active_protocol,
+                    active_preset,
+                    replay_view.loading,
+                    false,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                render_utility_buttons(
+                    ui,
+                    theme_mode,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+        } else {
+            // Balanced two-row Replay layout for standard (1280px) & compact (860..900px) windows
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                render_brand(
+                    ui,
+                    palette,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_mode_toggle(
+                    ui,
+                    app_mode,
+                    replay_view.loading,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_replay_source_buttons(
+                    ui,
+                    replay_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                if replay_view.active {
+                    render_replay_close_button(
+                        ui,
+                        control_radius,
+                        palette,
+                        &mut actions,
+                        #[cfg(test)]
+                        &mut probe,
+                    );
+                }
+                render_utility_buttons(
+                    ui,
+                    theme_mode,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                if replay_view.active
+                    && let Some(progress) = replay_view.progress
+                {
+                    let slider_w = (total_width * 0.14).clamp(90.0, 180.0);
+                    render_replay_transport_controls(
+                        ui,
+                        state,
+                        progress,
+                        slider_w,
+                        control_radius,
+                        palette,
+                        &mut actions,
+                        #[cfg(test)]
+                        &mut probe,
+                    );
+                    ui.separator();
+                }
+                render_protocol_and_preset_group(
+                    ui,
+                    active_protocol,
+                    active_preset,
+                    replay_view.loading,
+                    true,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+        }
+
+        return actions;
+    }
+
+    let params_editable = !is_connected && !is_connecting;
+    let show_custom_input = state.custom_baud_mode || state.baud_error.is_some();
     let single_row = should_use_single_row_toolbar(total_width, show_custom_input, is_connected);
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
@@ -1196,17 +1754,28 @@ fn render_toolbar_inner(
 
     if single_row {
         let port_combo_width = if show_custom_input {
-            (total_width * 0.095).clamp(124.0, 168.0)
+            (total_width * 0.07).clamp(96.0, 140.0)
         } else {
-            (total_width * 0.11).clamp(136.0, 180.0)
+            (total_width * 0.09).clamp(112.0, 160.0)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
             render_brand(
                 ui,
                 palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_mode_toggle(
+                ui,
+                app_mode,
+                is_connecting,
+                control_radius,
+                palette,
+                &mut actions,
                 #[cfg(test)]
                 &mut probe,
             );
@@ -1296,20 +1865,31 @@ fn render_toolbar_inner(
         });
     } else {
         // Balanced semantic two-row layout for standard (1280px) & compact (<= 1024px) windows:
-        // Row 1: Core connection controls + right-aligned layout/theme utility actions.
+        // Row 1: Brand + mode switcher + core connection controls + right-aligned utility actions.
         // Row 2: Serial framing parameters, DTR/RTS lines, protocol decoder, and workspace preset.
         let port_combo_width = if show_custom_input {
-            (total_width * 0.12).clamp(112.0, 156.0)
+            (total_width * 0.11).clamp(100.0, 148.0)
         } else {
-            (total_width * 0.14).clamp(120.0, 176.0)
+            (total_width * 0.125).clamp(108.0, 168.0)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
             render_brand(
                 ui,
                 palette,
+                #[cfg(test)]
+                &mut probe,
+            );
+            ui.separator();
+            render_mode_toggle(
+                ui,
+                app_mode,
+                is_connecting,
+                control_radius,
+                palette,
+                &mut actions,
                 #[cfg(test)]
                 &mut probe,
             );
@@ -1369,7 +1949,7 @@ fn render_toolbar_inner(
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
 
             render_framing_group(
                 ui,
@@ -1881,6 +2461,8 @@ mod tests {
                             ui,
                             &mut state,
                             &mut config,
+                            AppTransportMode::Serial,
+                            ReplayToolbarView::default(),
                             &transport_state,
                             ProtocolKind::FireWater,
                             WorkspacePreset::Workbench,
@@ -1994,5 +2576,118 @@ mod tests {
             saw_right_aligned && saw_inline_fallback,
             "expected layout scenarios to exercise both right-align ({saw_right_aligned}) and inline-wrap fallback ({saw_inline_fallback}) branches"
         );
+    }
+
+    #[test]
+    fn test_toolbar_replay_mode_headless_zero_overlap_across_window_sizes() {
+        let active_progress = ReplayProgress {
+            current_index: 23,
+            total_records: 38,
+            elapsed_ns: 3_450_000_000,
+            total_duration_ns: 5_700_000_000,
+            playing: true,
+            speed: 1.0,
+            loop_enabled: false,
+        };
+        let scenarios = [
+            ("replay_idle_860", 860.0_f32, false),
+            ("replay_active_860", 860.0_f32, true),
+            ("replay_idle_900", 900.0_f32, false),
+            ("replay_active_900", 900.0_f32, true),
+            ("replay_idle_1280", 1280.0_f32, false),
+            ("replay_active_1280", 1280.0_f32, true),
+            ("replay_active_1600", 1600.0_f32, true),
+            ("replay_active_1920", 1920.0_f32, true),
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (label, viewport_width, is_active) in scenarios {
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, mode);
+                let palette = ThemePalette::for_mode(mode);
+                let mut state = ToolbarState::default();
+                let mut config = SerialConfig::default();
+                let replay_view = ReplayToolbarView {
+                    active: is_active,
+                    loading: false,
+                    source_label: is_active.then_some("粮仓探杆演示 (AutoLink v2.2.0)"),
+                    progress: is_active.then_some(active_progress),
+                };
+
+                let screen_rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(viewport_width, 820.0),
+                );
+                let mut probe = ToolbarLayoutProbe::default();
+                let mut panel_rect = egui::Rect::NOTHING;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let resp = egui::Panel::top("test_replay_toolbar")
+                            .frame(
+                                egui::Frame::side_top_panel(ui.style())
+                                    .fill(palette.bg_panel)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                            )
+                            .show(ui, |ui| {
+                                render_toolbar_inner(
+                                    ui,
+                                    &mut state,
+                                    &mut config,
+                                    AppTransportMode::Replay,
+                                    replay_view,
+                                    &TransportState::Disconnected,
+                                    ProtocolKind::CustomTemplate,
+                                    WorkspacePreset::Workbench,
+                                    mode,
+                                    &palette,
+                                    Some(&mut probe),
+                                )
+                            });
+                        panel_rect = resp.response.rect;
+                    },
+                );
+                out.textures_delta.clear();
+
+                for (name, rect) in &probe.controls {
+                    assert!(
+                        rect.left() >= panel_rect.left() - 0.5
+                            && rect.right() <= panel_rect.right() + 0.5,
+                        "{mode:?} {label}: control '{name}' overflowed panel: rect={rect:?}, panel={panel_rect:?}"
+                    );
+                }
+                for i in 0..probe.controls.len() {
+                    for j in (i + 1)..probe.controls.len() {
+                        let (na, ra) = probe.controls[i];
+                        let (nb, rb) = probe.controls[j];
+                        assert!(
+                            !ra.intersects(rb),
+                            "{mode:?} {label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        );
+                    }
+                }
+                if viewport_width >= 1600.0 {
+                    assert_eq!(
+                        probe.row_count(),
+                        1,
+                        "{mode:?} {label}: wide replay toolbar must stay single-row, got {} rows ({:?})",
+                        probe.row_count(),
+                        probe.controls
+                    );
+                } else if is_active && viewport_width >= 900.0 {
+                    assert_eq!(
+                        probe.row_count(),
+                        2,
+                        "{mode:?} {label}: active replay toolbar at {viewport_width}px must be balanced 2-row, got {} rows ({:?})",
+                        probe.row_count(),
+                        probe.controls
+                    );
+                }
+            }
+        }
     }
 }

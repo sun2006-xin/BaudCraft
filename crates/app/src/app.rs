@@ -2,24 +2,31 @@
 //! non-blocking serial open/reconnect lifecycle, per-frame 4ms RX drain, and global shortcut guard.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use baudcraft_core::{
-    DecodedEvent, DecodedFrameRecord, FrameHistoryStore, PortInfo, ProtocolKind, SerialConfig,
+    DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES, PortInfo,
+    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, SerialConfig,
     TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
+    build_grainsilo_demo_records,
 };
-use baudcraft_protocols::create_codec;
+use baudcraft_protocols::try_create_codec_with_template;
 use baudcraft_transports::{
-    RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts, enumerate_serial_ports,
-    open_serial_transport,
+    GenericTransportParts, RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts,
+    enumerate_serial_ports, open_replay_from_records, open_replay_transport, open_serial_transport,
 };
 use egui::{ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
 use crate::theme::{self, ThemeMode, ThemePalette};
+use crate::ui::frame_inspector_panel::{
+    FrameInspectorAction, FrameInspectorState, render_frame_inspector_panel,
+};
 use crate::ui::oscilloscope_panel::{
     HighlightedFrame, OscilloscopeAction, OscilloscopeState, export_waveform_csv,
     render_oscilloscope_panel,
@@ -31,7 +38,9 @@ use crate::ui::status_bar::{
     DiskLogFormat, StatusBarAction, StatusBarState, StatusNotice, StatusSnapshot, render_status_bar,
 };
 use crate::ui::terminal_panel::{TerminalAction, TerminalPanelState, render_terminal_panel};
-use crate::ui::toolbar::{ToolbarAction, ToolbarState, render_toolbar};
+use crate::ui::toolbar::{
+    AppTransportMode, ReplayToolbarView, ToolbarAction, ToolbarState, render_toolbar,
+};
 use crate::win_dwm;
 
 /// Maximum per-frame time budget spent draining queued RX chunks into [`TerminalBuffer`].
@@ -45,6 +54,7 @@ pub enum PanelTab {
     Terminal,
     SendControl,
     Oscilloscope,
+    FrameInspector,
 }
 
 impl PanelTab {
@@ -54,6 +64,7 @@ impl PanelTab {
             Self::Terminal => "收发终端",
             Self::SendControl => "发送控制",
             Self::Oscilloscope => "波形显示器",
+            Self::FrameInspector => "协议帧检视",
         }
     }
 
@@ -64,6 +75,9 @@ impl PanelTab {
             Self::SendControl => ViewportId::from_hash_of("baudcraft_detached_send_viewport"),
             Self::Oscilloscope => {
                 ViewportId::from_hash_of("baudcraft_detached_oscilloscope_viewport")
+            }
+            Self::FrameInspector => {
+                ViewportId::from_hash_of("baudcraft_detached_frame_inspector_viewport")
             }
         }
     }
@@ -141,10 +155,18 @@ struct PendingOpen {
     rx: std::sync::mpsc::Receiver<Result<(SerialConfig, TransportParts), TransportError>>,
 }
 
+struct PendingReplayOpen {
+    attempt_id: u64,
+    source_label: String,
+    rx: std::sync::mpsc::Receiver<Result<GenericTransportParts, TransportError>>,
+}
+
 /// Main `eframe::App` state for the BaudCraft Serial Workbench.
 pub struct BaudCraftApp {
+    app_mode: AppTransportMode,
     config: SerialConfig,
     protocol_kind: ProtocolKind,
+    active_template: ProtocolTemplate,
     last_waveform_protocol: Option<ProtocolKind>,
     waveform_origin_ns: Option<u64>,
     waveform_origin_time_source: Option<TimeSource>,
@@ -153,7 +175,10 @@ pub struct BaudCraftApp {
     transport_state: TransportState,
     session: Option<SessionEngine>,
     pending_open: Option<PendingOpen>,
+    pending_replay_open: Option<PendingReplayOpen>,
     next_open_attempt_id: u64,
+    replay_source_label: Option<String>,
+    cached_replay_progress: Option<ReplayProgress>,
     terminal_buffer: TerminalBuffer,
     waveform_store: WaveformStore,
     frame_history: FrameHistoryStore,
@@ -162,6 +187,7 @@ pub struct BaudCraftApp {
     terminal_state: TerminalPanelState,
     send_state: SendPanelState,
     oscilloscope_state: OscilloscopeState,
+    frame_inspector_state: FrameInspectorState,
     status_state: StatusBarState,
     cached_stats: SessionStatsSnapshot,
     cached_log_dropped: u64,
@@ -196,9 +222,13 @@ impl BaudCraftApp {
             ));
 
         let workspace_preset = WorkspacePreset::default();
+        let active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let frame_inspector_state = FrameInspectorState::from_template(&active_template);
         let mut app = Self {
+            app_mode: AppTransportMode::default(),
             config: SerialConfig::default(),
             protocol_kind: ProtocolKind::default(),
+            active_template,
             last_waveform_protocol: None,
             waveform_origin_ns: None,
             waveform_origin_time_source: None,
@@ -207,7 +237,10 @@ impl BaudCraftApp {
             transport_state: TransportState::Disconnected,
             session: None,
             pending_open: None,
+            pending_replay_open: None,
             next_open_attempt_id: 1,
+            replay_source_label: None,
+            cached_replay_progress: None,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
             frame_history: FrameHistoryStore::default(),
@@ -216,6 +249,7 @@ impl BaudCraftApp {
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
             oscilloscope_state: OscilloscopeState::new(),
+            frame_inspector_state,
             status_state: StatusBarState::default(),
             cached_stats: SessionStatsSnapshot::default(),
             cached_log_dropped: 0,
@@ -428,12 +462,401 @@ impl BaudCraftApp {
         }
     }
 
+    fn build_codec_for(
+        &self,
+        kind: ProtocolKind,
+    ) -> Result<Option<Box<dyn ProtocolCodec>>, String> {
+        try_create_codec_with_template(kind, Some(self.active_template.clone()))
+    }
+
+    fn switch_transport_mode(&mut self, mode: AppTransportMode) {
+        if self.app_mode == mode {
+            return;
+        }
+        self.pending_open = None;
+        self.pending_replay_open = None;
+        self.shutdown_active_session();
+        self.replay_source_label = None;
+        self.cached_replay_progress = None;
+        self.toolbar_state.replay_seek_draft = None;
+        self.transport_state = TransportState::Disconnected;
+        self.app_mode = mode;
+        let label = match mode {
+            AppTransportMode::Serial => "串口实时模式",
+            AppTransportMode::Replay => "离线回放模式",
+        };
+        self.status_state.notice = Some(StatusNotice::info(format!("已切换至{label}")));
+    }
+
+    fn initiate_open_replay_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.app_mode = AppTransportMode::Replay;
+        self.pending_open = None;
+        self.pending_replay_open = None;
+        self.shutdown_active_session();
+        self.replay_source_label = None;
+        self.cached_replay_progress = None;
+        self.toolbar_state.replay_seek_draft = None;
+        self.transport_state = TransportState::Connecting;
+
+        let source_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| path.display().to_string(), ToString::to_string);
+        self.status_state.notice = Some(StatusNotice::info(format!(
+            "正在后台加载录制文件 {source_label}..."
+        )));
+
+        let attempt_id = self.next_open_attempt_id;
+        self.next_open_attempt_id = self.next_open_attempt_id.saturating_add(1);
+
+        let replay_cfg = ReplayConfig {
+            path: path.to_string_lossy().into_owned(),
+            ..ReplayConfig::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wakeup = self.build_repaint_hook(ctx);
+
+        match thread::Builder::new()
+            .name("baudcraft-load-replay".to_string())
+            .spawn(move || {
+                let outcome = open_replay_transport(&replay_cfg);
+                if let Err(send_err) = tx.send(outcome) {
+                    drop(send_err);
+                }
+                wakeup();
+            }) {
+            Ok(_join_handle) => {
+                self.pending_replay_open = Some(PendingReplayOpen {
+                    attempt_id,
+                    source_label,
+                    rx,
+                });
+            }
+            Err(err) => {
+                let transport_err = TransportError::Io(format!("无法启动录制文件加载线程: {err}"));
+                self.transport_state = TransportState::Error(transport_err.clone());
+                self.status_state.notice = Some(StatusNotice::error(transport_err.to_string()));
+            }
+        }
+    }
+
+    fn activate_replay_session(
+        &mut self,
+        ctx: &egui::Context,
+        source_label: String,
+        parts: GenericTransportParts,
+        auto_play: bool,
+    ) {
+        self.pending_open = None;
+        self.pending_replay_open = None;
+        self.shutdown_active_session();
+        self.clear_waveform();
+        self.terminal_buffer.clear();
+        self.terminal_state.selection.clear();
+
+        let session = SessionEngine::spawn_with_controls_default(parts);
+        session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+
+        let mut protocol_apply_err: Option<String> = None;
+        if self.protocol_kind != ProtocolKind::Raw {
+            match self.build_codec_for(self.protocol_kind) {
+                Ok(codec) => {
+                    if let Err(err) = session.set_codec(self.protocol_kind, codec) {
+                        self.protocol_kind = session.active_protocol();
+                        protocol_apply_err = Some(err.to_string());
+                    }
+                }
+                Err(err) => {
+                    self.protocol_kind = session.active_protocol();
+                    protocol_apply_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(ctrl) = session.replay_control() {
+            if auto_play {
+                ctrl.play();
+            }
+            self.cached_replay_progress = Some(ctrl.progress());
+        } else {
+            self.cached_replay_progress = None;
+        }
+
+        self.replay_source_label = Some(source_label.clone());
+        self.toolbar_state.replay_seek_draft = None;
+        self.session = Some(session);
+        self.transport_state = TransportState::Connected;
+        self.cached_stats = SessionStatsSnapshot::default();
+        self.cached_log_dropped = 0;
+        self.cached_log_errors = 0;
+        self.cached_is_logging = false;
+        self.cached_periodic_running = false;
+        self.status_state.notice = if let Some(err) = protocol_apply_err {
+            Some(StatusNotice::error(format!(
+                "已加载离线回放「{source_label}」，但应用协议失败: {err}"
+            )))
+        } else {
+            Some(StatusNotice::info(format!(
+                "已启动离线回放：{source_label}"
+            )))
+        };
+        self.request_repaint_all_viewports(ctx);
+    }
+
+    /// Launches the built-in 38-frame AutoLink v2.2.0 GrainSilo SHT31 diagnostic demonstration
+    /// in offline replay mode with zero temporary files.
+    pub fn start_grainsilo_demo(&mut self, ctx: &egui::Context) {
+        self.start_grainsilo_demo_with_speed(ctx, 1.0);
+    }
+
+    fn start_grainsilo_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
+        self.app_mode = AppTransportMode::Replay;
+        self.active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        self.frame_inspector_state
+            .sync_from_template(&self.active_template);
+        self.protocol_kind = ProtocolKind::CustomTemplate;
+
+        // Ensure both Waveform Plotter and Frame Inspector are visible for side-by-side traceback
+        if !dock_contains_tab(&self.dock_state, PanelTab::Oscilloscope)
+            || !dock_contains_tab(&self.dock_state, PanelTab::FrameInspector)
+        {
+            self.apply_workspace_preset(WorkspacePreset::Workbench);
+        }
+
+        let cfg = ReplayConfig {
+            speed,
+            ..ReplayConfig::default()
+        };
+        match open_replay_from_records(build_grainsilo_demo_records(), &cfg) {
+            Ok(parts) => {
+                self.activate_replay_session(
+                    ctx,
+                    "粮仓探杆演示 (AutoLink v2.2.0)".to_string(),
+                    parts,
+                    true,
+                );
+            }
+            Err(err) => {
+                self.transport_state = TransportState::Error(err.clone());
+                self.status_state.notice =
+                    Some(StatusNotice::error(format!("启动粮仓探杆演示失败: {err}")));
+            }
+        }
+    }
+
+    fn seek_replay(&mut self, ratio: f64) {
+        let clamped = ratio.clamp(0.0, 1.0);
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let Some(ctrl) = session.replay_control() else {
+            return;
+        };
+        let was_playing = ctrl.is_playing();
+        ctrl.pause();
+
+        if let Err(err) = ctrl.seek_ratio(clamped) {
+            if was_playing {
+                ctrl.play();
+            }
+            self.status_state.notice =
+                Some(StatusNotice::error(format!("回放进度跳转失败: {err}")));
+            return;
+        }
+
+        // Rebuild a fresh codec so decoder parser state / sequence trackers reset cleanly and
+        // `SessionEngine::set_codec` bumps `active_codec_gen`, discarding any pre-seek events.
+        let codec_reset_err = match self.build_codec_for(self.protocol_kind) {
+            Ok(fresh_codec) => session
+                .set_codec(self.protocol_kind, fresh_codec)
+                .err()
+                .map(|e| e.to_string()),
+            Err(err) => Some(err),
+        };
+
+        self.clear_waveform();
+        self.toolbar_state.replay_seek_draft = None;
+
+        if was_playing {
+            ctrl.play();
+        }
+        self.cached_replay_progress = Some(ctrl.progress());
+
+        if let Some(err) = codec_reset_err {
+            self.status_state.notice = Some(StatusNotice::error(format!(
+                "回放跳转后重置协议解码器失败: {err}"
+            )));
+        }
+    }
+
+    fn close_replay_session(&mut self) {
+        self.pending_replay_open = None;
+        self.shutdown_active_session();
+        self.replay_source_label = None;
+        self.cached_replay_progress = None;
+        self.toolbar_state.replay_seek_draft = None;
+        self.transport_state = TransportState::Disconnected;
+        self.status_state.notice = Some(StatusNotice::info("已关闭离线回放"));
+    }
+
+    fn apply_custom_template(&mut self, template: ProtocolTemplate) {
+        if let Err(err) = template.validate() {
+            self.status_state.notice = Some(StatusNotice::error(format!("模板校验失败: {err}")));
+            return;
+        }
+        let template_name = template.name.clone();
+        self.active_template = template.clone();
+        self.frame_inspector_state
+            .sync_from_template(&self.active_template);
+        self.protocol_kind = ProtocolKind::CustomTemplate;
+
+        if let Some(ref session) = self.session {
+            match self.build_codec_for(ProtocolKind::CustomTemplate) {
+                Ok(codec) => match session.set_codec(ProtocolKind::CustomTemplate, codec) {
+                    Ok(()) => {
+                        self.clear_waveform();
+                        self.status_state.notice = Some(StatusNotice::info(format!(
+                            "已应用自定义协议模板「{template_name}」并热切换解码器"
+                        )));
+                    }
+                    Err(err) => {
+                        self.protocol_kind = session.active_protocol();
+                        self.status_state.notice = Some(StatusNotice::error(format!(
+                            "热切换模板「{template_name}」失败: {err}"
+                        )));
+                    }
+                },
+                Err(err) => {
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "构建模板「{template_name}」解码器失败: {err}"
+                    )));
+                }
+            }
+        } else {
+            self.clear_waveform();
+            self.status_state.notice = Some(StatusNotice::info(format!(
+                "已应用自定义协议模板「{template_name}」（打开串口或回放后自动生效）"
+            )));
+        }
+    }
+
+    fn import_template_json(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入协议模板失败：无法打开文件 {display_path} ({err})"
+                )));
+                return;
+            }
+        };
+        let mut raw = Vec::new();
+        let limit = (MAX_TEMPLATE_JSON_BYTES as u64).saturating_add(1);
+        if let Err(err) = file.take(limit).read_to_end(&mut raw) {
+            self.status_state.notice = Some(StatusNotice::error(format!(
+                "导入协议模板失败：读取文件 {display_path} 出错 ({err})"
+            )));
+            return;
+        }
+        if raw.len() > MAX_TEMPLATE_JSON_BYTES {
+            self.status_state.notice = Some(StatusNotice::error(format!(
+                "导入协议模板失败：文件 {display_path} 超出最大限制 ({MAX_TEMPLATE_JSON_BYTES} 字节)"
+            )));
+            return;
+        }
+        let text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入协议模板失败：{display_path} 不是有效的 UTF-8 文本 ({err})"
+                )));
+                return;
+            }
+        };
+        match ProtocolTemplate::from_json_str(&text) {
+            Ok(tpl) => self.apply_custom_template(tpl),
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入协议模板失败 ({display_path}): {err}"
+                )));
+            }
+        }
+    }
+
+    fn export_template_json(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        match self.active_template.to_json_pretty() {
+            Ok(json) => match std::fs::write(&path, json) {
+                Ok(()) => {
+                    self.status_state.notice = Some(StatusNotice::info(format!(
+                        "已导出协议模板「{}」至 {display_path}",
+                        self.active_template.name
+                    )));
+                }
+                Err(err) => {
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "导出协议模板至 {display_path} 失败: {err}"
+                    )));
+                }
+            },
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导出协议模板失败（当前模板校验未通过）: {err}"
+                )));
+            }
+        }
+    }
+
+    fn handle_frame_inspector_actions(&mut self, actions: Vec<FrameInspectorAction>) {
+        for action in actions {
+            match action {
+                FrameInspectorAction::SelectFrame(fid) => {
+                    self.selected_frame_id = Some(fid);
+                    if self
+                        .oscilloscope_state
+                        .selected_sample
+                        .is_some_and(|(_, sample)| sample.frame_id != Some(fid))
+                    {
+                        self.oscilloscope_state.selected_sample = None;
+                    }
+                    let detail = self
+                        .frame_history
+                        .find_by_frame_id(fid)
+                        .map(DecodedFrameRecord::summary)
+                        .unwrap_or_else(|| format!("F#{fid}"));
+                    self.status_state.notice =
+                        Some(StatusNotice::info(format!("已选中协议帧 {detail}")));
+                }
+                FrameInspectorAction::ClearFrames => {
+                    self.frame_history.clear();
+                    self.selected_frame_id = None;
+                    self.frame_inspector_state.on_frames_cleared();
+                    self.status_state.notice = Some(StatusNotice::info("已清空协议帧历史"));
+                }
+                FrameInspectorAction::ApplyTemplate(tpl) => {
+                    self.apply_custom_template(tpl);
+                }
+                FrameInspectorAction::ResetBuiltinAutoLinkTemplate => {
+                    self.apply_custom_template(ProtocolTemplate::autolink_v22_grainsilo_probe());
+                }
+                FrameInspectorAction::ImportTemplateJson(path) => {
+                    self.import_template_json(path);
+                }
+                FrameInspectorAction::ExportTemplateJson(path) => {
+                    self.export_template_json(path);
+                }
+            }
+        }
+    }
+
     fn shutdown_active_session(&mut self) {
         if let Some(session) = self.session.take() {
             session.shutdown_and_flush();
         }
         self.cached_is_logging = false;
         self.cached_periodic_running = false;
+        self.cached_replay_progress = None;
     }
 
     /// Drains control-plane state transitions and bounded-budget RX chunks from the active
@@ -514,6 +937,7 @@ impl BaudCraftApp {
                 self.cached_log_errors = session.log_errors();
                 self.cached_is_logging = session.is_logging();
                 self.cached_periodic_running = session.is_periodic_tx_running();
+                self.cached_replay_progress = session.replay_control().map(|c| c.progress());
                 active_traffic = self.cached_stats.rx_bps > 0.0 || self.cached_stats.tx_bps > 0.0;
             }
         }
@@ -548,6 +972,7 @@ impl BaudCraftApp {
             }
             self.cached_periodic_running = false;
             self.cached_is_logging = false;
+            self.cached_replay_progress = None;
             self.transport_state = TransportState::Error(err);
             needs_immediate_repaint = true;
             active_traffic = false;
@@ -565,13 +990,20 @@ impl BaudCraftApp {
                     self.pending_open = None;
                     let session = SessionEngine::spawn_default(parts);
                     session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
-                    let mut protocol_apply_err: Option<TransportError> = None;
-                    if self.protocol_kind != ProtocolKind::Raw
-                        && let Err(err) =
-                            session.set_codec(self.protocol_kind, create_codec(self.protocol_kind))
-                    {
-                        self.protocol_kind = session.active_protocol();
-                        protocol_apply_err = Some(err);
+                    let mut protocol_apply_err: Option<String> = None;
+                    if self.protocol_kind != ProtocolKind::Raw {
+                        match self.build_codec_for(self.protocol_kind) {
+                            Ok(codec) => {
+                                if let Err(err) = session.set_codec(self.protocol_kind, codec) {
+                                    self.protocol_kind = session.active_protocol();
+                                    protocol_apply_err = Some(err.to_string());
+                                }
+                            }
+                            Err(err) => {
+                                self.protocol_kind = session.active_protocol();
+                                protocol_apply_err = Some(err);
+                            }
+                        }
                     }
                     self.config = opened_cfg;
                     self.toolbar_state
@@ -622,11 +1054,45 @@ impl BaudCraftApp {
             }
         }
 
+        // 1b. Poll asynchronous replay-file load completion
+        if let Some(pending) = self.pending_replay_open.as_ref() {
+            let attempt_id = pending.attempt_id;
+            let source_label = pending.source_label.clone();
+            match pending.rx.try_recv() {
+                Ok(Ok(parts)) => {
+                    self.pending_replay_open = None;
+                    self.activate_replay_session(ctx, source_label, parts, true);
+                }
+                Ok(Err(err)) => {
+                    self.pending_replay_open = None;
+                    self.transport_state = TransportState::Error(err.clone());
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "加载录制文件 {source_label} 失败: {err}"
+                    )));
+                    self.request_repaint_all_viewports(ctx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_replay_open = None;
+                    let err = TransportError::Io(format!(
+                        "录制文件加载线程 (#{attempt_id}) 异常终止，未返回结果"
+                    ));
+                    self.transport_state = TransportState::Error(err.clone());
+                    self.status_state.notice = Some(StatusNotice::error(err.to_string()));
+                }
+            }
+        }
+
         // 2. Drain control-plane state transitions and bounded-budget RX chunks
         let (needs_immediate_repaint, active_traffic) = self.poll_active_session_events();
 
         if needs_immediate_repaint {
             self.request_repaint_all_viewports(ctx);
+        } else if self.cached_replay_progress.is_some_and(|p| p.playing) {
+            // Smoothly update offline replay progress bar & elapsed time between inter-frame gaps
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if active_traffic {
             // Smoothly decay 1-second sliding throughput window back to 0 B/s after burst ends
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -636,6 +1102,7 @@ impl BaudCraftApp {
     fn handle_toolbar_actions(&mut self, ctx: &egui::Context, actions: Vec<ToolbarAction>) {
         for action in actions {
             match action {
+                ToolbarAction::SetTransportMode(mode) => self.switch_transport_mode(mode),
                 ToolbarAction::RefreshPorts => self.refresh_ports(),
                 ToolbarAction::Connect => self.initiate_connect(ctx),
                 ToolbarAction::Disconnect => self.disconnect(),
@@ -695,6 +1162,68 @@ impl BaudCraftApp {
                 ToolbarAction::SetWorkspacePreset(preset) => {
                     self.apply_workspace_preset(preset);
                 }
+                ToolbarAction::OpenReplayFile(path) => {
+                    self.initiate_open_replay_file(ctx, path);
+                }
+                ToolbarAction::LoadGrainSiloDemo => {
+                    self.start_grainsilo_demo(ctx);
+                }
+                ToolbarAction::ReplayPlay => {
+                    if let Some(ctrl) = self
+                        .session
+                        .as_ref()
+                        .and_then(SessionEngine::replay_control)
+                    {
+                        ctrl.play();
+                        self.cached_replay_progress = Some(ctrl.progress());
+                        self.request_repaint_all_viewports(ctx);
+                    }
+                }
+                ToolbarAction::ReplayPause => {
+                    if let Some(ctrl) = self
+                        .session
+                        .as_ref()
+                        .and_then(SessionEngine::replay_control)
+                    {
+                        ctrl.pause();
+                        self.cached_replay_progress = Some(ctrl.progress());
+                        self.request_repaint_all_viewports(ctx);
+                    }
+                }
+                ToolbarAction::ReplaySetSpeed(speed) => {
+                    if let Some(ctrl) = self
+                        .session
+                        .as_ref()
+                        .and_then(SessionEngine::replay_control)
+                    {
+                        match ctrl.set_speed(speed) {
+                            Ok(()) => {
+                                self.cached_replay_progress = Some(ctrl.progress());
+                            }
+                            Err(err) => {
+                                self.status_state.notice =
+                                    Some(StatusNotice::error(format!("设置回放倍速失败: {err}")));
+                            }
+                        }
+                    }
+                }
+                ToolbarAction::ReplaySetLoop(enabled) => {
+                    if let Some(ctrl) = self
+                        .session
+                        .as_ref()
+                        .and_then(SessionEngine::replay_control)
+                    {
+                        ctrl.set_loop_enabled(enabled);
+                        self.cached_replay_progress = Some(ctrl.progress());
+                    }
+                }
+                ToolbarAction::ReplaySeekRatio(ratio) => {
+                    self.seek_replay(ratio);
+                    self.request_repaint_all_viewports(ctx);
+                }
+                ToolbarAction::CloseReplay => {
+                    self.close_replay_session();
+                }
                 ToolbarAction::ResetLayout => {
                     self.reset_dock_layout();
                 }
@@ -714,6 +1243,7 @@ impl BaudCraftApp {
         self.waveform_host_origin_ns = None;
         self.last_waveform_protocol = None;
         self.oscilloscope_state.on_waveform_cleared();
+        self.frame_inspector_state.on_frames_cleared();
     }
 
     fn highlighted_frame(&self) -> Option<HighlightedFrame> {
@@ -756,21 +1286,29 @@ impl BaudCraftApp {
             && self.last_waveform_protocol.is_some_and(|prev| prev != kind);
 
         if let Some(ref session) = self.session {
-            match session.set_codec(kind, create_codec(kind)) {
-                Ok(()) => {
-                    self.protocol_kind = kind;
-                    if should_clear_waveform {
-                        self.clear_waveform();
+            match self.build_codec_for(kind) {
+                Ok(codec) => match session.set_codec(kind, codec) {
+                    Ok(()) => {
+                        self.protocol_kind = kind;
+                        if should_clear_waveform {
+                            self.clear_waveform();
+                        }
+                        self.status_state.notice = Some(StatusNotice::info(format!(
+                            "解码协议已热切换为 {}",
+                            protocol_kind_label(kind)
+                        )));
                     }
-                    self.status_state.notice = Some(StatusNotice::info(format!(
-                        "解码协议已热切换为 {}",
-                        protocol_kind_label(kind)
-                    )));
-                }
+                    Err(err) => {
+                        self.protocol_kind = session.active_protocol();
+                        self.status_state.notice = Some(StatusNotice::error(format!(
+                            "切换解码协议至 {} 失败: {err}",
+                            protocol_kind_label(kind)
+                        )));
+                    }
+                },
                 Err(err) => {
-                    self.protocol_kind = session.active_protocol();
                     self.status_state.notice = Some(StatusNotice::error(format!(
-                        "切换解码协议至 {} 失败: {err}",
+                        "构建 {} 解码器失败: {err}",
                         protocol_kind_label(kind)
                     )));
                 }
@@ -796,7 +1334,11 @@ impl BaudCraftApp {
         self.dock_state = build_dock_preset(preset);
     }
 
-    fn handle_oscilloscope_actions(&mut self, actions: Vec<OscilloscopeAction>) {
+    fn handle_oscilloscope_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<OscilloscopeAction>,
+    ) {
         for action in actions {
             match action {
                 OscilloscopeAction::ClearWaveform => {
@@ -832,6 +1374,9 @@ impl BaudCraftApp {
                         .unwrap_or_else(|| format!("F#{fid}"));
                     self.status_state.notice =
                         Some(StatusNotice::info(format!("已定位帧 {detail}")));
+                }
+                OscilloscopeAction::LoadGrainSiloDemo => {
+                    self.start_grainsilo_demo(ctx);
                 }
             }
         }
@@ -1007,6 +1552,7 @@ impl BaudCraftApp {
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
         let mut oscilloscope_actions = Vec::new();
+        let mut inspector_actions = Vec::new();
         let mut detached_clear = false;
         let mut detached_refresh = false;
 
@@ -1059,6 +1605,16 @@ impl BaudCraftApp {
                                 palette,
                             ));
                         }
+                        PanelTab::FrameInspector => {
+                            inspector_actions.extend(render_frame_inspector_panel(
+                                ui,
+                                &mut self.frame_inspector_state,
+                                &self.frame_history,
+                                &self.active_template,
+                                self.selected_frame_id,
+                                palette,
+                            ));
+                        }
                     });
                 if close_requested {
                     reattach.push(tab);
@@ -1075,7 +1631,8 @@ impl BaudCraftApp {
             || detached_refresh
             || !terminal_actions.is_empty()
             || !send_actions.is_empty()
-            || !oscilloscope_actions.is_empty();
+            || !oscilloscope_actions.is_empty()
+            || !inspector_actions.is_empty();
 
         for tab in reattach {
             self.reattach_tab(tab);
@@ -1083,7 +1640,8 @@ impl BaudCraftApp {
         self.apply_global_shortcuts(detached_clear, detached_refresh);
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
-        self.handle_oscilloscope_actions(oscilloscope_actions);
+        self.handle_oscilloscope_actions(ctx, oscilloscope_actions);
+        self.handle_frame_inspector_actions(inspector_actions);
 
         if state_changed {
             self.request_repaint_all_viewports(ctx);
@@ -1130,7 +1688,13 @@ impl eframe::App for BaudCraftApp {
         let prev_theme_mode = self.theme_mode;
         let palette = ThemePalette::for_mode(self.theme_mode);
 
-        // 1. Top serial parameter toolbar
+        // 1. Top serial / offline replay toolbar
+        let replay_view = ReplayToolbarView {
+            active: self.cached_replay_progress.is_some(),
+            loading: self.pending_replay_open.is_some(),
+            source_label: self.replay_source_label.as_deref(),
+            progress: self.cached_replay_progress,
+        };
         let toolbar_actions = egui::Panel::top("baudcraft_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
@@ -1143,6 +1707,8 @@ impl eframe::App for BaudCraftApp {
                     ui,
                     &mut self.toolbar_state,
                     &mut self.config,
+                    self.app_mode,
+                    replay_view,
                     &self.transport_state,
                     self.protocol_kind,
                     self.workspace_preset,
@@ -1178,6 +1744,7 @@ impl eframe::App for BaudCraftApp {
                     log_errors: self.cached_log_errors,
                     is_logging: self.cached_is_logging,
                     has_session: self.session.is_some(),
+                    replay_progress: self.cached_replay_progress,
                 };
                 render_status_bar(ui, &mut self.status_state, &snapshot, &palette)
             })
@@ -1188,6 +1755,7 @@ impl eframe::App for BaudCraftApp {
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
         let mut oscilloscope_actions = Vec::new();
+        let mut inspector_actions = Vec::new();
         let mut detach_requests = Vec::new();
 
         let highlighted_frame = self.highlighted_frame();
@@ -1202,9 +1770,13 @@ impl eframe::App for BaudCraftApp {
                 let mut viewer = WorkbenchTabViewer {
                     terminal_buffer: &mut self.terminal_buffer,
                     waveform_store: &self.waveform_store,
+                    frame_history: &self.frame_history,
+                    active_template: &self.active_template,
+                    selected_frame_id: self.selected_frame_id,
                     terminal_state: &mut self.terminal_state,
                     send_state: &mut self.send_state,
                     oscilloscope_state: &mut self.oscilloscope_state,
+                    frame_inspector_state: &mut self.frame_inspector_state,
                     protocol_kind: self.protocol_kind,
                     highlighted_frame,
                     transport_state: &self.transport_state,
@@ -1216,6 +1788,7 @@ impl eframe::App for BaudCraftApp {
                     terminal_actions: &mut terminal_actions,
                     send_actions: &mut send_actions,
                     oscilloscope_actions: &mut oscilloscope_actions,
+                    inspector_actions: &mut inspector_actions,
                     detach_requests: &mut detach_requests,
                 };
 
@@ -1231,7 +1804,8 @@ impl eframe::App for BaudCraftApp {
         }
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
-        self.handle_oscilloscope_actions(oscilloscope_actions);
+        self.handle_oscilloscope_actions(&ctx, oscilloscope_actions);
+        self.handle_frame_inspector_actions(inspector_actions);
 
         // 4. Render any popped-out secondary OS monitor viewports
         self.render_detached_viewports(&ctx, &palette);
@@ -1245,9 +1819,13 @@ impl eframe::App for BaudCraftApp {
 struct WorkbenchTabViewer<'a> {
     terminal_buffer: &'a mut TerminalBuffer,
     waveform_store: &'a WaveformStore,
+    frame_history: &'a FrameHistoryStore,
+    active_template: &'a ProtocolTemplate,
+    selected_frame_id: Option<u64>,
     terminal_state: &'a mut TerminalPanelState,
     send_state: &'a mut SendPanelState,
     oscilloscope_state: &'a mut OscilloscopeState,
+    frame_inspector_state: &'a mut FrameInspectorState,
     protocol_kind: ProtocolKind,
     highlighted_frame: Option<HighlightedFrame>,
     transport_state: &'a TransportState,
@@ -1259,6 +1837,7 @@ struct WorkbenchTabViewer<'a> {
     terminal_actions: &'a mut Vec<TerminalAction>,
     send_actions: &'a mut Vec<SendAction>,
     oscilloscope_actions: &'a mut Vec<OscilloscopeAction>,
+    inspector_actions: &'a mut Vec<FrameInspectorAction>,
     detach_requests: &'a mut Vec<PanelTab>,
 }
 
@@ -1319,6 +1898,16 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.palette,
                 ));
             }
+            PanelTab::FrameInspector => {
+                self.inspector_actions.extend(render_frame_inspector_panel(
+                    ui,
+                    self.frame_inspector_state,
+                    self.frame_history,
+                    self.active_template,
+                    self.selected_frame_id,
+                    self.palette,
+                ));
+            }
         }
     }
 
@@ -1341,13 +1930,19 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
             surface.split_below(NodeIndex::root(), 0.68, vec![PanelTab::SendControl]);
             dock_state
         }
-        WorkspacePreset::Oscilloscope => DockState::new(vec![PanelTab::Oscilloscope]),
+        WorkspacePreset::Oscilloscope => {
+            let mut dock_state = DockState::new(vec![PanelTab::Oscilloscope]);
+            let surface = dock_state.main_surface_mut();
+            surface.split_below(NodeIndex::root(), 0.62, vec![PanelTab::FrameInspector]);
+            dock_state
+        }
         WorkspacePreset::Workbench => {
             let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
             let surface = dock_state.main_surface_mut();
-            let [left_node, _right_node] =
+            let [left_node, right_node] =
                 surface.split_right(NodeIndex::root(), 0.46, vec![PanelTab::Oscilloscope]);
             surface.split_below(left_node, 0.68, vec![PanelTab::SendControl]);
+            surface.split_below(right_node, 0.62, vec![PanelTab::FrameInspector]);
             dock_state
         }
     }
@@ -1367,6 +1962,7 @@ fn build_detached_viewport_builder(
         PanelTab::Terminal => [960.0, 540.0],
         PanelTab::SendControl => [640.0, 260.0],
         PanelTab::Oscilloscope => [1024.0, 620.0],
+        PanelTab::FrameInspector => [760.0, 520.0],
     };
     let mut builder = ViewportBuilder::default()
         .with_title(format!("BaudCraft — {}", tab.title()))
@@ -1494,12 +2090,16 @@ mod tests {
     use super::*;
 
     fn new_headless_app_with_session(session: SessionEngine) -> BaudCraftApp {
+        let active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let frame_inspector_state = FrameInspectorState::from_template(&active_template);
         BaudCraftApp {
+            app_mode: AppTransportMode::Serial,
             config: SerialConfig {
                 port_name: "COM9".to_string(),
                 ..SerialConfig::default()
             },
             protocol_kind: ProtocolKind::Raw,
+            active_template,
             last_waveform_protocol: None,
             waveform_origin_ns: None,
             waveform_origin_time_source: None,
@@ -1508,7 +2108,10 @@ mod tests {
             transport_state: TransportState::Connected,
             session: Some(session),
             pending_open: None,
+            pending_replay_open: None,
             next_open_attempt_id: 1,
+            replay_source_label: None,
+            cached_replay_progress: None,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
             frame_history: FrameHistoryStore::default(),
@@ -1517,6 +2120,7 @@ mod tests {
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
             oscilloscope_state: OscilloscopeState::new(),
+            frame_inspector_state,
             status_state: StatusBarState::default(),
             cached_stats: SessionStatsSnapshot::default(),
             cached_log_dropped: 0,
@@ -1648,11 +2252,14 @@ mod tests {
         assert!(dock_contains_tab(&serial_only, PanelTab::Terminal));
         assert!(dock_contains_tab(&serial_only, PanelTab::SendControl));
         assert!(!dock_contains_tab(&serial_only, PanelTab::Oscilloscope));
+        assert!(!dock_contains_tab(&serial_only, PanelTab::FrameInspector));
         assert!(dock_contains_tab(&scope_only, PanelTab::Oscilloscope));
+        assert!(dock_contains_tab(&scope_only, PanelTab::FrameInspector));
         assert!(!dock_contains_tab(&scope_only, PanelTab::Terminal));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Terminal));
         assert!(dock_contains_tab(&all_in_one, PanelTab::SendControl));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Oscilloscope));
+        assert!(dock_contains_tab(&all_in_one, PanelTab::FrameInspector));
     }
 
     #[test]
@@ -1692,7 +2299,7 @@ mod tests {
         assert_eq!(app.waveform_store.latest_value(2), Some(6.0));
 
         // Clear waveform action resets store cleanly
-        app.handle_oscilloscope_actions(vec![OscilloscopeAction::ClearWaveform]);
+        app.handle_oscilloscope_actions(&ctx, vec![OscilloscopeAction::ClearWaveform]);
         assert!(app.waveform_store.is_empty());
 
         // Switching layout preset updates dock tabs immediately
@@ -2088,7 +2695,8 @@ mod tests {
         assert_eq!(pts[2][1], 3.0);
 
         // Clearing waveform must reset `waveform_origin_ns` so subsequent samples re-anchor at 0.0s.
-        app.handle_oscilloscope_actions(vec![OscilloscopeAction::ClearWaveform]);
+        let ctx = egui::Context::default();
+        app.handle_oscilloscope_actions(&ctx, vec![OscilloscopeAction::ClearWaveform]);
         assert!(app.waveform_store.is_empty());
         assert_eq!(app.waveform_origin_ns, None);
         assert_eq!(app.last_waveform_protocol, None);
@@ -2269,6 +2877,8 @@ mod tests {
                                 ui,
                                 &mut app.toolbar_state,
                                 &mut app.config,
+                                app.app_mode,
+                                ReplayToolbarView::default(),
                                 &app.transport_state,
                                 app.protocol_kind,
                                 app.workspace_preset,
@@ -2296,6 +2906,7 @@ mod tests {
                                 log_errors: app.cached_log_errors,
                                 is_logging: app.cached_is_logging,
                                 has_session: app.session.is_some(),
+                                replay_progress: app.cached_replay_progress,
                             };
                             render_status_bar(ui, &mut app.status_state, &snapshot, &palette)
                         })
@@ -2305,6 +2916,7 @@ mod tests {
                     let mut terminal_actions = Vec::new();
                     let mut send_actions = Vec::new();
                     let mut oscilloscope_actions = Vec::new();
+                    let mut inspector_actions = Vec::new();
                     let mut detach_requests = Vec::new();
 
                     central_rect = egui::CentralPanel::default()
@@ -2320,9 +2932,13 @@ mod tests {
                             let mut viewer = WorkbenchTabViewer {
                                 terminal_buffer: &mut app.terminal_buffer,
                                 waveform_store: &app.waveform_store,
+                                frame_history: &app.frame_history,
+                                active_template: &app.active_template,
+                                selected_frame_id: app.selected_frame_id,
                                 terminal_state: &mut app.terminal_state,
                                 send_state: &mut app.send_state,
                                 oscilloscope_state: &mut app.oscilloscope_state,
+                                frame_inspector_state: &mut app.frame_inspector_state,
                                 protocol_kind: app.protocol_kind,
                                 highlighted_frame,
                                 transport_state: &app.transport_state,
@@ -2334,6 +2950,7 @@ mod tests {
                                 terminal_actions: &mut terminal_actions,
                                 send_actions: &mut send_actions,
                                 oscilloscope_actions: &mut oscilloscope_actions,
+                                inspector_actions: &mut inspector_actions,
                                 detach_requests: &mut detach_requests,
                             };
                             DockArea::new(&mut app.dock_state)
@@ -2369,6 +2986,7 @@ mod tests {
     #[test]
     fn test_terminology_renamed_to_waveform_plotter() {
         assert_eq!(PanelTab::Oscilloscope.title(), "波形显示器");
+        assert_eq!(PanelTab::FrameInspector.title(), "协议帧检视");
         assert_eq!(WorkspacePreset::Oscilloscope.label(), "波形显示");
     }
 
@@ -2553,7 +3171,7 @@ mod tests {
         );
 
         // Feed SelectFrame back into BaudCraftApp controller
-        app.handle_oscilloscope_actions(emitted);
+        app.handle_oscilloscope_actions(&ctx, emitted);
         assert_eq!(app.selected_frame_id, Some(frame23_id));
         let hl = app
             .highlighted_frame()
@@ -2846,5 +3464,184 @@ mod tests {
         assert_eq!(app.waveform_origin_ns, Some(host_t0 + 5_000_000_000));
         assert_eq!(app.waveform_store.len(), 1);
         assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn test_grainsilo_demo_end_to_end_replay_template_hotswitch_and_clean_seek() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        // Start from SerialOnly preset to verify demo auto-exposes Oscilloscope + FrameInspector
+        app.apply_workspace_preset(WorkspacePreset::SerialOnly);
+        assert!(!dock_contains_tab(
+            &app.dock_state,
+            PanelTab::FrameInspector
+        ));
+
+        let ctx = egui::Context::default();
+        // Run at 50x replay speed so all 38 frames (5.7s recording) complete in ~120ms deterministically
+        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+
+        assert_eq!(app.app_mode, AppTransportMode::Replay);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+        assert!(dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
+        assert!(dock_contains_tab(&app.dock_state, PanelTab::FrameInspector));
+
+        // Drain all 38 frames from the live ReplayTransport + TemplateCodec pipeline
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.frame_history.len() < 38 && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            app.frame_history.len(),
+            38,
+            "all 38 GrainSilo frames must decode through ReplayTransport + TemplateCodec"
+        );
+        assert_eq!(app.frame_history.checksum_error_count(), 1);
+        assert_eq!(app.waveform_store.channel_count(), 2);
+        assert_eq!(
+            app.oscilloscope_state.channel_names,
+            vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
+        );
+        assert!(
+            app.waveform_store.total_missing_frames() >= 1,
+            "missing #13 gap must be marked in waveform_store"
+        );
+
+        // Select frame #23 (99.00%RH + SENSOR_ERR) via FrameInspectorAction and verify waveform highlight
+        let frame23 = app
+            .frame_history
+            .iter()
+            .find(|r| r.seq == Some(23))
+            .expect("frame #23")
+            .clone();
+        app.handle_frame_inspector_actions(vec![FrameInspectorAction::SelectFrame(
+            frame23.frame_id,
+        )]);
+        assert_eq!(app.selected_frame_id, Some(frame23.frame_id));
+        let hl = app
+            .highlighted_frame()
+            .expect("highlighted_frame must resolve #23");
+        assert_eq!(hl.seq, Some(23));
+
+        // Seek to 50% (clean seek contract: clears old waveform/frame history, resets codec, plays remaining frames)
+        if let Some(ctrl) = app.session.as_ref().and_then(SessionEngine::replay_control) {
+            ctrl.play();
+        }
+        app.seek_replay(0.5);
+        assert!(
+            app.waveform_store.is_empty(),
+            "seek_replay must immediately clear old waveform_store"
+        );
+        assert!(
+            app.frame_history.is_empty(),
+            "seek_replay must immediately clear old frame_history"
+        );
+
+        let seek_deadline = Instant::now() + Duration::from_secs(3);
+        while app.frame_history.len() < 15 && Instant::now() < seek_deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.frame_history.len() >= 15 && app.frame_history.len() < 38,
+            "seeking to 50% should cleanly replay only the second half, got {} frames",
+            app.frame_history.len()
+        );
+        // First replayed frame after 50% seek must start at seq >= 18 without a phantom gap from #1
+        let first_after_seek = app
+            .frame_history
+            .get_by_index(0)
+            .expect("first post-seek frame");
+        assert!(
+            first_after_seek.seq.unwrap_or(0) >= 18,
+            "expected post-seek seq >= 18, got {:?}",
+            first_after_seek.seq
+        );
+
+        // Apply custom template hot-switch and verify template JSON export/import roundtrip
+        let mut custom_tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        custom_tpl.name = "自定义粮仓协议-测试".to_string();
+        app.handle_frame_inspector_actions(vec![FrameInspectorAction::ApplyTemplate(
+            custom_tpl.clone(),
+        )]);
+        assert_eq!(app.active_template.name, "自定义粮仓协议-测试");
+        assert!(app.frame_history.is_empty());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tpl_path = std::env::temp_dir().join(format!(
+            "baudcraft_tpl_roundtrip_{}_{}.json",
+            std::process::id(),
+            nanos
+        ));
+        app.handle_frame_inspector_actions(vec![FrameInspectorAction::ExportTemplateJson(
+            tpl_path.clone(),
+        )]);
+        app.handle_frame_inspector_actions(vec![
+            FrameInspectorAction::ResetBuiltinAutoLinkTemplate,
+        ]);
+        assert!(app.active_template.name.contains("AutoLink"));
+
+        app.handle_frame_inspector_actions(vec![FrameInspectorAction::ImportTemplateJson(
+            tpl_path.clone(),
+        )]);
+        assert_eq!(app.active_template, custom_tpl);
+        let _ = std::fs::remove_file(&tpl_path);
+
+        app.close_replay_session();
+        assert!(app.session.is_none());
+        assert_eq!(app.cached_replay_progress, None);
+    }
+
+    #[test]
+    fn test_bcrec_structured_capture_wiring_and_replay_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let bcrec_path = std::env::temp_dir().join(format!(
+            "baudcraft_app_capture_{}_{}.bcrec",
+            std::process::id(),
+            nanos
+        ));
+
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.cached_is_logging = false;
+
+        // Start .bcrec structured capture via StatusBarAction
+        let ctx = egui::Context::default();
+        app.handle_status_actions(
+            &ctx,
+            vec![StatusBarAction::StartLogging {
+                path: bcrec_path.clone(),
+                format: DiskLogFormat::StructuredRec,
+            }],
+        );
+        assert!(app.cached_is_logging);
+
+        let demo = build_grainsilo_demo_records();
+        harness.inject_rx(&demo[0].data);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.cached_stats.rx_bytes < demo[0].data.len() as u64 && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        app.handle_status_actions(&ctx, vec![StatusBarAction::StopLogging]);
+        assert!(!app.cached_is_logging);
+
+        let content = std::fs::read_to_string(&bcrec_path).expect("captured .bcrec must exist");
+        assert!(
+            content.contains("\"dir\":\"Rx\"") && content.contains("\"hex\":\"01010103"),
+            "unexpected .bcrec content: {content}"
+        );
+
+        let _ = std::fs::remove_file(&bcrec_path);
     }
 }

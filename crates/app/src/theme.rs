@@ -210,6 +210,26 @@ impl ThemePalette {
             Color32::from_rgb(0xF0, 0xF9, 0xFF)
         }
     }
+
+    /// Soft tinted surface fill for verified/passing badges and checksum chips.
+    #[must_use]
+    pub const fn success_surface_bg(&self) -> Color32 {
+        if self.is_dark() {
+            Color32::from_rgb(0x11, 0x2B, 0x1E)
+        } else {
+            Color32::from_rgb(0xF0, 0xFD, 0xF4)
+        }
+    }
+
+    /// High-contrast foreground text color for amber warning/connecting surfaces.
+    #[must_use]
+    pub const fn warning_text_fg(&self) -> Color32 {
+        if self.is_dark() {
+            self.tx_amber
+        } else {
+            Color32::from_rgb(0x92, 0x40, 0x0E)
+        }
+    }
 }
 
 /// Base spatial grid unit in logical points (8pt grid system).
