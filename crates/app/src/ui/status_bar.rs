@@ -10,6 +10,7 @@ use baudcraft_transports::{LogSinkConfig, SessionStatsSnapshot};
 use egui::{CornerRadius, RichText, Stroke, Vec2};
 
 use crate::theme::{self, ThemePalette};
+use crate::ui::toolbar::AppTransportMode;
 
 /// Minimum inner status bar width to keep telemetry and disk-capture controls on one clean row.
 pub const STATUS_SINGLE_ROW_MIN_WIDTH: f32 = 1200.0;
@@ -27,7 +28,8 @@ pub fn should_use_single_row_status(available_width: f32, snapshot: &StatusSnaps
     if !available_width.is_finite() {
         return false;
     }
-    let has_alert = matches!(snapshot.transport_state, TransportState::Error(_))
+    let has_alert = (snapshot.app_mode == AppTransportMode::Serial
+        && matches!(snapshot.transport_state, TransportState::Error(_)))
         || snapshot.log_dropped > 0
         || snapshot.log_errors > 0;
     let threshold = if has_alert {
@@ -173,6 +175,7 @@ impl StatusBarState {
 
 /// Read-only view of session telemetry rendered by the bottom status bar.
 pub struct StatusSnapshot<'a> {
+    pub app_mode: AppTransportMode,
     pub transport_state: &'a TransportState,
     pub config: &'a SerialConfig,
     pub available_port_count: usize,
@@ -181,6 +184,7 @@ pub struct StatusSnapshot<'a> {
     pub log_errors: u64,
     pub is_logging: bool,
     pub has_session: bool,
+    pub replay_loading: bool,
     pub replay_progress: Option<ReplayProgress>,
 }
 
@@ -316,36 +320,52 @@ fn render_telemetry_section(
     actions: &mut Vec<StatusBarAction>,
     #[cfg(test)] probe: &mut Option<&mut StatusBarLayoutProbe>,
 ) {
-    // 1. Transport state badge (covers Offline Replay + 5-state Serial transport)
-    if let Some(progress) = snapshot.replay_progress {
-        let (text, color, hover) = if progress.playing {
+    // 1. Transport state badge (covers Offline Replay + 5-state Serial transport;
+    // Replay mode NEVER renders serial `[一键重连]` even if a load failed).
+    if snapshot.app_mode == AppTransportMode::Replay || snapshot.replay_progress.is_some() {
+        let (text, color, hover) = if let Some(progress) = snapshot.replay_progress {
+            if progress.playing {
+                (
+                    format!(
+                        "▶ 离线回放 · {} · {}/{} 帧",
+                        format_replay_speed_tag(progress.speed),
+                        progress.current_index,
+                        progress.total_records
+                    ),
+                    palette.accent,
+                    "离线回放正在按原始录制节拍播放",
+                )
+            } else if progress.total_records > 0 && progress.current_index >= progress.total_records
+            {
+                (
+                    format!(
+                        "■ 回放完成 · {}/{} 帧",
+                        progress.current_index, progress.total_records
+                    ),
+                    palette.rx_green,
+                    "离线回放已播放到末尾，可点击播放重播或拖动进度条复查",
+                )
+            } else {
+                (
+                    format!(
+                        "⏸ 回放已暂停 · {}/{} 帧",
+                        progress.current_index, progress.total_records
+                    ),
+                    palette.tx_amber,
+                    "离线回放处于暂停状态，点击顶部播放继续或拖动进度条跳转",
+                )
+            }
+        } else if snapshot.replay_loading {
             (
-                format!(
-                    "▶ 离线回放 · {} · {}/{} 帧",
-                    format_replay_speed_tag(progress.speed),
-                    progress.current_index,
-                    progress.total_records
-                ),
-                palette.accent,
-                "离线回放正在按原始录制节拍播放",
-            )
-        } else if progress.total_records > 0 && progress.current_index >= progress.total_records {
-            (
-                format!(
-                    "■ 回放完成 · {}/{} 帧",
-                    progress.current_index, progress.total_records
-                ),
-                palette.rx_green,
-                "离线回放已播放到末尾，可点击播放重播或拖动进度条复查",
+                "◐ 正在加载录制文件...".to_string(),
+                palette.tx_amber,
+                "正在后台解析离线录制文件，请稍候...",
             )
         } else {
             (
-                format!(
-                    "⏸ 回放已暂停 · {}/{} 帧",
-                    progress.current_index, progress.total_records
-                ),
-                palette.tx_amber,
-                "离线回放处于暂停状态，点击顶部播放继续或拖动进度条跳转",
+                "○ 离线回放待机".to_string(),
+                palette.text_muted,
+                "点击顶部「打开录制」或「▶ 粮仓探杆演示」加载离线录制文件",
             )
         };
         let resp = nowrap_label(ui, RichText::new(text).strong().color(color)).on_hover_text(hover);
@@ -939,6 +959,7 @@ mod tests {
             };
             let transport_state = TransportState::Connected;
             let snapshot = StatusSnapshot {
+                app_mode: AppTransportMode::Serial,
                 transport_state: &transport_state,
                 config: &config,
                 available_port_count: 1,
@@ -956,6 +977,7 @@ mod tests {
                 log_errors: 0,
                 is_logging: false,
                 has_session: true,
+                replay_loading: false,
                 replay_progress: None,
             };
             let raw_input = egui::RawInput {
@@ -1062,6 +1084,7 @@ mod tests {
                 ..SerialConfig::default()
             };
             let snapshot = StatusSnapshot {
+                app_mode: AppTransportMode::Serial,
                 transport_state: &transport_state,
                 config: &config,
                 available_port_count: port_count,
@@ -1079,6 +1102,7 @@ mod tests {
                 log_errors: 0,
                 is_logging,
                 has_session: matches!(transport_state, TransportState::Connected),
+                replay_loading: false,
                 replay_progress: None,
             };
             let screen_rect =
@@ -1204,6 +1228,7 @@ mod tests {
                 ..SerialConfig::default()
             };
             let snapshot = StatusSnapshot {
+                app_mode: AppTransportMode::Serial,
                 transport_state: &transport_state,
                 config: &config,
                 available_port_count: 1,
@@ -1212,6 +1237,7 @@ mod tests {
                 log_errors: 0,
                 is_logging,
                 has_session: matches!(transport_state, TransportState::Connected),
+                replay_loading: false,
                 replay_progress: None,
             };
             let screen_rect =
@@ -1323,6 +1349,7 @@ mod tests {
                 let config = SerialConfig::default();
                 let transport_state = TransportState::Connected;
                 let snapshot = StatusSnapshot {
+                    app_mode: AppTransportMode::Replay,
                     transport_state: &transport_state,
                     config: &config,
                     available_port_count: 0,
@@ -1340,6 +1367,7 @@ mod tests {
                     log_errors: 0,
                     is_logging: false,
                     has_session: true,
+                    replay_loading: false,
                     replay_progress: Some(progress),
                 };
                 let screen_rect =
@@ -1400,6 +1428,68 @@ mod tests {
                     "replay {tag} w={width}: disk capture controls split across rows"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_status_bar_replay_loading_and_error_never_render_serial_reconnect() {
+        for (replay_loading, transport_state) in [
+            (true, TransportState::Disconnected),
+            (
+                false,
+                TransportState::Error(baudcraft_core::TransportError::Io(
+                    "corrupted recording".to_string(),
+                )),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            let mut state = StatusBarState::default();
+            let config = SerialConfig::default();
+            let snapshot = StatusSnapshot {
+                app_mode: AppTransportMode::Replay,
+                transport_state: &transport_state,
+                config: &config,
+                available_port_count: 1,
+                stats: SessionStatsSnapshot::default(),
+                log_dropped: 0,
+                log_errors: 0,
+                is_logging: false,
+                has_session: false,
+                replay_loading,
+                replay_progress: None,
+            };
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 120.0));
+            let mut probe = StatusBarLayoutProbe::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("test_replay_no_reconnect").show(ui, |ui| {
+                        let actions = render_status_bar_inner(
+                            ui,
+                            &mut state,
+                            &snapshot,
+                            &palette,
+                            Some(&mut probe),
+                        );
+                        assert!(actions.is_empty());
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                probe.rect_of("reconnect_btn").is_none(),
+                "Replay mode status bar must NEVER render serial reconnect button (replay_loading={replay_loading})"
+            );
+            assert!(
+                probe.rect_of("status_badge").is_some(),
+                "Replay mode status bar must render replay status badge"
+            );
         }
     }
 }

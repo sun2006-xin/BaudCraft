@@ -14,6 +14,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use crate::theme::{self, ThemePalette};
 
 const FRAME_ROW_HEIGHT: f32 = 24.0;
+const FRAME_ROW_SPACING: f32 = 2.0;
 
 /// Controller actions emitted by the protocol frame inspector panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -528,6 +529,7 @@ fn render_badge_pill(
 struct InspectorLayoutProbe {
     top_controls: Vec<(&'static str, Rect)>,
     byte_chips: Vec<Rect>,
+    rendered_row_range: Option<std::ops::Range<usize>>,
 }
 
 #[cfg(test)]
@@ -571,6 +573,7 @@ fn render_frame_inspector_panel_inner(
     if let Some(p) = probe.as_deref_mut() {
         p.top_controls.clear();
         p.byte_chips.clear();
+        p.rendered_row_range = None;
     }
     let mut actions = Vec::new();
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
@@ -640,8 +643,9 @@ fn render_frame_inspector_panel_inner(
         if let Some(p) = probe.as_deref_mut() {
             p.record_top("filter_all", all_resp.rect);
         }
-        if all_resp.clicked() {
+        if all_resp.clicked() && state.only_checksum_errors {
             state.only_checksum_errors = false;
+            state.last_scrolled_frame_id = None;
         }
 
         // Filter: Checksum Errors Only (M)
@@ -690,8 +694,9 @@ fn render_frame_inspector_panel_inner(
         if let Some(p) = probe.as_deref_mut() {
             p.record_top("filter_err", err_resp.rect);
         }
-        if err_resp.clicked() {
+        if err_resp.clicked() && !state.only_checksum_errors {
             state.only_checksum_errors = true;
+            state.last_scrolled_frame_id = None;
         }
 
         // Template Editor Toggle
@@ -832,7 +837,7 @@ fn render_frame_inspector_panel_inner(
         if let Some(fid) = selected_frame_id
             && let Some(row_idx) = state.find_visible_row_for_frame_id(store, fid)
         {
-            let row_stride = FRAME_ROW_HEIGHT + 2.0;
+            let row_stride = FRAME_ROW_HEIGHT + FRAME_ROW_SPACING;
             #[allow(clippy::cast_precision_loss)]
             let target_y = (row_idx as f32 * row_stride - list_height * 0.35).max(0.0);
             pending_scroll_offset = Some(target_y);
@@ -862,6 +867,9 @@ fn render_frame_inspector_panel_inner(
                     },
                 );
             } else {
+                // Set `item_spacing.y` BEFORE `show_rows` so `ScrollArea::show_rows` computes its
+                // internal row stride identically to `FRAME_ROW_HEIGHT + FRAME_ROW_SPACING`.
+                ui.spacing_mut().item_spacing.y = FRAME_ROW_SPACING;
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("frame_inspector_virtual_list")
                     .max_height(list_height)
@@ -872,7 +880,11 @@ fn render_frame_inspector_panel_inner(
                 }
 
                 scroll.show_rows(ui, FRAME_ROW_HEIGHT, visible_count, |ui, row_range| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = FRAME_ROW_SPACING;
+                    #[cfg(test)]
+                    if let Some(p) = probe.as_deref_mut() {
+                        p.rendered_row_range = Some(row_range.clone());
+                    }
                     let row_w = ui.available_width().max(64.0);
                     for visible_row in row_range {
                         let Some(record) = state.resolve_visible_record(store, visible_row) else {
@@ -2024,5 +2036,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_virtual_scroll_auto_locates_row_799_in_1200_frame_store_without_stride_drift() {
+        let mut store = FrameHistoryStore::new(2_000);
+        for id in 1..=1_200u64 {
+            store.push(DecodedFrameRecord {
+                frame_id: id,
+                host_rx_ns: id * 10_000_000,
+                device_ts_ns: None,
+                time_source: TimeSource::HostRx,
+                seq: Some(id % 256),
+                seq_modulus: Some(256),
+                node_id: Some("0x01".to_string()),
+                msg_type: Some("READ_SAMPLE".to_string()),
+                checksum_ok: Some(true),
+                checksum_detail: "CRC16-Modbus OK".to_string(),
+                raw_bytes: vec![0x01, 0x01, (id % 256) as u8, 0x03, 0x00, 0xAA, 0x55],
+                header_len: 1,
+                checksum_len: 2,
+                fields: Vec::new(),
+                plot_channel_names: Vec::new(),
+                plot_values: Vec::new(),
+            });
+        }
+
+        let tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let mut state = FrameInspectorState::from_template(&tpl);
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 520.0));
+
+        let mut probe = InspectorLayoutProbe::default();
+        // Run 2 frames (frame 1 applies vertical_scroll_offset; frame 2 verifies settled viewport)
+        for frame_idx in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(frame_idx as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_frame_inspector_panel_inner(
+                            ui,
+                            &mut state,
+                            &store,
+                            &tpl,
+                            Some(800),
+                            &palette,
+                            Some(&mut probe),
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        let range = probe
+            .rendered_row_range
+            .expect("virtual scroll must render a visible row range");
+        assert!(
+            range.contains(&799),
+            "selecting frame_id=800 (row 799) in 1,200-frame store must scroll row 799 into view without stride drift, got visible row_range={range:?}"
+        );
     }
 }

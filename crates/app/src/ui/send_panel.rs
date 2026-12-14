@@ -174,11 +174,15 @@ struct SendPanelLayoutProbe {
 }
 
 /// Renders the IME-safe send panel and collects any emitted [`SendAction`]s.
+///
+/// When `is_read_only` is `true` (e.g. during offline replay), transmit and periodic TX controls
+/// are disabled with explicit hover explanations so read-only replay sessions can never be disrupted.
 pub fn render_send_panel(
     ui: &mut egui::Ui,
     state: &mut SendPanelState,
     transport_state: &TransportState,
     is_periodic_running: bool,
+    is_read_only: bool,
     palette: &ThemePalette,
 ) -> Vec<SendAction> {
     render_send_panel_inner(
@@ -186,6 +190,7 @@ pub fn render_send_panel(
         state,
         transport_state,
         is_periodic_running,
+        is_read_only,
         palette,
         #[cfg(test)]
         None,
@@ -197,11 +202,13 @@ fn render_send_panel_inner(
     state: &mut SendPanelState,
     transport_state: &TransportState,
     is_periodic_running: bool,
+    is_read_only: bool,
     palette: &ThemePalette,
     #[cfg(test)] mut probe: Option<&mut SendPanelLayoutProbe>,
 ) -> Vec<SendAction> {
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
+    const READ_ONLY_REPLAY_HINT: &str = "离线回放模式为只读，不支持发送数据";
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
     let panel_width = ui.available_width();
     // Tighten vertical section rhythm inside the compact send panel so Row 1 + editor + Row 3
@@ -465,7 +472,17 @@ fn render_send_panel_inner(
 
     // Row 3: Send button + Periodic TX interval & Start/Stop control
     let payload_ready = payload_res.as_ref().ok().filter(|p| !p.is_empty());
-    let can_send_once = is_connected && payload_ready.is_some();
+    let can_send_once = !is_read_only && is_connected && payload_ready.is_some();
+
+    // Support Ctrl+Enter quick send only when connected and writable (strictly blocked in read-only replay)
+    let ctrl_enter_send =
+        can_send_once && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+    if ctrl_enter_send && let Some(payload) = payload_ready {
+        actions.push(SendAction::SendOnce {
+            payload: payload.clone(),
+            raw_input: state.input.clone(),
+        });
+    }
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -488,7 +505,9 @@ fn render_send_panel_inner(
         })
         .corner_radius(control_radius);
 
-        let disabled_reason = if !is_connected {
+        let disabled_reason = if is_read_only {
+            READ_ONLY_REPLAY_HINT
+        } else if !is_connected {
             "串口未连接，请先打开串口"
         } else if hex_error.is_some() {
             "Hex 格式存在错误，请修正后再发送"
@@ -548,7 +567,7 @@ fn render_send_panel_inner(
             interval_frame_resp.inner.on_hover_text(err);
         }
 
-        if is_periodic_running {
+        if is_periodic_running && !is_read_only {
             let stop_btn =
                 egui::Button::new(RichText::new("停止定时").strong().color(palette.alert_red))
                     .fill(palette.error_surface_bg())
@@ -569,8 +588,10 @@ fn render_send_panel_inner(
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         } else {
-            let can_start_periodic = can_send_once && interval_res.is_ok();
-            let periodic_disabled_reason = if !is_connected {
+            let can_start_periodic = !is_read_only && can_send_once && interval_res.is_ok();
+            let periodic_disabled_reason = if is_read_only {
+                READ_ONLY_REPLAY_HINT
+            } else if !is_connected {
                 "串口未连接"
             } else if hex_error.is_some() {
                 "Hex 格式校验失败，无法启动定时发送"
@@ -813,6 +834,7 @@ mod tests {
                             &mut state,
                             &TransportState::Connected,
                             periodic,
+                            false,
                             &palette,
                             Some(&mut probe),
                         )
@@ -880,6 +902,51 @@ mod tests {
         assert!(
             saw_right_aligned && saw_inline_fallback,
             "expected send panel tests to cover both right-align ({saw_right_aligned}) and inline-fallback ({saw_inline_fallback}) byte-count paths"
+        );
+    }
+
+    #[test]
+    fn test_send_panel_read_only_mode_blocks_ctrl_enter_shortcut() {
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
+        let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+        let mut state = SendPanelState {
+            input: "PING".to_string(),
+            ..SendPanelState::default()
+        };
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(640.0, 240.0));
+
+        let mut emitted_read_only = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    emitted_read_only = render_send_panel(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        true,
+                        &palette,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            emitted_read_only.is_empty(),
+            "read-only replay mode must block Ctrl+Enter transmit shortcut, got {emitted_read_only:?}"
         );
     }
 }

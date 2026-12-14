@@ -429,7 +429,12 @@ impl BaudCraftApp {
     }
 
     fn reconnect(&mut self, ctx: &egui::Context) {
+        self.app_mode = AppTransportMode::Serial;
         self.pending_open = None;
+        self.pending_replay_open = None;
+        self.replay_source_label = None;
+        self.cached_replay_progress = None;
+        self.toolbar_state.replay_seek_draft = None;
         self.shutdown_active_session();
 
         let ports = match enumerate_serial_ports() {
@@ -488,6 +493,14 @@ impl BaudCraftApp {
         self.status_state.notice = Some(StatusNotice::info(format!("已切换至{label}")));
     }
 
+    fn is_replay_read_only(&self) -> bool {
+        self.app_mode == AppTransportMode::Replay
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.replay_control().is_some())
+    }
+
     fn initiate_open_replay_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.app_mode = AppTransportMode::Replay;
         self.pending_open = None;
@@ -496,7 +509,7 @@ impl BaudCraftApp {
         self.replay_source_label = None;
         self.cached_replay_progress = None;
         self.toolbar_state.replay_seek_draft = None;
-        self.transport_state = TransportState::Connecting;
+        self.transport_state = TransportState::Disconnected;
 
         let source_label = path
             .file_name()
@@ -533,9 +546,10 @@ impl BaudCraftApp {
                 });
             }
             Err(err) => {
-                let transport_err = TransportError::Io(format!("无法启动录制文件加载线程: {err}"));
-                self.transport_state = TransportState::Error(transport_err.clone());
-                self.status_state.notice = Some(StatusNotice::error(transport_err.to_string()));
+                self.transport_state = TransportState::Disconnected;
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "无法启动录制文件加载线程: {err}"
+                )));
             }
         }
     }
@@ -637,7 +651,7 @@ impl BaudCraftApp {
                 );
             }
             Err(err) => {
-                self.transport_state = TransportState::Error(err.clone());
+                self.transport_state = TransportState::Disconnected;
                 self.status_state.notice =
                     Some(StatusNotice::error(format!("启动粮仓探杆演示失败: {err}")));
             }
@@ -701,43 +715,48 @@ impl BaudCraftApp {
 
     fn apply_custom_template(&mut self, template: ProtocolTemplate) {
         if let Err(err) = template.validate() {
-            self.status_state.notice = Some(StatusNotice::error(format!("模板校验失败: {err}")));
+            let msg = format!("模板校验失败: {err}");
+            self.frame_inspector_state.draft_error = Some(msg.clone());
+            self.status_state.notice = Some(StatusNotice::error(msg));
             return;
         }
         let template_name = template.name.clone();
-        self.active_template = template.clone();
+
+        // Two-phase transactional commit: build codec and hot-switch active session BEFORE mutating
+        // `active_template`, `protocol_kind`, editor draft state, or waveform/frame history.
+        let codec = match try_create_codec_with_template(
+            ProtocolKind::CustomTemplate,
+            Some(template.clone()),
+        ) {
+            Ok(codec) => codec,
+            Err(err) => {
+                let msg = format!("构建模板「{template_name}」解码器失败: {err}");
+                self.frame_inspector_state.draft_error = Some(msg.clone());
+                self.status_state.notice = Some(StatusNotice::error(msg));
+                return;
+            }
+        };
+
+        if let Some(ref session) = self.session
+            && let Err(err) = session.set_codec(ProtocolKind::CustomTemplate, codec)
+        {
+            let msg = format!("热切换模板「{template_name}」失败: {err}");
+            self.frame_inspector_state.draft_error = Some(msg.clone());
+            self.status_state.notice = Some(StatusNotice::error(msg));
+            return;
+        }
+
+        self.active_template = template;
+        self.protocol_kind = ProtocolKind::CustomTemplate;
         self.frame_inspector_state
             .sync_from_template(&self.active_template);
-        self.protocol_kind = ProtocolKind::CustomTemplate;
-
-        if let Some(ref session) = self.session {
-            match self.build_codec_for(ProtocolKind::CustomTemplate) {
-                Ok(codec) => match session.set_codec(ProtocolKind::CustomTemplate, codec) {
-                    Ok(()) => {
-                        self.clear_waveform();
-                        self.status_state.notice = Some(StatusNotice::info(format!(
-                            "已应用自定义协议模板「{template_name}」并热切换解码器"
-                        )));
-                    }
-                    Err(err) => {
-                        self.protocol_kind = session.active_protocol();
-                        self.status_state.notice = Some(StatusNotice::error(format!(
-                            "热切换模板「{template_name}」失败: {err}"
-                        )));
-                    }
-                },
-                Err(err) => {
-                    self.status_state.notice = Some(StatusNotice::error(format!(
-                        "构建模板「{template_name}」解码器失败: {err}"
-                    )));
-                }
-            }
+        self.clear_waveform();
+        let notice = if self.session.is_some() {
+            format!("已应用自定义协议模板「{template_name}」并热切换解码器")
         } else {
-            self.clear_waveform();
-            self.status_state.notice = Some(StatusNotice::info(format!(
-                "已应用自定义协议模板「{template_name}」（打开串口或回放后自动生效）"
-            )));
-        }
+            format!("已应用自定义协议模板「{template_name}」（打开串口或回放后自动生效）")
+        };
+        self.status_state.notice = Some(StatusNotice::info(notice));
     }
 
     fn import_template_json(&mut self, path: PathBuf) {
@@ -1065,7 +1084,7 @@ impl BaudCraftApp {
                 }
                 Ok(Err(err)) => {
                     self.pending_replay_open = None;
-                    self.transport_state = TransportState::Error(err.clone());
+                    self.transport_state = TransportState::Disconnected;
                     self.status_state.notice = Some(StatusNotice::error(format!(
                         "加载录制文件 {source_label} 失败: {err}"
                     )));
@@ -1076,11 +1095,10 @@ impl BaudCraftApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending_replay_open = None;
-                    let err = TransportError::Io(format!(
+                    self.transport_state = TransportState::Disconnected;
+                    self.status_state.notice = Some(StatusNotice::error(format!(
                         "录制文件加载线程 (#{attempt_id}) 异常终止，未返回结果"
-                    ));
-                    self.transport_state = TransportState::Error(err.clone());
-                    self.status_state.notice = Some(StatusNotice::error(err.to_string()));
+                    )));
                 }
             }
         }
@@ -1174,8 +1192,23 @@ impl BaudCraftApp {
                         .as_ref()
                         .and_then(SessionEngine::replay_control)
                     {
-                        ctrl.play();
-                        self.cached_replay_progress = Some(ctrl.progress());
+                        let progress = ctrl.progress();
+                        if progress.total_records > 0
+                            && progress.current_index >= progress.total_records
+                        {
+                            // Natural EOF restart: atomically reset replay position, codec
+                            // generation/state, and waveform/frame buffers before playing so
+                            // frames never duplicate or emit phantom sequence wrap gaps.
+                            self.seek_replay(0.0);
+                        }
+                        if let Some(ctrl) = self
+                            .session
+                            .as_ref()
+                            .and_then(SessionEngine::replay_control)
+                        {
+                            ctrl.play();
+                            self.cached_replay_progress = Some(ctrl.progress());
+                        }
                         self.request_repaint_all_viewports(ctx);
                     }
                 }
@@ -1399,6 +1432,15 @@ impl BaudCraftApp {
     }
 
     fn handle_send_actions(&mut self, actions: Vec<SendAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        if self.is_replay_read_only() {
+            self.status_state.notice = Some(StatusNotice::warning(
+                "离线回放模式为只读，无法发送串口数据",
+            ));
+            return;
+        }
         for action in actions {
             match action {
                 SendAction::SendOnce { payload, raw_input } => {
@@ -1586,11 +1628,13 @@ impl BaudCraftApp {
                             ));
                         }
                         PanelTab::SendControl => {
+                            let is_read_only = self.is_replay_read_only();
                             send_actions.extend(render_send_panel(
                                 ui,
                                 &mut self.send_state,
                                 &self.transport_state,
                                 self.cached_periodic_running,
+                                is_read_only,
                                 palette,
                             ));
                         }
@@ -1736,6 +1780,7 @@ impl eframe::App for BaudCraftApp {
             )
             .show(ui, |ui| {
                 let snapshot = StatusSnapshot {
+                    app_mode: self.app_mode,
                     transport_state: &self.transport_state,
                     config: &self.config,
                     available_port_count: self.toolbar_state.ports.len(),
@@ -1744,6 +1789,7 @@ impl eframe::App for BaudCraftApp {
                     log_errors: self.cached_log_errors,
                     is_logging: self.cached_is_logging,
                     has_session: self.session.is_some(),
+                    replay_loading: self.pending_replay_open.is_some(),
                     replay_progress: self.cached_replay_progress,
                 };
                 render_status_bar(ui, &mut self.status_state, &snapshot, &palette)
@@ -1759,6 +1805,7 @@ impl eframe::App for BaudCraftApp {
         let mut detach_requests = Vec::new();
 
         let highlighted_frame = self.highlighted_frame();
+        let is_read_only_send = self.is_replay_read_only();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())
@@ -1782,6 +1829,7 @@ impl eframe::App for BaudCraftApp {
                     transport_state: &self.transport_state,
                     available_port_count: self.toolbar_state.ports.len(),
                     is_periodic_running: self.cached_periodic_running,
+                    is_read_only_send,
                     detached_tabs: &self.detached_tabs,
                     active_viewports: &self.active_viewports,
                     palette: &palette,
@@ -1831,6 +1879,7 @@ struct WorkbenchTabViewer<'a> {
     transport_state: &'a TransportState,
     available_port_count: usize,
     is_periodic_running: bool,
+    is_read_only_send: bool,
     detached_tabs: &'a HashSet<PanelTab>,
     active_viewports: &'a ViewportRegistry,
     palette: &'a ThemePalette,
@@ -1885,6 +1934,7 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.send_state,
                     self.transport_state,
                     self.is_periodic_running,
+                    self.is_read_only_send,
                     self.palette,
                 ));
             }
@@ -2898,6 +2948,7 @@ mod tests {
                         )
                         .show(ui, |ui| {
                             let snapshot = StatusSnapshot {
+                                app_mode: app.app_mode,
                                 transport_state: &app.transport_state,
                                 config: &app.config,
                                 available_port_count: app.toolbar_state.ports.len(),
@@ -2906,6 +2957,7 @@ mod tests {
                                 log_errors: app.cached_log_errors,
                                 is_logging: app.cached_is_logging,
                                 has_session: app.session.is_some(),
+                                replay_loading: app.pending_replay_open.is_some(),
                                 replay_progress: app.cached_replay_progress,
                             };
                             render_status_bar(ui, &mut app.status_state, &snapshot, &palette)
@@ -2929,6 +2981,7 @@ mod tests {
                             let dock_style =
                                 theme::dock_style_for_mode(ui.style().as_ref(), app.theme_mode);
                             let highlighted_frame = app.highlighted_frame();
+                            let is_read_only_send = app.is_replay_read_only();
                             let mut viewer = WorkbenchTabViewer {
                                 terminal_buffer: &mut app.terminal_buffer,
                                 waveform_store: &app.waveform_store,
@@ -2944,6 +2997,7 @@ mod tests {
                                 transport_state: &app.transport_state,
                                 available_port_count: app.toolbar_state.ports.len(),
                                 is_periodic_running: app.cached_periodic_running,
+                                is_read_only_send,
                                 detached_tabs: &app.detached_tabs,
                                 active_viewports: &app.active_viewports,
                                 palette: &palette,
@@ -3643,5 +3697,253 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&bcrec_path);
+    }
+
+    #[test]
+    fn test_replay_eof_restart_clears_buffers_and_avoids_duplicate_or_phantom_gaps() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        // Pass 1: Play GrainSilo 38 frames at 50x to natural EOF
+        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.poll_active_session_events();
+            let at_eof = app
+                .cached_replay_progress
+                .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
+            if at_eof && app.frame_history.len() == 38 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.frame_history.len(), 38);
+        assert_eq!(app.waveform_store.total_missing_frames(), 2);
+
+        // Trigger Play from natural EOF: must atomically clear buffers & reset codec before replaying
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::ReplayPlay]);
+        assert!(
+            app.frame_history.is_empty() && app.waveform_store.is_empty(),
+            "restarting from natural EOF must clear prior frame_history and waveform_store"
+        );
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 {
+            app.poll_active_session_events();
+            let at_eof = app
+                .cached_replay_progress
+                .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
+            if at_eof && app.frame_history.len() == 38 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            app.frame_history.len(),
+            38,
+            "replaying after EOF must contain exactly 38 frames, never 76"
+        );
+        assert_eq!(
+            app.waveform_store.total_missing_frames(),
+            2,
+            "replaying after EOF must preserve exact 2 real missing frames with zero phantom wrap gap"
+        );
+        app.close_replay_session();
+    }
+
+    #[test]
+    fn test_replay_mode_blocks_send_actions_without_destroying_active_replay_session() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.start_grainsilo_demo_with_speed(&ctx, 1.0);
+        app.poll_active_session_events();
+        assert_eq!(app.transport_state, TransportState::Connected);
+        assert!(
+            app.session
+                .as_ref()
+                .and_then(SessionEngine::replay_control)
+                .is_some()
+        );
+
+        // Dispatch SendOnce and StartPeriodic during active offline replay
+        app.handle_send_actions(vec![
+            SendAction::SendOnce {
+                payload: b"AT\r\n".to_vec(),
+                raw_input: "AT".to_string(),
+            },
+            SendAction::StartPeriodic {
+                interval_ms: 100,
+                payload: b"HB\r\n".to_vec(),
+                raw_input: "HB".to_string(),
+            },
+        ]);
+        thread::sleep(Duration::from_millis(30));
+        app.poll_active_session_events();
+
+        // Active replay session must remain alive & connected, with explicit read-only warning notice
+        assert_eq!(
+            app.transport_state,
+            TransportState::Connected,
+            "read-only send guard must keep replay session connected instead of triggering ReplayWriter error"
+        );
+        assert!(
+            app.session
+                .as_ref()
+                .and_then(SessionEngine::replay_control)
+                .is_some(),
+            "active replay session must remain intact"
+        );
+        assert!(!app.cached_periodic_running);
+        let notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("must emit read-only warning notice");
+        assert_eq!(
+            notice.severity,
+            crate::ui::status_bar::NoticeSeverity::Warning
+        );
+        assert!(notice.message.contains("只读"));
+
+        app.close_replay_session();
+    }
+
+    #[test]
+    fn test_replay_load_failure_resets_to_disconnected_with_notice_and_never_renders_reconnect() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "baudcraft_missing_replay_{}.bcrec",
+            std::process::id()
+        ));
+        app.initiate_open_replay_file(&ctx, missing_path);
+        assert_eq!(app.app_mode, AppTransportMode::Replay);
+        assert_eq!(app.transport_state, TransportState::Disconnected);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.pending_replay_open.is_some() && Instant::now() < deadline {
+            app.poll_session(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(app.pending_replay_open.is_none());
+        assert!(app.session.is_none());
+        assert_eq!(
+            app.transport_state,
+            TransportState::Disconnected,
+            "failed replay load must leave transport_state Disconnected (not serial Error)"
+        );
+        let notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("failed replay load must display error notice");
+        assert_eq!(
+            notice.severity,
+            crate::ui::status_bar::NoticeSeverity::Error
+        );
+        assert!(notice.message.contains("加载录制文件"));
+
+        // Verify bottom status bar never renders serial `[一键重连]` button
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("test_replay_fail_status").show(ui, |ui| {
+                    let snapshot = StatusSnapshot {
+                        app_mode: app.app_mode,
+                        transport_state: &app.transport_state,
+                        config: &app.config,
+                        available_port_count: 1,
+                        stats: app.cached_stats,
+                        log_dropped: 0,
+                        log_errors: 0,
+                        is_logging: false,
+                        has_session: false,
+                        replay_loading: app.pending_replay_open.is_some(),
+                        replay_progress: app.cached_replay_progress,
+                    };
+                    let actions = render_status_bar(ui, &mut app.status_state, &snapshot, &palette);
+                    assert!(actions.is_empty());
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains("一键重连")),
+            "Replay load failure must NEVER render serial reconnect button, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn test_apply_custom_template_is_transactional_on_set_codec_failure() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        // Shut down session BEFORE calling apply_custom_template so `session.set_codec` returns Err
+        session.shutdown_and_flush();
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::FireWater;
+
+        let original_template = app.active_template.clone();
+        let mut candidate = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        candidate.name = "事务回滚测试模板".to_string();
+
+        app.apply_custom_template(candidate);
+
+        assert_eq!(
+            app.active_template, original_template,
+            "failed set_codec must NOT mutate active_template"
+        );
+        assert_eq!(
+            app.protocol_kind,
+            ProtocolKind::FireWater,
+            "failed set_codec must NOT mutate protocol_kind"
+        );
+        assert!(
+            app.frame_inspector_state
+                .draft_error
+                .as_deref()
+                .is_some_and(|e| e.contains("热切换模板")),
+            "failed set_codec must write error into draft_error: {:?}",
+            app.frame_inspector_state.draft_error
+        );
+        assert!(
+            app.status_state.notice.as_ref().is_some_and(|n| n.severity
+                == crate::ui::status_bar::NoticeSeverity::Error
+                && n.message.contains("热切换模板")),
+            "failed set_codec must write error notice: {:?}",
+            app.status_state.notice
+        );
     }
 }
