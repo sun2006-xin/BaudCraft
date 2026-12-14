@@ -1410,14 +1410,22 @@ fn render_oscilloscope_panel_inner(
             };
             // Split on NaN frame-loss sentinels into strictly finite borrowed segments so
             // `egui_plot 0.39` / `emath 0.38` never compares NaN screen positions while keeping
-            // polylines cleanly broken across missing frames (zero heap allocations).
+            // polylines cleanly broken across missing frames. Only the first non-empty segment
+            // carries `name` so subsequent segments pass `""` with zero heap `String` allocation.
+            let mut is_first_segment = true;
             for segment in points.split(|p| !p.x.is_finite() || !p.y.is_finite()) {
                 if segment.is_empty() {
                     continue;
                 }
+                let seg_name = if is_first_segment {
+                    is_first_segment = false;
+                    name
+                } else {
+                    ""
+                };
                 if segment.len() == 1 {
                     plot_ui.points(
-                        Points::new(name, PlotPoints::Borrowed(segment))
+                        Points::new(seg_name, PlotPoints::Borrowed(segment))
                             .color(color)
                             .radius(2.2)
                             .shape(MarkerShape::Circle)
@@ -1425,7 +1433,7 @@ fn render_oscilloscope_panel_inner(
                     );
                 } else {
                     plot_ui.line(
-                        Line::new(name, PlotPoints::Borrowed(segment))
+                        Line::new(seg_name, PlotPoints::Borrowed(segment))
                             .color(color)
                             .width(line_width)
                             .allow_hover(false),
@@ -1871,7 +1879,9 @@ fn paint_canvas_badge(
         chosen_rect.center().x - galley.size().x * 0.5,
         chosen_rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(text_pos, galley, text_color);
+    painter
+        .with_clip_rect(chosen_rect.shrink2(Vec2::new(2.0, 0.0)))
+        .galley(text_pos, galley, text_color);
     Some(chosen_rect)
 }
 

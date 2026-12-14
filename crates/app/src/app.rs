@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use baudcraft_core::{
     DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES, PortInfo,
@@ -47,6 +47,8 @@ use crate::win_dwm;
 pub const FRAME_RX_DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Maximum per-frame time budget spent draining decoded waveform events into [`WaveformStore`].
 pub const FRAME_WAVEFORM_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Brief pause at natural EOF before UI-orchestrated replay looping resets and restarts from 0%.
+const REPLAY_LOOP_EOF_DWELL: Duration = Duration::from_millis(150);
 
 /// Dockable workbench panel identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,6 +181,8 @@ pub struct BaudCraftApp {
     next_open_attempt_id: u64,
     replay_source_label: Option<String>,
     cached_replay_progress: Option<ReplayProgress>,
+    replay_loop_enabled: bool,
+    replay_loop_eof_since: Option<Instant>,
     terminal_buffer: TerminalBuffer,
     waveform_store: WaveformStore,
     frame_history: FrameHistoryStore,
@@ -241,6 +245,8 @@ impl BaudCraftApp {
             next_open_attempt_id: 1,
             replay_source_label: None,
             cached_replay_progress: None,
+            replay_loop_enabled: false,
+            replay_loop_eof_since: None,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
             frame_history: FrameHistoryStore::default(),
@@ -501,6 +507,11 @@ impl BaudCraftApp {
                 .is_some_and(|s| s.replay_control().is_some())
     }
 
+    fn overlay_replay_loop_flag(&self, mut progress: ReplayProgress) -> ReplayProgress {
+        progress.loop_enabled = self.replay_loop_enabled;
+        progress
+    }
+
     fn initiate_open_replay_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.app_mode = AppTransportMode::Replay;
         self.pending_open = None;
@@ -524,6 +535,8 @@ impl BaudCraftApp {
 
         let replay_cfg = ReplayConfig {
             path: path.to_string_lossy().into_owned(),
+            // Keep underlying transport non-looping so UI orchestrates atomic cycle resets at EOF.
+            loop_enabled: false,
             ..ReplayConfig::default()
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -591,7 +604,7 @@ impl BaudCraftApp {
             if auto_play {
                 ctrl.play();
             }
-            self.cached_replay_progress = Some(ctrl.progress());
+            self.cached_replay_progress = Some(self.overlay_replay_loop_flag(ctrl.progress()));
         } else {
             self.cached_replay_progress = None;
         }
@@ -624,6 +637,21 @@ impl BaudCraftApp {
     }
 
     fn start_grainsilo_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
+        let cfg = ReplayConfig {
+            speed,
+            // Keep underlying transport non-looping so UI orchestrates atomic cycle resets at EOF.
+            loop_enabled: false,
+            ..ReplayConfig::default()
+        };
+        let parts = match open_replay_from_records(build_grainsilo_demo_records(), &cfg) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.status_state.notice =
+                    Some(StatusNotice::error(format!("启动粮仓探杆演示失败: {err}")));
+                return;
+            }
+        };
+
         self.app_mode = AppTransportMode::Replay;
         self.active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
         self.frame_inspector_state
@@ -637,34 +665,22 @@ impl BaudCraftApp {
             self.apply_workspace_preset(WorkspacePreset::Workbench);
         }
 
-        let cfg = ReplayConfig {
-            speed,
-            ..ReplayConfig::default()
-        };
-        match open_replay_from_records(build_grainsilo_demo_records(), &cfg) {
-            Ok(parts) => {
-                self.activate_replay_session(
-                    ctx,
-                    "粮仓探杆演示 (AutoLink v2.2.0)".to_string(),
-                    parts,
-                    true,
-                );
-            }
-            Err(err) => {
-                self.transport_state = TransportState::Disconnected;
-                self.status_state.notice =
-                    Some(StatusNotice::error(format!("启动粮仓探杆演示失败: {err}")));
-            }
-        }
+        self.activate_replay_session(
+            ctx,
+            "粮仓探杆演示 (AutoLink v2.2.0)".to_string(),
+            parts,
+            true,
+        );
     }
 
-    fn seek_replay(&mut self, ratio: f64) {
+    fn seek_replay(&mut self, ratio: f64) -> bool {
+        self.replay_loop_eof_since = None;
         let clamped = ratio.clamp(0.0, 1.0);
         let Some(ref session) = self.session else {
-            return;
+            return false;
         };
         let Some(ctrl) = session.replay_control() else {
-            return;
+            return false;
         };
         let was_playing = ctrl.is_playing();
         ctrl.pause();
@@ -675,7 +691,7 @@ impl BaudCraftApp {
             }
             self.status_state.notice =
                 Some(StatusNotice::error(format!("回放进度跳转失败: {err}")));
-            return;
+            return false;
         }
 
         // Rebuild a fresh codec so decoder parser state / sequence trackers reset cleanly and
@@ -694,13 +710,14 @@ impl BaudCraftApp {
         if was_playing {
             ctrl.play();
         }
-        self.cached_replay_progress = Some(ctrl.progress());
+        self.cached_replay_progress = Some(self.overlay_replay_loop_flag(ctrl.progress()));
 
         if let Some(err) = codec_reset_err {
             self.status_state.notice = Some(StatusNotice::error(format!(
                 "回放跳转后重置协议解码器失败: {err}"
             )));
         }
+        true
     }
 
     fn close_replay_session(&mut self) {
@@ -876,6 +893,8 @@ impl BaudCraftApp {
         self.cached_is_logging = false;
         self.cached_periodic_running = false;
         self.cached_replay_progress = None;
+        self.replay_loop_enabled = false;
+        self.replay_loop_eof_since = None;
     }
 
     /// Drains control-plane state transitions and bounded-budget RX chunks from the active
@@ -890,6 +909,7 @@ impl BaudCraftApp {
         let mut needs_immediate_repaint = false;
         let mut active_traffic = false;
         let mut fatal_error: Option<TransportError> = None;
+        let mut trigger_replay_loop_restart = false;
 
         if let Some(ref session) = self.session {
             while let Some(state) = session.try_recv_state() {
@@ -956,12 +976,55 @@ impl BaudCraftApp {
                 self.cached_log_errors = session.log_errors();
                 self.cached_is_logging = session.is_logging();
                 self.cached_periodic_running = session.is_periodic_tx_running();
-                self.cached_replay_progress = session.replay_control().map(|c| c.progress());
+                self.cached_replay_progress = session
+                    .replay_control()
+                    .map(|c| self.overlay_replay_loop_flag(c.progress()));
                 active_traffic = self.cached_stats.rx_bps > 0.0 || self.cached_stats.tx_bps > 0.0;
+
+                if self.replay_loop_enabled
+                    && let Some(progress) = self.cached_replay_progress
+                {
+                    let at_natural_eof = !progress.playing
+                        && progress.total_records > 0
+                        && progress.current_index >= progress.total_records;
+                    if at_natural_eof
+                        && !session.has_pending_rx()
+                        && !session.has_pending_waveform()
+                    {
+                        let eof_since =
+                            *self.replay_loop_eof_since.get_or_insert_with(Instant::now);
+                        if eof_since.elapsed() >= REPLAY_LOOP_EOF_DWELL {
+                            trigger_replay_loop_restart = true;
+                        }
+                    } else {
+                        self.replay_loop_eof_since = None;
+                    }
+                } else {
+                    self.replay_loop_eof_since = None;
+                }
             }
         }
 
+        if trigger_replay_loop_restart {
+            self.replay_loop_eof_since = None;
+            if self.seek_replay(0.0)
+                && let Some(ctrl) = self
+                    .session
+                    .as_ref()
+                    .and_then(SessionEngine::replay_control)
+            {
+                ctrl.play();
+                self.cached_replay_progress = Some(self.overlay_replay_loop_flag(ctrl.progress()));
+            }
+            needs_immediate_repaint = true;
+        }
+
         if let Some(err) = fatal_error {
+            let was_replay_session = self.app_mode == AppTransportMode::Replay
+                || self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.replay_control().is_some());
             // Take and shut down the old session FIRST so Reader/Writer threads are cancelled and
             // joined and the disk logger BufWriter is flushed before draining finite residual RX.
             // This eliminates any livelock when Writer fails while Reader is still streaming.
@@ -992,7 +1055,13 @@ impl BaudCraftApp {
             self.cached_periodic_running = false;
             self.cached_is_logging = false;
             self.cached_replay_progress = None;
-            self.transport_state = TransportState::Error(err);
+            self.replay_loop_enabled = false;
+            self.replay_loop_eof_since = None;
+            self.transport_state = if was_replay_session {
+                TransportState::Disconnected
+            } else {
+                TransportState::Error(err)
+            };
             needs_immediate_repaint = true;
             active_traffic = false;
         }
@@ -1108,10 +1177,15 @@ impl BaudCraftApp {
 
         if needs_immediate_repaint {
             self.request_repaint_all_viewports(ctx);
-        } else if self.cached_replay_progress.is_some_and(|p| p.playing) {
+        }
+        if let Some(eof_since) = self.replay_loop_eof_since {
+            let remaining = REPLAY_LOOP_EOF_DWELL.saturating_sub(eof_since.elapsed());
+            ctx.request_repaint_after(remaining);
+        } else if !needs_immediate_repaint && self.cached_replay_progress.is_some_and(|p| p.playing)
+        {
             // Smoothly update offline replay progress bar & elapsed time between inter-frame gaps
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if active_traffic {
+        } else if !needs_immediate_repaint && active_traffic {
             // Smoothly decay 1-second sliding throughput window back to 0 B/s after burst ends
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1187,39 +1261,46 @@ impl BaudCraftApp {
                     self.start_grainsilo_demo(ctx);
                 }
                 ToolbarAction::ReplayPlay => {
+                    self.replay_loop_eof_since = None;
                     if let Some(ctrl) = self
                         .session
                         .as_ref()
                         .and_then(SessionEngine::replay_control)
                     {
                         let progress = ctrl.progress();
-                        if progress.total_records > 0
+                        let restarted = if progress.total_records > 0
                             && progress.current_index >= progress.total_records
                         {
                             // Natural EOF restart: atomically reset replay position, codec
                             // generation/state, and waveform/frame buffers before playing so
                             // frames never duplicate or emit phantom sequence wrap gaps.
-                            self.seek_replay(0.0);
-                        }
-                        if let Some(ctrl) = self
-                            .session
-                            .as_ref()
-                            .and_then(SessionEngine::replay_control)
+                            self.seek_replay(0.0)
+                        } else {
+                            true
+                        };
+                        if restarted
+                            && let Some(ctrl) = self
+                                .session
+                                .as_ref()
+                                .and_then(SessionEngine::replay_control)
                         {
                             ctrl.play();
-                            self.cached_replay_progress = Some(ctrl.progress());
+                            self.cached_replay_progress =
+                                Some(self.overlay_replay_loop_flag(ctrl.progress()));
                         }
                         self.request_repaint_all_viewports(ctx);
                     }
                 }
                 ToolbarAction::ReplayPause => {
+                    self.replay_loop_eof_since = None;
                     if let Some(ctrl) = self
                         .session
                         .as_ref()
                         .and_then(SessionEngine::replay_control)
                     {
                         ctrl.pause();
-                        self.cached_replay_progress = Some(ctrl.progress());
+                        self.cached_replay_progress =
+                            Some(self.overlay_replay_loop_flag(ctrl.progress()));
                         self.request_repaint_all_viewports(ctx);
                     }
                 }
@@ -1231,7 +1312,8 @@ impl BaudCraftApp {
                     {
                         match ctrl.set_speed(speed) {
                             Ok(()) => {
-                                self.cached_replay_progress = Some(ctrl.progress());
+                                self.cached_replay_progress =
+                                    Some(self.overlay_replay_loop_flag(ctrl.progress()));
                             }
                             Err(err) => {
                                 self.status_state.notice =
@@ -1241,13 +1323,20 @@ impl BaudCraftApp {
                     }
                 }
                 ToolbarAction::ReplaySetLoop(enabled) => {
+                    self.replay_loop_enabled = enabled;
+                    if !enabled {
+                        self.replay_loop_eof_since = None;
+                    }
                     if let Some(ctrl) = self
                         .session
                         .as_ref()
                         .and_then(SessionEngine::replay_control)
                     {
-                        ctrl.set_loop_enabled(enabled);
-                        self.cached_replay_progress = Some(ctrl.progress());
+                        // Keep underlying `ReplayControl::loop_enabled == false` so natural EOF
+                        // triggers UI-orchestrated atomic `seek_replay(0.0)` + `play()` cleanly.
+                        self.cached_replay_progress =
+                            Some(self.overlay_replay_loop_flag(ctrl.progress()));
+                        self.request_repaint_all_viewports(ctx);
                     }
                 }
                 ToolbarAction::ReplaySeekRatio(ratio) => {
@@ -1352,7 +1441,7 @@ impl BaudCraftApp {
                 self.clear_waveform();
             }
             self.status_state.notice = Some(StatusNotice::info(format!(
-                "已预设解码协议为 {}（打开串口后自动生效）",
+                "已预设解码协议为 {}（打开串口或回放后自动生效）",
                 protocol_kind_label(kind)
             )));
         }
@@ -2133,7 +2222,7 @@ fn is_disk_logger_error(err: &TransportError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use baudcraft_transports::{LogSinkConfig, MockTransport};
 
@@ -2162,6 +2251,8 @@ mod tests {
             next_open_attempt_id: 1,
             replay_source_label: None,
             cached_replay_progress: None,
+            replay_loop_enabled: false,
+            replay_loop_eof_since: None,
             terminal_buffer: TerminalBuffer::default(),
             waveform_store: WaveformStore::default(),
             frame_history: FrameHistoryStore::default(),
@@ -3944,6 +4035,171 @@ mod tests {
                 && n.message.contains("热切换模板")),
             "failed set_codec must write error notice: {:?}",
             app.status_state.notice
+        );
+    }
+
+    #[test]
+    fn test_replay_ui_loop_enabled_resets_buffers_and_codec_cleanly_across_cycles() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        // Start GrainSilo 38-frame demo at 50x and enable UI-orchestrated replay looping
+        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+        assert!(!app.replay_loop_enabled);
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::ReplaySetLoop(true)]);
+        assert!(app.replay_loop_enabled);
+        assert!(
+            app.cached_replay_progress.is_some_and(|p| p.loop_enabled),
+            "cached_replay_progress must reflect UI replay_loop_enabled == true"
+        );
+        // Underlying ReplayControl must stay non-looping so silent transport wrap never occurs
+        let underlying_loop = app
+            .session
+            .as_ref()
+            .and_then(SessionEngine::replay_control)
+            .is_some_and(|c| c.progress().loop_enabled);
+        assert!(
+            !underlying_loop,
+            "underlying ReplayControl must keep loop_enabled == false for UI atomic cycle reset"
+        );
+
+        // Cycle 1: wait for natural EOF with all 38 frames decoded and EOF dwell armed
+        let deadline1 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline1 {
+            app.poll_session(&ctx);
+            let at_eof = app
+                .cached_replay_progress
+                .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
+            if at_eof && app.frame_history.len() == 38 && app.replay_loop_eof_since.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.frame_history.len(), 38);
+        assert_eq!(app.waveform_store.total_missing_frames(), 2);
+        assert!(
+            app.replay_loop_eof_since.is_some(),
+            "cycle 1 natural EOF must arm replay_loop_eof_since dwell timer"
+        );
+
+        // Wait past the 150ms EOF dwell and verify automatic atomic cycle-2 restart
+        thread::sleep(REPLAY_LOOP_EOF_DWELL + Duration::from_millis(25));
+        app.poll_session(&ctx);
+        assert!(
+            app.replay_loop_eof_since.is_none(),
+            "cycle 2 auto-restart must clear replay_loop_eof_since"
+        );
+        assert!(
+            app.cached_replay_progress
+                .is_some_and(|p| p.playing && p.loop_enabled),
+            "cycle 2 must auto-resume playing while keeping loop_enabled == true: {:?}",
+            app.cached_replay_progress
+        );
+
+        // Cycle 2: wait for natural EOF with all 38 frames cleanly re-decoded
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 {
+            app.poll_session(&ctx);
+            let at_eof = app
+                .cached_replay_progress
+                .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
+            if at_eof && app.frame_history.len() == 38 && app.replay_loop_eof_since.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            app.frame_history.len(),
+            38,
+            "cycle 2 must contain exactly 38 frames with zero cross-cycle accumulation"
+        );
+        assert_eq!(
+            app.waveform_store.total_missing_frames(),
+            2,
+            "cycle 2 must preserve exact 2 real missing frames with zero phantom wrap gap"
+        );
+        assert!(
+            app.cached_replay_progress.is_some_and(|p| p.loop_enabled),
+            "cached_replay_progress.loop_enabled must remain true across cycles"
+        );
+
+        // Unchecking loop cancels armed dwell cleanly
+        app.handle_toolbar_actions(&ctx, vec![ToolbarAction::ReplaySetLoop(false)]);
+        assert!(!app.replay_loop_enabled);
+        assert!(app.replay_loop_eof_since.is_none());
+        assert!(app.cached_replay_progress.is_some_and(|p| !p.loop_enabled));
+        app.close_replay_session();
+    }
+
+    #[test]
+    fn test_start_grainsilo_demo_failure_preserves_prior_state_and_session() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.apply_workspace_preset(WorkspacePreset::SerialOnly);
+        app.protocol_kind = ProtocolKind::FireWater;
+        let mut custom_tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        custom_tpl.name = "保留原模板".to_string();
+        app.active_template = custom_tpl.clone();
+        app.frame_inspector_state
+            .sync_from_template(&app.active_template);
+        let ctx = egui::Context::default();
+
+        // Invalid speed (0.0) causes `open_replay_from_records` to fail before any state mutation
+        app.start_grainsilo_demo_with_speed(&ctx, 0.0);
+
+        assert_eq!(app.app_mode, AppTransportMode::Serial);
+        assert_eq!(app.protocol_kind, ProtocolKind::FireWater);
+        assert_eq!(app.active_template, custom_tpl);
+        assert_eq!(app.workspace_preset, WorkspacePreset::SerialOnly);
+        assert!(!dock_contains_tab(
+            &app.dock_state,
+            PanelTab::FrameInspector
+        ));
+        assert_eq!(app.transport_state, TransportState::Connected);
+        assert!(
+            app.session.is_some(),
+            "failed demo launch must not destroy existing active session"
+        );
+        assert!(app.status_state.notice.as_ref().is_some_and(|n| n.severity
+            == crate::ui::status_bar::NoticeSeverity::Error
+            && n.message.contains("启动粮仓探杆演示失败")));
+    }
+
+    #[test]
+    fn test_replay_runtime_fatal_error_keeps_disconnected_state_and_error_notice() {
+        let (parts, harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.app_mode = AppTransportMode::Replay;
+        app.replay_loop_enabled = true;
+
+        // Trigger a non-logger transport error while in Replay mode
+        harness.trigger_disconnect();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.session.is_some() && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(app.session.is_none());
+        assert_eq!(
+            app.transport_state,
+            TransportState::Disconnected,
+            "Replay runtime fatal error must settle to Disconnected (symmetric with load failure)"
+        );
+        assert!(!app.replay_loop_enabled);
+        assert!(app.replay_loop_eof_since.is_none());
+        assert!(
+            app.status_state
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.severity == crate::ui::status_bar::NoticeSeverity::Error),
+            "Replay runtime error must be surfaced in status_state.notice"
         );
     }
 }

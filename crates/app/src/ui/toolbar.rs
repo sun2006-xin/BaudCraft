@@ -684,6 +684,48 @@ fn format_duration_short(ns: u64) -> String {
     }
 }
 
+fn format_replay_progress_text(
+    progress: ReplayProgress,
+    slider_ratio: f64,
+    is_seeking: bool,
+) -> String {
+    let clamped_ratio = slider_ratio.clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pct = (clamped_ratio * 100.0).round() as u32;
+    if is_seeking {
+        if progress.total_duration_ns > 0 {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let preview_ns = (clamped_ratio * (progress.total_duration_ns as f64))
+                .round()
+                .clamp(0.0, progress.total_duration_ns as f64) as u64;
+            format!(
+                "跳转 {pct}% · {}/{}",
+                format_duration_short(preview_ns),
+                format_duration_short(progress.total_duration_ns)
+            )
+        } else {
+            format!("跳转 {pct}%")
+        }
+    } else if progress.total_duration_ns > 0 {
+        format!(
+            "{}/{} ({pct}% · {}/{})",
+            progress.current_index,
+            progress.total_records,
+            format_duration_short(progress.elapsed_ns),
+            format_duration_short(progress.total_duration_ns)
+        )
+    } else {
+        format!(
+            "{}/{} ({pct}%)",
+            progress.current_index, progress.total_records
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_replay_source_buttons(
     ui: &mut egui::Ui,
@@ -879,21 +921,8 @@ fn render_replay_transport_controls(
         actions.push(ToolbarAction::ReplaySeekRatio(slider_ratio.clamp(0.0, 1.0)));
     }
 
-    let pct = (slider_ratio * 100.0).round() as u32;
-    let progress_text = if progress.total_duration_ns > 0 {
-        format!(
-            "{}/{} ({pct}% · {}/{})",
-            progress.current_index,
-            progress.total_records,
-            format_duration_short(progress.elapsed_ns),
-            format_duration_short(progress.total_duration_ns)
-        )
-    } else {
-        format!(
-            "{}/{} ({pct}%)",
-            progress.current_index, progress.total_records
-        )
-    };
+    let progress_text =
+        format_replay_progress_text(progress, slider_ratio, state.replay_seek_draft.is_some());
     let prog_resp = nowrap_label(
         ui,
         RichText::new(progress_text)
@@ -1416,7 +1445,7 @@ fn render_protocol_and_preset_group(
                 })
                 .response
                 .on_hover_text(
-                    "切换波形解码协议（连接态即时热切换，未连接态将在打开串口后自动生效）",
+                    "切换波形解码协议（连接态即时热切换，未连接态将在打开串口或回放后自动生效）",
                 )
         })
         .inner;
@@ -2689,5 +2718,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_replay_progress_text_previews_target_timestamp_while_dragging() {
+        let progress = ReplayProgress {
+            current_index: 5,
+            total_records: 38,
+            elapsed_ns: 750_000_000,
+            total_duration_ns: 5_600_000_000,
+            playing: true,
+            speed: 1.0,
+            loop_enabled: false,
+        };
+        assert_eq!(
+            format_replay_progress_text(progress, 0.5, true),
+            "跳转 50% · 2.8s/5.6s"
+        );
+        assert_eq!(
+            format_replay_progress_text(progress, progress.ratio(), false),
+            "5/38 (13% · 0.8s/5.6s)"
+        );
+
+        let zero_dur = ReplayProgress {
+            total_duration_ns: 0,
+            ..progress
+        };
+        assert_eq!(
+            format_replay_progress_text(zero_dur, 0.75, true),
+            "跳转 75%"
+        );
     }
 }

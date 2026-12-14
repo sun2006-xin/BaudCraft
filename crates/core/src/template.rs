@@ -232,6 +232,7 @@ impl ProtocolTemplate {
             ));
         }
 
+        let max_payload_end = max_frame_len.saturating_sub(checksum_len);
         for (idx, field) in self.fields.iter().enumerate() {
             if field.name.trim().is_empty() {
                 return Err(format!("field #{idx} name cannot be empty"));
@@ -254,17 +255,17 @@ impl ProtocolTemplate {
                     field.name, field.offset
                 ));
             };
-            if field_end > max_frame_len {
+            if field_end > max_payload_end {
                 return Err(format!(
-                    "field '{}' range {}..{} exceeds maximum frame length {max_frame_len}",
+                    "field '{}' range {}..{} overlaps checksum or exceeds maximum non-checksum frame end {max_payload_end} (max frame length {max_frame_len}, checksum {checksum_len} bytes)",
                     field.name, field.offset, field_end
                 ));
             }
             if let Some((cond_offset, _)) = field.when_byte_eq
-                && cond_offset >= max_frame_len
+                && cond_offset >= max_payload_end
             {
                 return Err(format!(
-                    "field '{}' condition byte offset {cond_offset} exceeds maximum frame length {max_frame_len}",
+                    "field '{}' condition byte offset {cond_offset} overlaps checksum or exceeds maximum non-checksum frame end {max_payload_end} (max frame length {max_frame_len}, checksum {checksum_len} bytes)",
                     field.name
                 ));
             }
@@ -654,6 +655,61 @@ mod tests {
         let mut out_of_bounds_field = valid.clone();
         out_of_bounds_field.fields[0].offset = 254;
         assert!(out_of_bounds_field.validate().is_err());
+
+        // Variable-length frame: max_frame_len = 254, checksum = 2 bytes -> max_payload_end = 252
+        let mut field_at_payload_limit = valid.clone();
+        field_at_payload_limit.fields[0].offset = 251;
+        field_at_payload_limit.fields[0].data_type = FieldDataType::U8;
+        assert_eq!(field_at_payload_limit.validate(), Ok(()));
+
+        let mut field_in_checksum = valid.clone();
+        field_in_checksum.fields[0].offset = 252;
+        field_in_checksum.fields[0].data_type = FieldDataType::U8;
+        assert!(field_in_checksum.validate().is_err());
+
+        let mut field_straddling_checksum = valid.clone();
+        field_straddling_checksum.fields[0].offset = 251;
+        field_straddling_checksum.fields[0].data_type = FieldDataType::U16;
+        assert!(field_straddling_checksum.validate().is_err());
+
+        let mut cond_at_payload_limit = valid.clone();
+        cond_at_payload_limit.fields[0].when_byte_eq = Some((251, 0x03));
+        assert_eq!(cond_at_payload_limit.validate(), Ok(()));
+
+        let mut cond_in_checksum = valid.clone();
+        cond_in_checksum.fields[0].when_byte_eq = Some((252, 0x03));
+        assert!(cond_in_checksum.validate().is_err());
+
+        // Fixed-length frame: total_bytes = 10, checksum = 2 bytes -> max_payload_end = 8
+        let mut fixed_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "Fixed Checksum Guard".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 10 },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![TemplateField {
+                name: "tail_u8".to_string(),
+                offset: 7,
+                data_type: FieldDataType::U8,
+                endian: ByteEndian::Big,
+                scale: 1.0,
+                bias: 0.0,
+                unit: String::new(),
+                role: FieldRole::Field,
+                when_byte_eq: Some((7, 0x01)),
+                value_labels: Vec::new(),
+            }],
+        };
+        assert_eq!(fixed_tpl.validate(), Ok(()));
+
+        fixed_tpl.fields[0].data_type = FieldDataType::U16; // 7..9 overlaps checksum 8..10
+        assert!(fixed_tpl.validate().is_err());
+
+        fixed_tpl.fields[0].data_type = FieldDataType::U8;
+        fixed_tpl.fields[0].when_byte_eq = Some((8, 0x01)); // offset 8 is inside checksum
+        assert!(fixed_tpl.validate().is_err());
 
         let oversized_json = " ".repeat(MAX_TEMPLATE_JSON_BYTES + 1);
         assert!(ProtocolTemplate::from_json_str(&oversized_json).is_err());

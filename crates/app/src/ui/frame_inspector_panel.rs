@@ -226,6 +226,7 @@ pub struct FrameInspectorState {
     pub draft_error: Option<String>,
     last_scrolled_frame_id: Option<u64>,
     filtered_indices: Vec<usize>,
+    filtered_cache_key: Option<(u64, usize, bool)>,
 }
 
 impl Default for FrameInspectorState {
@@ -256,6 +257,7 @@ impl FrameInspectorState {
             draft_error: None,
             last_scrolled_frame_id: None,
             filtered_indices: Vec::new(),
+            filtered_cache_key: None,
         };
         state.sync_from_template(template);
         state
@@ -303,6 +305,7 @@ impl FrameInspectorState {
     pub fn on_frames_cleared(&mut self) {
         self.last_scrolled_frame_id = None;
         self.filtered_indices.clear();
+        self.filtered_cache_key = None;
     }
 
     /// Builds and validates a [`ProtocolTemplate`] from the current editor draft without
@@ -379,19 +382,34 @@ impl FrameInspectorState {
         Ok(template)
     }
 
-    /// Populates `filtered_indices` with indices of records matching the active filter.
+    /// Populates `filtered_indices` with indices of records matching the active filter, reusing
+    /// the cached slice whenever `(total_frames_seen, len, only_checksum_errors)` is unchanged.
     pub fn collect_visible_indices(&mut self, store: &FrameHistoryStore) -> usize {
-        if !self.only_checksum_errors {
-            self.filtered_indices.clear();
-            return store.len();
+        let key = (
+            store.total_frames_seen(),
+            store.len(),
+            self.only_checksum_errors,
+        );
+        if self.filtered_cache_key == Some(key) {
+            return if self.only_checksum_errors {
+                self.filtered_indices.len()
+            } else {
+                store.len()
+            };
         }
         self.filtered_indices.clear();
-        for (idx, rec) in store.iter().enumerate() {
-            if rec.checksum_ok == Some(false) {
-                self.filtered_indices.push(idx);
+        if self.only_checksum_errors {
+            for (idx, rec) in store.iter().enumerate() {
+                if rec.checksum_ok == Some(false) {
+                    self.filtered_indices.push(idx);
+                }
             }
+            self.filtered_cache_key = Some(key);
+            self.filtered_indices.len()
+        } else {
+            self.filtered_cache_key = Some(key);
+            store.len()
         }
-        self.filtered_indices.len()
     }
 
     fn resolve_visible_record<'a>(
@@ -1895,6 +1913,48 @@ mod tests {
             .expect("must return bad CRC frame #24");
         assert_eq!(only_rec.seq, Some(24));
         assert_eq!(only_rec.checksum_ok, Some(false));
+
+        // Cache key must be populated and reused on steady-state polls without re-scanning
+        assert_eq!(
+            state.filtered_cache_key,
+            Some((store.total_frames_seen(), store.len(), true))
+        );
+        let cached_ptr = state.filtered_indices.as_ptr();
+        assert_eq!(state.collect_visible_indices(&store), 1);
+        assert_eq!(state.filtered_indices.as_ptr(), cached_ptr);
+
+        // Ring-buffer eviction at constant `len()` still increments `total_frames_seen()` and
+        // invalidates the cached filter indices cleanly.
+        let mut ring = FrameHistoryStore::new(2);
+        let mut rec1 = only_rec.clone();
+        rec1.frame_id = 1;
+        rec1.checksum_ok = Some(false);
+        let mut rec2 = only_rec.clone();
+        rec2.frame_id = 2;
+        rec2.checksum_ok = Some(true);
+        let mut rec3 = only_rec.clone();
+        rec3.frame_id = 3;
+        rec3.checksum_ok = Some(false);
+        ring.push(rec1);
+        ring.push(rec2);
+
+        let mut ring_state = FrameInspectorState {
+            only_checksum_errors: true,
+            ..FrameInspectorState::default()
+        };
+        assert_eq!(ring_state.collect_visible_indices(&ring), 1);
+        assert_eq!(ring_state.filtered_indices, vec![0]);
+
+        // Pushing rec3 evicts rec1 (len stays 2, total_frames_seen becomes 3); bad CRC moves to idx 1
+        ring.push(rec3);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.total_frames_seen(), 3);
+        assert_eq!(ring_state.collect_visible_indices(&ring), 1);
+        assert_eq!(ring_state.filtered_indices, vec![1]);
+
+        ring_state.on_frames_cleared();
+        assert_eq!(ring_state.filtered_cache_key, None);
+        assert!(ring_state.filtered_indices.is_empty());
     }
 
     #[test]
