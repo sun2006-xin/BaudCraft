@@ -135,3 +135,7 @@ BaudCraft/
 - [正式设计规格书（docs/specs/2026-12-07-baudcraft-design.md）](docs/specs/2026-12-07-baudcraft-design.md)
 - [M1 串口基石实现计划（docs/plans/2026-12-07-m1-serial-foundation.md）](docs/plans/2026-12-07-m1-serial-foundation.md)
 - [M2 实时波形与双主题实现计划（docs/plans/2026-12-09-m2-waveform-and-dual-theme.md）](docs/plans/2026-12-09-m2-waveform-and-dual-theme.md)
+
+## 开源许可
+
+本项目采用 [Apache License 2.0](LICENSE)。
