@@ -1,0 +1,248 @@
+//! Pure-Rust frame checksum algorithms (Sum8, Xor8, CRC-16/Modbus, CRC-16/CCITT-FALSE).
+
+use baudcraft_core::ChecksumKind;
+
+/// Computes the 8-bit wrapping additive checksum (`sum8`) over `data`.
+#[must_use]
+pub fn sum8(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
+/// Computes the 8-bit bitwise XOR checksum (`xor8`) over `data`.
+#[must_use]
+pub fn xor8(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |acc, &b| acc ^ b)
+}
+
+/// Computes reflected CRC-16/MODBUS (polynomial `0xA001`, initial value `0xFFFF`).
+#[must_use]
+pub fn crc16_modbus(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Computes CRC-16/CCITT-FALSE (polynomial `0x1021`, initial value `0xFFFF`, no final XOR).
+#[must_use]
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Verifies the trailing checksum bytes of `frame` according to `kind`.
+///
+/// Returns `(status, diagnostic_detail)`:
+/// - `ChecksumKind::None` => `(None, "无校验")`
+/// - Frame too short to contain data + checksum => `(Some(false), "帧长不足以包含校验字节")`
+/// - Otherwise => `(Some(expected == received), human-readable hex diagnostic string)`
+#[must_use]
+pub fn verify_checksum(kind: ChecksumKind, frame: &[u8]) -> (Option<bool>, String) {
+    if kind == ChecksumKind::None {
+        return (None, "无校验".to_string());
+    }
+
+    let chk_len = kind.byte_len();
+    if frame.len() <= chk_len {
+        return (Some(false), "帧长不足以包含校验字节".to_string());
+    }
+
+    let (body, tail) = frame.split_at(frame.len() - chk_len);
+
+    match kind {
+        ChecksumKind::None => (None, "无校验".to_string()),
+        ChecksumKind::Sum8 => {
+            let [received] = *tail else {
+                return (Some(false), "帧长不足以包含校验字节".to_string());
+            };
+            let expected = sum8(body);
+            format_u8_result("Sum8", expected, received)
+        }
+        ChecksumKind::Xor8 => {
+            let [received] = *tail else {
+                return (Some(false), "帧长不足以包含校验字节".to_string());
+            };
+            let expected = xor8(body);
+            format_u8_result("Xor8", expected, received)
+        }
+        ChecksumKind::Crc16ModbusLe => {
+            let [lo, hi] = *tail else {
+                return (Some(false), "帧长不足以包含校验字节".to_string());
+            };
+            let expected = crc16_modbus(body);
+            let received = u16::from_le_bytes([lo, hi]);
+            format_u16_result("CRC16-Modbus(LE)", expected, received)
+        }
+        ChecksumKind::Crc16ModbusBe => {
+            let [hi, lo] = *tail else {
+                return (Some(false), "帧长不足以包含校验字节".to_string());
+            };
+            let expected = crc16_modbus(body);
+            let received = u16::from_be_bytes([hi, lo]);
+            format_u16_result("CRC16-Modbus(BE)", expected, received)
+        }
+        ChecksumKind::Crc16CcittBe => {
+            let [hi, lo] = *tail else {
+                return (Some(false), "帧长不足以包含校验字节".to_string());
+            };
+            let expected = crc16_ccitt(body);
+            let received = u16::from_be_bytes([hi, lo]);
+            format_u16_result("CRC16-CCITT(BE)", expected, received)
+        }
+    }
+}
+
+fn format_u8_result(name: &str, expected: u8, received: u8) -> (Option<bool>, String) {
+    if expected == received {
+        (
+            Some(true),
+            format!("{name} 校验通过 (计算 0x{expected:02X} == 帧内 0x{received:02X})"),
+        )
+    } else {
+        (
+            Some(false),
+            format!("{name} 校验失败 (计算 0x{expected:02X} != 帧内 0x{received:02X})"),
+        )
+    }
+}
+
+fn format_u16_result(name: &str, expected: u16, received: u16) -> (Option<bool>, String) {
+    if expected == received {
+        (
+            Some(true),
+            format!("{name} 校验通过 (计算 0x{expected:04X} == 帧内 0x{received:04X})"),
+        )
+    } else {
+        (
+            Some(false),
+            format!("{name} 校验失败 (计算 0x{expected:04X} != 帧内 0x{received:04X})"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checksum_standard_vectors_sum8_xor8_crc16_modbus_and_ccitt() {
+        assert_eq!(sum8(&[]), 0x00);
+        assert_eq!(sum8(&[0xFF, 0x02]), 0x01);
+        assert_eq!(sum8(b"123456789"), 0xDD);
+
+        assert_eq!(xor8(&[]), 0x00);
+        assert_eq!(xor8(&[0xAA, 0x55]), 0xFF);
+        assert_eq!(xor8(b"123456789"), 0x31);
+
+        assert_eq!(crc16_modbus(b"123456789"), 0x4B37);
+        assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+    }
+
+    #[test]
+    fn test_verify_checksum_all_kinds_pass_fail_and_short_frame() {
+        let (status, detail) = verify_checksum(ChecksumKind::None, b"abc");
+        assert_eq!(status, None);
+        assert_eq!(detail, "无校验");
+
+        // Short frames for 1-byte and 2-byte checksums
+        for kind in [ChecksumKind::Sum8, ChecksumKind::Xor8] {
+            for short in [&[][..], &[0x01][..]] {
+                let (st, msg) = verify_checksum(kind, short);
+                assert_eq!(st, Some(false));
+                assert_eq!(msg, "帧长不足以包含校验字节");
+            }
+        }
+        for kind in [
+            ChecksumKind::Crc16ModbusLe,
+            ChecksumKind::Crc16ModbusBe,
+            ChecksumKind::Crc16CcittBe,
+        ] {
+            for short in [&[][..], &[0x01][..], &[0x01, 0x02][..]] {
+                let (st, msg) = verify_checksum(kind, short);
+                assert_eq!(st, Some(false));
+                assert_eq!(msg, "帧长不足以包含校验字节");
+            }
+        }
+
+        // Sum8
+        let mut f_sum = b"123456789".to_vec();
+        f_sum.push(0xDD);
+        let (st, msg) = verify_checksum(ChecksumKind::Sum8, &f_sum);
+        assert_eq!(st, Some(true));
+        assert!(msg.contains("0xDD"), "detail: {msg}");
+        *f_sum.last_mut().expect("tail") ^= 0x01;
+        let (st, msg) = verify_checksum(ChecksumKind::Sum8, &f_sum);
+        assert_eq!(st, Some(false));
+        assert!(
+            msg.contains("0xDD") && msg.contains("0xDC"),
+            "detail: {msg}"
+        );
+
+        // Xor8
+        let mut f_xor = b"123456789".to_vec();
+        f_xor.push(0x31);
+        let (st, msg) = verify_checksum(ChecksumKind::Xor8, &f_xor);
+        assert_eq!(st, Some(true));
+        assert!(msg.contains("0x31"), "detail: {msg}");
+        *f_xor.last_mut().expect("tail") ^= 0xFF;
+        let (st, msg) = verify_checksum(ChecksumKind::Xor8, &f_xor);
+        assert_eq!(st, Some(false));
+        assert!(
+            msg.contains("0x31") && msg.contains("0xCE"),
+            "detail: {msg}"
+        );
+
+        // CRC16-Modbus LE (low byte first: 0x37, 0x4B)
+        let mut f_mod_le = b"123456789".to_vec();
+        f_mod_le.extend_from_slice(&[0x37, 0x4B]);
+        let (st, msg) = verify_checksum(ChecksumKind::Crc16ModbusLe, &f_mod_le);
+        assert_eq!(st, Some(true));
+        assert!(msg.contains("0x4B37"), "detail: {msg}");
+        // Same bytes must fail BE check
+        let (st_be, msg_be) = verify_checksum(ChecksumKind::Crc16ModbusBe, &f_mod_le);
+        assert_eq!(st_be, Some(false));
+        assert!(
+            msg_be.contains("0x4B37") && msg_be.contains("0x374B"),
+            "detail: {msg_be}"
+        );
+
+        // CRC16-Modbus BE (high byte first: 0x4B, 0x37)
+        let mut f_mod_be = b"123456789".to_vec();
+        f_mod_be.extend_from_slice(&[0x4B, 0x37]);
+        let (st, msg) = verify_checksum(ChecksumKind::Crc16ModbusBe, &f_mod_be);
+        assert_eq!(st, Some(true));
+        assert!(msg.contains("0x4B37"), "detail: {msg}");
+
+        // CRC16-CCITT BE (0x29, 0xB1)
+        let mut f_ccitt = b"123456789".to_vec();
+        f_ccitt.extend_from_slice(&[0x29, 0xB1]);
+        let (st, msg) = verify_checksum(ChecksumKind::Crc16CcittBe, &f_ccitt);
+        assert_eq!(st, Some(true));
+        assert!(msg.contains("0x29B1"), "detail: {msg}");
+        *f_ccitt.last_mut().expect("tail") ^= 0x0F;
+        let (st, msg) = verify_checksum(ChecksumKind::Crc16CcittBe, &f_ccitt);
+        assert_eq!(st, Some(false));
+        assert!(
+            msg.contains("0x29B1") && msg.contains("0x29BE"),
+            "detail: {msg}"
+        );
+    }
+}
