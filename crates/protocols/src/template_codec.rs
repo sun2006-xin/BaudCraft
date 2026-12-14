@@ -6,8 +6,14 @@ use baudcraft_core::{
     ProtocolTemplate, TemplateField, TimeSource, format_hex_upper,
 };
 
-use crate::checksum::verify_checksum;
+use crate::checksum::{checksum_matches, verify_checksum};
 use crate::{DEFAULT_MAX_ABS_VALUE, MAX_REMAINDER_BYTES};
+
+/// Maximum cumulative bytes checksummed during a single lookahead scan (16 KiB).
+///
+/// Guarantees worst-case linear time even under adversarial bursts of repeated fake headers
+/// paired with maximum length fields.
+const MAX_LOOKAHEAD_CRC_BYTES: usize = 16 * 1024;
 
 /// Streaming sliding-window binary protocol decoder configured by a [`ProtocolTemplate`].
 ///
@@ -24,6 +30,7 @@ use crate::{DEFAULT_MAX_ABS_VALUE, MAX_REMAINDER_BYTES};
 pub struct TemplateCodec {
     template: ProtocolTemplate,
     remainder: Vec<u8>,
+    lookahead_checked_len: usize,
     next_frame_id: u64,
     last_channel_count: Option<usize>,
     max_abs_value: f64,
@@ -36,6 +43,7 @@ impl TemplateCodec {
         Ok(Self {
             template,
             remainder: Vec::new(),
+            lookahead_checked_len: 0,
             next_frame_id: 1,
             last_channel_count: None,
             max_abs_value: DEFAULT_MAX_ABS_VALUE,
@@ -49,6 +57,7 @@ impl TemplateCodec {
         Self {
             template: ProtocolTemplate::autolink_v22_grainsilo_probe(),
             remainder: Vec::new(),
+            lookahead_checked_len: 0,
             next_frame_id: 1,
             last_channel_count: None,
             max_abs_value: DEFAULT_MAX_ABS_VALUE,
@@ -58,6 +67,7 @@ impl TemplateCodec {
     /// Resets the buffered streaming remainder, frame ID sequence, and channel topology state.
     pub fn reset(&mut self) {
         self.remainder.clear();
+        self.lookahead_checked_len = 0;
         self.next_frame_id = 1;
         self.last_channel_count = None;
     }
@@ -85,60 +95,68 @@ impl TemplateCodec {
                 let keep = header_len.saturating_sub(1).min(remaining);
                 discarded_noise = discarded_noise.saturating_add(remaining - keep);
                 flush_noise_warning(&mut discarded_noise, out);
+                self.lookahead_checked_len = 0;
                 return buf.len() - keep;
             };
 
             let start = cursor + rel_start;
+            if start > 0 {
+                self.lookahead_checked_len = 0;
+            }
             discarded_noise = discarded_noise.saturating_add(rel_start);
 
             match candidate_frame_len(&self.template, buf, start) {
                 FrameLenStatus::NeedMoreLengthBytes => {
-                    if let Some(valid_pos) = self.find_valid_frame_start(buf, start + 1, buf.len())
-                    {
-                        discarded_noise = discarded_noise.saturating_add(valid_pos - start);
-                        cursor = valid_pos;
-                        continue;
-                    }
+                    // Validated templates guarantee `len_end <= min_frame_len`, so no complete
+                    // frame can fit inside `buf[start + 1..]` yet.
                     flush_noise_warning(&mut discarded_noise, out);
                     return start;
                 }
                 FrameLenStatus::InvalidLength => {
                     discarded_noise = discarded_noise.saturating_add(1);
                     cursor = start + 1;
+                    self.lookahead_checked_len = 0;
                     continue;
                 }
                 FrameLenStatus::Len(frame_len) => {
                     let Some(frame_end) = start.checked_add(frame_len) else {
                         discarded_noise = discarded_noise.saturating_add(1);
                         cursor = start + 1;
+                        self.lookahead_checked_len = 0;
                         continue;
                     };
 
                     if frame_end <= buf.len() {
                         let frame = &buf[start..frame_end];
-                        let (checksum_ok, checksum_detail) =
-                            verify_checksum(self.template.checksum, frame);
+                        let quick_ok = checksum_matches(self.template.checksum, frame);
 
-                        if checksum_ok == Some(false)
+                        if quick_ok == Some(false)
                             && let Some(valid_pos) =
-                                self.find_valid_frame_start(buf, start + 1, frame_end)
+                                self.find_valid_frame_start(buf, start + 1, frame_end, 0)
                         {
                             discarded_noise = discarded_noise.saturating_add(valid_pos - start);
                             cursor = valid_pos;
+                            self.lookahead_checked_len = 0;
                             continue;
                         }
 
+                        let (checksum_ok, checksum_detail) =
+                            verify_checksum(self.template.checksum, frame);
                         flush_noise_warning(&mut discarded_noise, out);
                         self.emit_frame(frame, ts_ns, checksum_ok, checksum_detail, out);
                         cursor = frame_end;
+                        self.lookahead_checked_len = 0;
                     } else {
+                        let min_cand_end = start.saturating_add(self.lookahead_checked_len);
                         if let Some(valid_pos) =
-                            self.find_valid_frame_start(buf, start + 1, buf.len())
+                            self.find_valid_frame_start(buf, start + 1, buf.len(), min_cand_end)
                         {
                             discarded_noise = discarded_noise.saturating_add(valid_pos - start);
                             cursor = valid_pos;
+                            self.lookahead_checked_len = 0;
                             continue;
                         }
+                        self.lookahead_checked_len = buf.len() - start;
                         flush_noise_warning(&mut discarded_noise, out);
                         return start;
                     }
@@ -147,6 +165,7 @@ impl TemplateCodec {
         }
 
         flush_noise_warning(&mut discarded_noise, out);
+        self.lookahead_checked_len = 0;
         buf.len()
     }
 
@@ -155,6 +174,7 @@ impl TemplateCodec {
         buf: &[u8],
         scan_start: usize,
         scan_end: usize,
+        min_cand_end: usize,
     ) -> Option<usize> {
         if self.template.checksum == ChecksumKind::None {
             return None;
@@ -165,6 +185,7 @@ impl TemplateCodec {
             .saturating_add(header.len().saturating_sub(1))
             .min(buf.len());
         let mut pos = scan_start;
+        let mut crc_bytes_checked = 0usize;
 
         while pos < limit {
             let rel = find_subslice(&buf[pos..search_end], header)?;
@@ -176,9 +197,14 @@ impl TemplateCodec {
                 candidate_frame_len(&self.template, buf, candidate)
                 && let Some(cand_end) = candidate.checked_add(cand_len)
                 && cand_end <= buf.len()
+                && cand_end > min_cand_end
             {
-                let (ok, _) = verify_checksum(self.template.checksum, &buf[candidate..cand_end]);
-                if ok == Some(true) {
+                if crc_bytes_checked.saturating_add(cand_len) > MAX_LOOKAHEAD_CRC_BYTES {
+                    break;
+                }
+                crc_bytes_checked = crc_bytes_checked.saturating_add(cand_len);
+                if checksum_matches(self.template.checksum, &buf[candidate..cand_end]) == Some(true)
+                {
                     return Some(candidate);
                 }
             }
@@ -346,10 +372,12 @@ impl TemplateCodec {
 
     fn store_tail(&mut self, tail: &[u8], out: &mut Vec<DecodedEvent>) {
         if tail.is_empty() {
+            self.lookahead_checked_len = 0;
             return;
         }
         if tail.len() > MAX_REMAINDER_BYTES {
             self.remainder.clear();
+            self.lookahead_checked_len = 0;
             out.push(DecodedEvent::CodecWarning(format!(
                 "TemplateCodec remainder exceeded {MAX_REMAINDER_BYTES} bytes ({} bytes); cleared buffer to resync",
                 tail.len()
@@ -384,6 +412,7 @@ impl ProtocolCodec for TemplateCodec {
             if self.remainder.len() >= MAX_REMAINDER_BYTES {
                 let dropped = self.remainder.len();
                 self.remainder.clear();
+                self.lookahead_checked_len = 0;
                 out.push(DecodedEvent::CodecWarning(format!(
                     "TemplateCodec remainder exceeded {MAX_REMAINDER_BYTES} bytes ({dropped} bytes); cleared buffer to resync"
                 )));
@@ -604,8 +633,7 @@ fn format_value_display(
 
     let is_float = matches!(field.data_type, FieldDataType::F32 | FieldDataType::F64);
     let precision = infer_precision(field.scale, field.bias, is_float);
-    let formatted_num = if precision == 0 && (field.scale - 1.0).abs() < 1e-12 && field.bias == 0.0
-    {
+    if precision == 0 && (field.scale - 1.0).abs() < 1e-12 && field.bias == 0.0 {
         match raw {
             RawFieldValue::Unsigned(v) => format!("{v}"),
             RawFieldValue::Signed(v) => format!("{v}"),
@@ -613,12 +641,6 @@ fn format_value_display(
         }
     } else {
         format!("{phys:.precision$}")
-    };
-
-    if field.unit.is_empty() {
-        formatted_num
-    } else {
-        format!("{formatted_num} {}", field.unit)
     }
 }
 
@@ -777,7 +799,7 @@ mod tests {
             );
         }
 
-        // Frame #23: valid CRC, 99.00 %RH, status = SENSOR_ERR
+        // Frame #23: valid CRC, 99.00 %RH, status = SENSOR_ERR, clean summary without duplicate units
         let f23 = frames
             .iter()
             .find(|f| f.seq == Some(23))
@@ -788,10 +810,23 @@ mod tests {
             .iter()
             .find(|f| f.name.contains("粮湿"))
             .expect("rh field");
+        assert_eq!(rh23.value_display, "99.00");
+        assert_eq!(rh23.unit, "%RH");
+        let temp23 = f23
+            .fields
+            .iter()
+            .find(|f| f.name.contains("粮温"))
+            .expect("temp field");
+        assert_eq!(temp23.value_display, "24.60");
+        assert_eq!(temp23.unit, "°C");
+        let f23_summary = f23.summary();
         assert!(
-            rh23.value_display.contains("99.00") && rh23.value_display.contains("%RH"),
-            "unexpected rh23 display: {}",
-            rh23.value_display
+            f23_summary.contains("99.00%RH"),
+            "expected summary to contain 99.00%RH, got: {f23_summary}"
+        );
+        assert!(
+            !f23_summary.contains("%RH%RH") && !f23_summary.contains("°C°C"),
+            "summary must not duplicate units: {f23_summary}"
         );
         let status23 = f23
             .fields
@@ -1237,5 +1272,121 @@ mod tests {
         assert_eq!(frames3[0].checksum_ok, Some(true));
         assert_eq!(frames3[0].seq, Some(123));
         assert!(straddle_codec.remainder_len() <= MAX_REMAINDER_BYTES);
+    }
+
+    #[test]
+    fn test_adversarial_garble_bounded_lookahead_and_incremental_byte_by_byte_recovery() {
+        use std::time::Instant;
+
+        use crate::checksum::crc16_modbus;
+
+        // (a) 64 KiB of repeated [0x01, 0x01, 0x01, 0x01, 247, 247, 247, 247] fed in one chunk
+        //     to AutoLink decoder, followed by a valid AutoLink frame.
+        let pattern = [0x01u8, 0x01, 0x01, 0x01, 247, 247, 247, 247];
+        let mut adversarial_64k = Vec::with_capacity(64 * 1024 + 20);
+        for _ in 0..(64 * 1024 / pattern.len()) {
+            adversarial_64k.extend_from_slice(&pattern);
+        }
+        let valid_autolink = build_grainsilo_demo_records()[0].data.clone();
+
+        let mut codec = TemplateCodec::autolink_v22_grainsilo();
+        let mut out = Vec::new();
+        let started = Instant::now();
+        codec.decode(&adversarial_64k, 1_000, &mut out);
+        // Feed valid AutoLink frame right after the 64 KiB adversarial burst
+        out.clear();
+        codec.decode(&valid_autolink, 2_000, &mut out);
+        let elapsed_a = started.elapsed();
+        assert!(
+            elapsed_a.as_millis() < 500,
+            "64 KiB adversarial AutoLink decode took too long: {elapsed_a:?}"
+        );
+        let recovered_a: Vec<_> = extract_frames(&out)
+            .into_iter()
+            .filter(|f| f.checksum_ok == Some(true))
+            .collect();
+        assert_eq!(recovered_a.len(), 1, "must recover valid AutoLink frame");
+        assert_eq!(recovered_a[0].raw_bytes, valid_autolink);
+        assert_eq!(recovered_a[0].seq, Some(1));
+
+        // (b) U16 length-field template with L_max = 4096 fed byte-by-byte with ~4 KiB of fake
+        //     headers (claiming L=4096 at offset 0 and many short/medium fake headers inside),
+        //     followed immediately by a real valid frame.
+        let u16_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "U16-4096".to_string(),
+            description: "Adversarial byte-by-byte U16 L_max=4096 incremental lookahead test"
+                .to_string(),
+            header: vec![0x01],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 1,
+                width: LengthFieldWidth::U16,
+                endian: ByteEndian::Big,
+                extra_bytes: 5,
+                max_payload: 4091,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(256),
+            fields: vec![TemplateField {
+                name: "Seq".to_string(),
+                offset: 3,
+                data_type: FieldDataType::U8,
+                endian: ByteEndian::Big,
+                scale: 1.0,
+                bias: 0.0,
+                unit: String::new(),
+                role: FieldRole::Sequence,
+                when_byte_eq: None,
+                value_labels: Vec::new(),
+            }],
+        };
+
+        let make_u16_frame = |seq: u8, payload_extra: &[u8]| {
+            let payload_len = (1 + payload_extra.len()) as u16;
+            let mut f = Vec::with_capacity(5 + usize::from(payload_len));
+            f.push(0x01);
+            f.extend_from_slice(&payload_len.to_be_bytes());
+            f.push(seq);
+            f.extend_from_slice(payload_extra);
+            let crc = crc16_modbus(&f);
+            f.extend_from_slice(&crc.to_le_bytes());
+            f
+        };
+
+        let real_u16_frame = make_u16_frame(77, &[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+        assert_eq!(real_u16_frame.len(), 11);
+
+        // Build ~4 KiB stream: byte 0 claims full L=4096 (payload=4091), followed by dense fake
+        // headers [0x01, 0x00, 0x08, ...] every 4 bytes up to 4060 bytes, then real valid frame
+        // (total 4071 < 4096, so recovery MUST occur via incremental lookahead!).
+        let mut byte_stream = Vec::with_capacity(4096);
+        byte_stream.push(0x01);
+        byte_stream.extend_from_slice(&4091u16.to_be_bytes());
+        while byte_stream.len() < 4060 {
+            byte_stream.extend_from_slice(&[0x01, 0x00, 0x08, 0x55]);
+        }
+        byte_stream.extend_from_slice(&real_u16_frame);
+
+        let mut u16_codec = TemplateCodec::new(u16_tpl).expect("valid U16 template");
+        let mut out_b = Vec::new();
+        let started_b = Instant::now();
+        for &b in &byte_stream {
+            u16_codec.decode(&[b], 5_000, &mut out_b);
+        }
+        let elapsed_b = started_b.elapsed();
+        assert!(
+            elapsed_b.as_millis() < 500,
+            "4 KiB byte-by-byte U16 lookahead took too long: {elapsed_b:?}"
+        );
+        let frames_b = extract_frames(&out_b);
+        assert_eq!(
+            frames_b.len(),
+            1,
+            "must recover valid U16 frame via lookahead"
+        );
+        assert_eq!(frames_b[0].checksum_ok, Some(true));
+        assert_eq!(frames_b[0].seq, Some(77));
+        assert_eq!(frames_b[0].raw_bytes, real_u16_frame);
+        assert_eq!(u16_codec.remainder_len(), 0);
     }
 }

@@ -6,7 +6,7 @@ pub mod justfloat;
 pub mod template_codec;
 
 pub use baudcraft_core::{DecodedEvent, ProtocolCodec, ProtocolKind, ProtocolTemplate};
-pub use checksum::{crc16_ccitt, crc16_modbus, sum8, verify_checksum, xor8};
+pub use checksum::{checksum_matches, crc16_ccitt, crc16_modbus, sum8, verify_checksum, xor8};
 pub use firewater::FireWaterCodec;
 pub use justfloat::{JUSTFLOAT_TAIL, JustFloatCodec};
 pub use template_codec::TemplateCodec;
