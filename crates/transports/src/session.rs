@@ -11,14 +11,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baudcraft_core::{
-    DecodedEvent, Direction, ProtocolCodec, ProtocolKind, RawChunk, SerialControl,
+    DecodedEvent, Direction, ProtocolCodec, ProtocolKind, RawChunk, ReplayControl, SerialControl,
     TransportCanceller, TransportError, TransportReader, TransportState, TransportWriter,
     format_timestamp_prefix,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use spin_sleep::SpinSleeper;
 
-use crate::TransportParts;
+use crate::{GenericTransportParts, TransportParts};
 
 /// Default bounded capacity for the UI RX/echo display channel.
 pub const DEFAULT_RX_CAP: usize = 4096;
@@ -47,6 +47,45 @@ const RATE_BUCKET_MS: u64 = 100;
 const LOG_MODE_OFF: u8 = 0;
 const LOG_MODE_RAW_BINARY: u8 = 1;
 const LOG_MODE_TEXT_LOG: u8 = 2;
+const LOG_MODE_STRUCTURED_REC: u8 = 3;
+
+const SERIAL_CONTROL_UNSUPPORTED_MSG: &str =
+    "serial line control is only available for Serial transports";
+
+struct UnsupportedSerialControl;
+
+impl SerialControl for UnsupportedSerialControl {
+    fn set_dtr(&self, _level: bool) -> Result<(), TransportError> {
+        Err(TransportError::Io(
+            SERIAL_CONTROL_UNSUPPORTED_MSG.to_string(),
+        ))
+    }
+
+    fn set_rts(&self, _level: bool) -> Result<(), TransportError> {
+        Err(TransportError::Io(
+            SERIAL_CONTROL_UNSUPPORTED_MSG.to_string(),
+        ))
+    }
+
+    fn set_baud_rate(&self, _baud: u32) -> Result<(), TransportError> {
+        Err(TransportError::Io(
+            SERIAL_CONTROL_UNSUPPORTED_MSG.to_string(),
+        ))
+    }
+}
+
+fn write_compact_hex_upper(writer: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hex_buf = [0u8; 512];
+    for slice in data.chunks(hex_buf.len() / 2) {
+        for (i, &byte) in slice.iter().enumerate() {
+            hex_buf[i * 2] = HEX_UPPER[(byte >> 4) as usize];
+            hex_buf[i * 2 + 1] = HEX_UPPER[(byte & 0x0F) as usize];
+        }
+        writer.write_all(&hex_buf[..slice.len() * 2])?;
+    }
+    Ok(())
+}
 
 /// UI wakeup callback invoked whenever new RX/TX chunks or transport state transitions arrive.
 pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
@@ -80,12 +119,16 @@ pub enum LogSinkConfig {
     RawBinary(PathBuf),
     /// Captures timestamped human-readable `[RX]` / `[TX]` text lines (`.log`).
     TextLog(PathBuf),
+    /// Captures nanosecond-timestamped RX/TX chunks as compact JSONL (`.bcrec`).
+    StructuredRec(PathBuf),
 }
 
 impl LogSinkConfig {
     fn path(&self) -> &Path {
         match self {
-            Self::RawBinary(path) | Self::TextLog(path) => path.as_path(),
+            Self::RawBinary(path) | Self::TextLog(path) | Self::StructuredRec(path) => {
+                path.as_path()
+            }
         }
     }
 }
@@ -112,6 +155,7 @@ struct TxEnvelope {
 enum ActiveSinkKind {
     RawBinary,
     TextLog,
+    StructuredRec,
 }
 
 struct ActiveSink {
@@ -125,6 +169,7 @@ impl ActiveSink {
         let (kind, path) = match config {
             LogSinkConfig::RawBinary(p) => (ActiveSinkKind::RawBinary, p.clone()),
             LogSinkConfig::TextLog(p) => (ActiveSinkKind::TextLog, p.clone()),
+            LogSinkConfig::StructuredRec(p) => (ActiveSinkKind::StructuredRec, p.clone()),
         };
 
         let file = OpenOptions::new()
@@ -150,6 +195,7 @@ impl ActiveSink {
         match self.kind {
             ActiveSinkKind::RawBinary => LOG_MODE_RAW_BINARY,
             ActiveSinkKind::TextLog => LOG_MODE_TEXT_LOG,
+            ActiveSinkKind::StructuredRec => LOG_MODE_STRUCTURED_REC,
         }
     }
 
@@ -173,6 +219,19 @@ impl ActiveSink {
                 } else {
                     writeln!(self.writer, "{prefix}{dir} {text}")
                 }
+            }
+            ActiveSinkKind::StructuredRec => {
+                let dir = match chunk.direction {
+                    Direction::Rx => "Rx",
+                    Direction::Tx => "Tx",
+                };
+                write!(
+                    self.writer,
+                    "{{\"ts_ns\":{},\"dir\":\"{dir}\",\"hex\":\"",
+                    chunk.timestamp_ns
+                )
+                .and_then(|()| write_compact_hex_upper(&mut self.writer, &chunk.data))
+                .and_then(|()| self.writer.write_all(b"\"}\n"))
             }
         };
 
@@ -684,7 +743,9 @@ struct SessionThreads {
 /// transmission.
 pub struct SessionEngine {
     shared: Arc<SessionShared>,
+    has_serial_control: bool,
     control: Arc<dyn SerialControl>,
+    replay_control: Option<Arc<dyn ReplayControl>>,
     canceller: Arc<dyn TransportCanceller>,
     rx_rx: Receiver<RawChunk>,
     waveform_rx: Receiver<WaveformEnvelope>,
@@ -698,26 +759,38 @@ pub struct SessionEngine {
 }
 
 impl SessionEngine {
-    /// Spawns a session engine with default channel capacities and no initial disk log sink.
+    /// Spawns a session engine with generalized transport parts and explicit channel capacities.
     #[must_use]
-    pub fn spawn_default(parts: TransportParts) -> Self {
-        Self::spawn_with_log(parts, None)
+    pub fn spawn_with_controls(
+        parts: GenericTransportParts,
+        capacities: SessionCapacities,
+    ) -> Self {
+        Self::spawn_with_controls_and_log(parts, capacities, None)
     }
 
-    /// Spawns a session engine with default channel capacities and an optional initial disk log sink.
+    /// Spawns a session engine with generalized transport parts and default channel capacities.
     #[must_use]
-    pub fn spawn_with_log(parts: TransportParts, log_sink: Option<LogSinkConfig>) -> Self {
-        Self::spawn_with_capacities(parts, SessionCapacities::default(), log_sink)
+    pub fn spawn_with_controls_default(parts: GenericTransportParts) -> Self {
+        Self::spawn_with_controls(parts, SessionCapacities::default())
     }
 
-    /// Spawns a session engine with explicit channel capacities and an optional initial disk log sink.
+    /// Spawns a session engine with generalized transport parts, explicit capacities, and optional log sink.
     #[must_use]
-    pub fn spawn_with_capacities(
-        parts: TransportParts,
+    pub fn spawn_with_controls_and_log(
+        parts: GenericTransportParts,
         caps: SessionCapacities,
         log_sink: Option<LogSinkConfig>,
     ) -> Self {
-        let (reader, writer, control) = parts;
+        let GenericTransportParts {
+            reader,
+            writer,
+            serial_control,
+            replay_control,
+        } = parts;
+        let has_serial_control = serial_control.is_some();
+        let control = serial_control
+            .unwrap_or_else(|| Arc::new(UnsupportedSerialControl) as Arc<dyn SerialControl>);
+
         // Extract the Send + Sync canceller handle BEFORE moving `reader` into the reader thread.
         let canceller = reader.canceller();
 
@@ -770,7 +843,9 @@ impl SessionEngine {
 
         Self {
             shared,
+            has_serial_control,
             control,
+            replay_control,
             canceller,
             rx_rx,
             waveform_rx,
@@ -787,6 +862,28 @@ impl SessionEngine {
                 logger: Some(logger_handle),
             }),
         }
+    }
+
+    /// Spawns a session engine with default channel capacities and no initial disk log sink.
+    #[must_use]
+    pub fn spawn_default(parts: TransportParts) -> Self {
+        Self::spawn_with_log(parts, None)
+    }
+
+    /// Spawns a session engine with default channel capacities and an optional initial disk log sink.
+    #[must_use]
+    pub fn spawn_with_log(parts: TransportParts, log_sink: Option<LogSinkConfig>) -> Self {
+        Self::spawn_with_capacities(parts, SessionCapacities::default(), log_sink)
+    }
+
+    /// Spawns a session engine with explicit channel capacities and an optional initial disk log sink.
+    #[must_use]
+    pub fn spawn_with_capacities(
+        parts: TransportParts,
+        caps: SessionCapacities,
+        log_sink: Option<LogSinkConfig>,
+    ) -> Self {
+        Self::spawn_with_controls_and_log(parts.into(), caps, log_sink)
     }
 
     /// Non-blockingly pops the next queued RX or TX-echo [`RawChunk`] for UI display.
@@ -1046,6 +1143,33 @@ impl SessionEngine {
     #[must_use]
     pub fn control(&self) -> Arc<dyn SerialControl> {
         Arc::clone(&self.control)
+    }
+
+    /// Returns whether this session is backed by a hardware serial line-control interface.
+    #[must_use]
+    pub fn has_serial_control(&self) -> bool {
+        self.has_serial_control
+    }
+
+    /// Returns the optional replay controller when this session is backed by a replay transport.
+    #[must_use]
+    pub fn replay_control(&self) -> Option<Arc<dyn ReplayControl>> {
+        self.replay_control.as_ref().map(Arc::clone)
+    }
+
+    /// Sets the hardware DTR line level if supported by the underlying transport.
+    pub fn set_dtr(&self, level: bool) -> Result<(), TransportError> {
+        self.control.set_dtr(level)
+    }
+
+    /// Sets the hardware RTS line level if supported by the underlying transport.
+    pub fn set_rts(&self, level: bool) -> Result<(), TransportError> {
+        self.control.set_rts(level)
+    }
+
+    /// Reconfigures the hardware serial baud rate if supported by the underlying transport.
+    pub fn set_baud_rate(&self, baud: u32) -> Result<(), TransportError> {
+        self.control.set_baud_rate(baud)
     }
 
     /// Returns a snapshot of cumulative byte totals, 1-second sliding-window throughput, and drops.
@@ -1443,7 +1567,9 @@ fn spawn_reader_thread(
                     }
                     Ok(n) => {
                         let data = buf[..n].to_vec();
-                        let timestamp_ns = shared.now_timestamp_ns();
+                        let timestamp_ns = reader
+                            .last_chunk_timestamp_ns()
+                            .unwrap_or_else(|| shared.now_timestamp_ns());
                         let chunk = RawChunk {
                             timestamp_ns,
                             direction: Direction::Rx,
@@ -1544,9 +1670,12 @@ fn spawn_decoder_thread(
                         active_generation = generation;
                         active_codec = match (kind, codec) {
                             (ProtocolKind::Raw, None) => None,
-                            (ProtocolKind::FireWater | ProtocolKind::JustFloat, Some(new_codec)) => {
-                                Some(new_codec)
-                            }
+                            (
+                                ProtocolKind::FireWater
+                                | ProtocolKind::JustFloat
+                                | ProtocolKind::CustomTemplate,
+                                Some(new_codec),
+                            ) => Some(new_codec),
                             (invalid_kind, invalid_codec) => {
                                 shared.emit_state(TransportState::Error(TransportError::Io(
                                     format!(
@@ -1653,9 +1782,12 @@ fn spawn_writer_thread(
                             data: envelope.payload,
                         };
 
-                        // Only forward TX chunks to the logger in TextLog mode; RawBinary
-                        // captures RX bytes exclusively with zero TX clone or channel pressure.
-                        if shared.log_mode() == LOG_MODE_TEXT_LOG {
+                        // Forward TX chunks to the logger in TextLog and StructuredRec modes;
+                        // RawBinary captures RX bytes exclusively with zero TX clone pressure.
+                        if matches!(
+                            shared.log_mode(),
+                            LOG_MODE_TEXT_LOG | LOG_MODE_STRUCTURED_REC
+                        ) {
                             shared.forward_to_logger(&log_tx, chunk.clone());
                         }
 
@@ -3327,5 +3459,280 @@ mod tests {
         );
 
         session.shutdown_and_flush();
+    }
+
+    struct FixedTimestampReader {
+        chunks: Mutex<std::collections::VecDeque<(u64, Vec<u8>)>>,
+        last_ts: Option<u64>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    struct SimpleBoolCanceller(Arc<AtomicBool>);
+
+    impl TransportCanceller for SimpleBoolCanceller {
+        fn cancel(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    impl TransportReader for FixedTimestampReader {
+        fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(TransportError::Disconnected("cancelled".to_string()));
+            }
+            let mut guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((ts, data)) = guard.pop_front() {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                self.last_ts = Some(ts);
+                return Ok(n);
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(5));
+            Ok(0)
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+
+        fn canceller(&self) -> Arc<dyn TransportCanceller> {
+            Arc::new(SimpleBoolCanceller(Arc::clone(&self.cancelled)))
+        }
+
+        fn last_chunk_timestamp_ns(&self) -> Option<u64> {
+            self.last_ts
+        }
+    }
+
+    #[test]
+    fn test_spawn_with_controls_non_serial_errors_and_timestamp_passthrough_to_structured_frame() {
+        use baudcraft_core::build_grainsilo_demo_records;
+        use baudcraft_protocols::TemplateCodec;
+
+        let demo = build_grainsilo_demo_records();
+        let sample_ts = 123_456_789u64;
+        let sample_frame = demo[0].data.clone();
+
+        let ((_, writer, _), _harness) = MockTransport::new_pair();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((sample_ts, sample_frame.clone()));
+        let reader = Box::new(FixedTimestampReader {
+            chunks: Mutex::new(queue),
+            last_ts: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+
+        let session = SessionEngine::spawn_with_controls(
+            GenericTransportParts {
+                reader,
+                writer,
+                serial_control: None,
+                replay_control: None,
+            },
+            SessionCapacities::default(),
+        );
+
+        assert!(!session.has_serial_control());
+        assert!(session.replay_control().is_none());
+
+        for err in [
+            session.set_dtr(true).unwrap_err(),
+            session.set_rts(false).unwrap_err(),
+            session.set_baud_rate(115_200).unwrap_err(),
+            session.control().set_dtr(true).unwrap_err(),
+            session.control().set_rts(false).unwrap_err(),
+            session.control().set_baud_rate(9600).unwrap_err(),
+        ] {
+            assert_eq!(
+                err,
+                TransportError::Io(
+                    "serial line control is only available for Serial transports".to_string()
+                )
+            );
+        }
+
+        // Wait for raw chunk and verify timestamp passthrough
+        assert!(wait_until(Duration::from_secs(1), || {
+            session.has_pending_rx()
+        }));
+        let raw = session.try_recv_rx().expect("raw chunk");
+        assert_eq!(raw.timestamp_ns, sample_ts);
+        assert_eq!(raw.data, sample_frame);
+        session.shutdown_and_flush();
+
+        // Also verify last_chunk_timestamp_ns passes through to DecodedEvent::StructuredFrame
+        let ((_, writer2, _), _harness2) = MockTransport::new_pair();
+        let reader_ready = Arc::new(AtomicBool::new(false));
+        struct GatedTimestampReader {
+            ready: Arc<AtomicBool>,
+            payload: Option<(u64, Vec<u8>)>,
+            last_ts: Option<u64>,
+            cancelled: Arc<AtomicBool>,
+        }
+        impl TransportReader for GatedTimestampReader {
+            fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(TransportError::Disconnected("cancelled".to_string()));
+                }
+                if self.ready.load(Ordering::Acquire)
+                    && let Some((ts, data)) = self.payload.take()
+                {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    self.last_ts = Some(ts);
+                    return Ok(n);
+                }
+                thread::sleep(Duration::from_millis(2));
+                Ok(0)
+            }
+            fn cancel(&self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+            fn canceller(&self) -> Arc<dyn TransportCanceller> {
+                Arc::new(SimpleBoolCanceller(Arc::clone(&self.cancelled)))
+            }
+            fn last_chunk_timestamp_ns(&self) -> Option<u64> {
+                self.last_ts
+            }
+        }
+        let session2 = SessionEngine::spawn_with_controls_default(GenericTransportParts {
+            reader: Box::new(GatedTimestampReader {
+                ready: Arc::clone(&reader_ready),
+                payload: Some((987_654_321, sample_frame)),
+                last_ts: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }),
+            writer: writer2,
+            serial_control: None,
+            replay_control: None,
+        });
+        session2
+            .set_codec(
+                ProtocolKind::CustomTemplate,
+                Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            )
+            .expect("switch to CustomTemplate");
+        reader_ready.store(true, Ordering::Release);
+
+        let mut got_frame = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && got_frame.is_none() {
+            session2.drain_waveform_with_budget(Duration::from_millis(10), |ev| {
+                if let DecodedEvent::StructuredFrame(rec) = ev {
+                    got_frame = Some(*rec);
+                }
+            });
+            if got_frame.is_none() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let frame = got_frame.expect("StructuredFrame must be forwarded through waveform channel");
+        assert_eq!(frame.host_rx_ns, 987_654_321);
+        assert_eq!(frame.seq, Some(1));
+        assert_eq!(frame.checksum_ok, Some(true));
+        session2.shutdown_and_flush();
+
+        // Verify StructuredFrame triggers repaint hook and accounts waveform_dropped when full
+        let (parts3, harness3) = MockTransport::new_pair();
+        let session3 = SessionEngine::spawn_with_capacities(
+            parts3,
+            SessionCapacities {
+                waveform_cap: 1,
+                ..SessionCapacities::default()
+            },
+            None,
+        );
+        let repaint_hits = Arc::new(AtomicUsize::new(0));
+        let repaint_hits_clone = Arc::clone(&repaint_hits);
+        session3.set_repaint_hook(Some(Arc::new(move || {
+            repaint_hits_clone.fetch_add(1, Ordering::Relaxed);
+        })));
+        session3
+            .set_codec(
+                ProtocolKind::CustomTemplate,
+                Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            )
+            .expect("switch to CustomTemplate");
+
+        // Inject 10 frames without draining waveform channel -> waveform_dropped must increment
+        for rec in demo.iter().take(10) {
+            harness3.inject_rx(&rec.data);
+        }
+        assert!(wait_until(Duration::from_secs(1), || {
+            session3.stats().waveform_dropped > 0
+        }));
+        assert!(repaint_hits.load(Ordering::Relaxed) > 0);
+        session3.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_structured_rec_bcrec_recording_roundtrips_through_load_replay_records() {
+        use baudcraft_core::ReplayConfig;
+
+        let temp_rec = unique_temp_path("session_structured.bcrec");
+        remove_temp_file_if_exists(&temp_rec);
+
+        let (parts, harness) = MockTransport::new_pair();
+        // Tight rx_cap=2 to confirm .bcrec recording bypasses UI backpressure
+        let session = SessionEngine::spawn_with_capacities(
+            parts,
+            SessionCapacities {
+                rx_cap: 2,
+                tx_cap: 16,
+                log_cap: 128,
+                ..SessionCapacities::default()
+            },
+            Some(LogSinkConfig::StructuredRec(temp_rec.clone())),
+        );
+        assert!(session.is_logging());
+
+        let expected_rx: Vec<Vec<u8>> = vec![
+            vec![0x01, 0x02, 0x03],
+            vec![0xAA, 0x55, 0x00, 0xFF],
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            vec![0x10, 0x20],
+        ];
+        assert!(session.send_bytes(vec![0xFE, 0xED]));
+        for chunk in &expected_rx {
+            harness.inject_rx(chunk);
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        assert!(wait_until(Duration::from_secs(1), || {
+            let s = session.stats();
+            s.rx_bytes == expected_rx.iter().map(|c| c.len() as u64).sum::<u64>() && s.tx_bytes == 2
+        }));
+        session.shutdown_and_flush();
+        assert_eq!(session.log_errors(), 0);
+        assert_eq!(session.log_dropped(), 0);
+
+        // Verify raw file contains both Rx and Tx compact JSONL entries
+        let raw_text = std::fs::read_to_string(&temp_rec).expect("read .bcrec");
+        let lines: Vec<&str> = raw_text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            expected_rx.len() + 1,
+            "expected {} Rx + 1 Tx lines, got:\n{raw_text}",
+            expected_rx.len()
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"dir\":\"Tx\"") && l.contains("\"hex\":\"FEED\"")),
+            "expected compact Tx line in .bcrec, got:\n{raw_text}"
+        );
+
+        // Lossless roundtrip via load_replay_records (filters Rx only and normalizes offsets)
+        let loaded = crate::load_replay_records(&temp_rec, &ReplayConfig::default())
+            .expect("load_replay_records must parse recorded .bcrec");
+        assert_eq!(loaded.len(), expected_rx.len());
+        assert_eq!(loaded[0].offset_ns, 0);
+        assert!(loaded.windows(2).all(|w| w[0].offset_ns <= w[1].offset_ns));
+        for (rec, exp) in loaded.iter().zip(expected_rx.iter()) {
+            assert_eq!(&rec.data, exp);
+        }
+
+        remove_temp_file_if_exists(&temp_rec);
     }
 }

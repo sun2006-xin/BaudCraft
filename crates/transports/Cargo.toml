@@ -8,6 +8,8 @@ authors.workspace = true
 [dependencies]
 baudcraft-core = { workspace = true }
 crossbeam-channel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 serialport = { workspace = true }
 spin_sleep = { workspace = true }
 

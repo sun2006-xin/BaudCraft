@@ -2,17 +2,22 @@
 
 pub mod enumerate;
 pub mod mock;
+pub mod replay;
 pub mod session;
 pub mod win_serial;
 
 use std::sync::Arc;
 
 pub use baudcraft_core::{
-    DecodedEvent, PortInfo, ProtocolCodec, ProtocolKind, SerialConfig, SerialControl,
-    TransportCanceller, TransportError, TransportReader, TransportState, TransportWriter,
+    DecodedEvent, PortInfo, ProtocolCodec, ProtocolKind, ReplayConfig, ReplayControl,
+    ReplayProgress, ReplayRecord, SerialConfig, SerialControl, TransportCanceller, TransportError,
+    TransportReader, TransportState, TransportWriter,
 };
 pub use enumerate::enumerate_serial_ports;
 pub use mock::{MockHarness, MockTransport};
+pub use replay::{
+    MAX_REPLAY_FILE_BYTES, load_replay_records, open_replay_from_records, open_replay_transport,
+};
 pub use session::{
     DEFAULT_DECODER_IN_CAP, DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, DEFAULT_WAVEFORM_CAP,
     LogSinkConfig, MAX_PERIODIC_TX_INTERVAL, MIN_PERIODIC_TX_INTERVAL, RepaintHook,
@@ -26,6 +31,26 @@ pub type TransportParts = (
     Box<dyn TransportWriter>,
     Arc<dyn SerialControl>,
 );
+
+/// Generalized transport handles supporting both hardware serial ports and non-serial transports
+/// (such as offline replay or network streams) with optional line/playback control planes.
+pub struct GenericTransportParts {
+    pub reader: Box<dyn TransportReader>,
+    pub writer: Box<dyn TransportWriter>,
+    pub serial_control: Option<Arc<dyn SerialControl>>,
+    pub replay_control: Option<Arc<dyn ReplayControl>>,
+}
+
+impl From<TransportParts> for GenericTransportParts {
+    fn from((reader, writer, control): TransportParts) -> Self {
+        Self {
+            reader,
+            writer,
+            serial_control: Some(control),
+            replay_control: None,
+        }
+    }
+}
 
 /// Opens a physical serial port according to `config`.
 ///

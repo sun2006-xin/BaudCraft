@@ -497,6 +497,8 @@ dependencies = [
  "baudcraft-core",
  "baudcraft-protocols",
  "crossbeam-channel",
+ "serde",
+ "serde_json",
  "serialport",
  "spin_sleep",
  "windows-sys 0.59.0",
