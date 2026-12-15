@@ -90,7 +90,7 @@ pub enum OscilloscopeAction {
     ClearWaveform,
     ExportCsv(PathBuf),
     SelectFrame(u64),
-    LoadExampleDemo,
+    OpenSimulator,
 }
 
 /// Bidirectional frame-selection highlight context passed from the application controller into
@@ -2085,26 +2085,24 @@ fn render_empty_state(
                         #[cfg(not(test))]
                         drop(resp);
                     }
-                    if active_protocol == ProtocolKind::Raw {
-                        ui.add_space(12.0);
-                        let demo_btn = egui::Button::new(
-                            RichText::new("▶ 体验「通用二进制帧」故障溯源演示")
-                                .strong()
-                                .color(palette.accent_fg),
-                        )
-                        .fill(palette.accent)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(theme::CORNER_RADIUS));
-                        let demo_resp = ui.add(demo_btn).on_hover_text(
-                            "无需硬件：一键回放通用二进制遥测帧示例，体验双通道波形、丢帧竖标、数值突跳与 CRC 错帧溯源",
-                        );
-                        #[cfg(test)]
-                        if let Some(p) = probe.as_deref_mut() {
-                            p.record("demo_cta", demo_resp.rect);
-                        }
-                        if demo_resp.clicked() {
-                            actions.push(OscilloscopeAction::LoadExampleDemo);
-                        }
+                    ui.add_space(12.0);
+                    let sim_btn = egui::Button::new(
+                        RichText::new("打开模拟串口")
+                            .strong()
+                            .color(palette.accent_fg),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(theme::CORNER_RADIUS));
+                    let sim_resp = ui.add(sim_btn).on_hover_text(
+                        "无硬件时可使用模拟串口生成自定义协议帧、波形与故障注入",
+                    );
+                    #[cfg(test)]
+                    if let Some(p) = probe.as_deref_mut() {
+                        p.record("open_sim_cta", sim_resp.rect);
+                    }
+                    if sim_resp.clicked() {
+                        actions.push(OscilloscopeAction::OpenSimulator);
                     }
                 });
             });

@@ -1,6 +1,6 @@
-//! Top workbench toolbar: Serial vs Offline Replay mode switch, port discovery, VID:PID reconnect
-//! matching, preset + custom baud rate validation, framing parameters, live DTR/RTS control,
-//! offline recording playback bar, and one-click example demo launch.
+//! Top workbench toolbar: Serial / Simulator / Offline Replay 3-mode switcher, port discovery,
+//! VID:PID reconnect matching, preset + custom baud rate validation, framing parameters, live
+//! DTR/RTS control, virtual simulator controls, and offline recording playback bar.
 
 use std::path::PathBuf;
 
@@ -18,7 +18,17 @@ use crate::theme::{self, ThemeMode, ThemePalette};
 pub enum AppTransportMode {
     #[default]
     Serial,
+    Simulator,
     Replay,
+}
+
+/// Read-only virtual simulator state passed to [`render_toolbar`] and the bottom status bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimulatorToolbarView {
+    pub active: bool,
+    pub streaming: bool,
+    pub stream_frames: u64,
+    pub tx_loopback: bool,
 }
 
 /// Supported playback speed multipliers in the offline replay toolbar.
@@ -39,15 +49,24 @@ pub const RIGHT_CONTROLS_MIN_WIDTH: f32 = 188.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when using a preset baud rate.
-pub const SINGLE_ROW_MIN_WIDTH: f32 = 1410.0;
+pub const SINGLE_ROW_MIN_WIDTH: f32 = 1480.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when the inline custom baud input is expanded (disconnected).
-pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1510.0;
+pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1580.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when both the inline custom baud input and the live "应用" button are visible.
-pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1560.0;
+pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1630.0;
+
+/// Minimum toolbar inner width required to fit Simulator-mode controls cleanly on a single row.
+pub const SIMULATOR_SINGLE_ROW_MIN_WIDTH: f32 = 1320.0;
+
+/// Returns `true` when Simulator mode has enough horizontal room for a single crisp toolbar row.
+#[must_use]
+pub fn should_use_single_row_simulator_toolbar(available_width: f32) -> bool {
+    available_width.is_finite() && available_width >= SIMULATOR_SINGLE_ROW_MIN_WIDTH
+}
 
 /// Minimum toolbar inner width required to fit Replay-mode controls on one row while idle.
 pub const REPLAY_IDLE_SINGLE_ROW_MIN_WIDTH: f32 = 1040.0;
@@ -114,8 +133,11 @@ pub enum ToolbarAction {
     ApplyBaudRate(u32),
     SetProtocol(ProtocolKind),
     SetWorkspacePreset(WorkspacePreset),
+    SimStart,
+    SimStop,
+    SimInjectOnce,
+    SimToggleStream,
     OpenReplayFile(PathBuf),
-    LoadExampleDemo,
     ReplayPlay,
     ReplayPause,
     ReplaySetSpeed(f64),
@@ -495,14 +517,15 @@ fn protocol_menu_label(kind: ProtocolKind) -> &'static str {
     }
 }
 
-/// Renders the top workbench toolbar (Serial or Offline Replay mode) and collects any emitted
-/// [`ToolbarAction`]s.
+/// Renders the top workbench toolbar (Serial, Simulator, or Offline Replay mode) and collects
+/// any emitted [`ToolbarAction`]s.
 #[allow(clippy::too_many_arguments)]
 pub fn render_toolbar(
     ui: &mut egui::Ui,
     state: &mut ToolbarState,
     config: &mut SerialConfig,
     app_mode: AppTransportMode,
+    sim_view: SimulatorToolbarView,
     replay_view: ReplayToolbarView<'_>,
     transport_state: &TransportState,
     active_protocol: ProtocolKind,
@@ -515,6 +538,7 @@ pub fn render_toolbar(
         state,
         config,
         app_mode,
+        sim_view,
         replay_view,
         transport_state,
         active_protocol,
@@ -598,67 +622,212 @@ fn render_mode_toggle(
     actions: &mut Vec<ToolbarAction>,
     #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
 ) {
-    let serial_active = app_mode == AppTransportMode::Serial;
-    let replay_active = app_mode == AppTransportMode::Replay;
+    let modes = [
+        (
+            AppTransportMode::Serial,
+            "串口实时",
+            "mode_serial",
+            "实时连接物理串口收发与在线诊断",
+        ),
+        (
+            AppTransportMode::Simulator,
+            "仿真模拟",
+            "mode_simulator",
+            "内置虚拟模拟串口：实时生成自定义协议帧、波形与故障注入（无需硬件）",
+        ),
+        (
+            AppTransportMode::Replay,
+            "离线回放",
+            "mode_replay",
+            "加载 .bcrec / .log / .bin 录制文件进行离线回放复查",
+        ),
+    ];
 
-    let serial_btn = egui::Button::new(RichText::new("串口实时").small().color(if serial_active {
-        palette.accent_fg
-    } else {
-        palette.text_primary
-    }))
-    .fill(if serial_active {
-        palette.accent
-    } else {
-        palette.bg_elevated
-    })
-    .stroke(Stroke::new(
-        1.0,
-        if serial_active {
+    for (target_mode, label, _probe_key, hover) in modes {
+        let is_active = app_mode == target_mode;
+        let btn = egui::Button::new(RichText::new(label).small().color(if is_active {
+            palette.accent_fg
+        } else {
+            palette.text_primary
+        }))
+        .fill(if is_active {
             palette.accent
         } else {
-            palette.border
-        },
-    ))
-    .corner_radius(control_radius);
-    let serial_resp = ui
-        .add_enabled(!disabled, serial_btn)
-        .on_hover_text("实时连接物理串口收发与在线诊断");
+            palette.bg_elevated
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if is_active {
+                palette.accent
+            } else {
+                palette.border
+            },
+        ))
+        .corner_radius(control_radius);
+        let resp = ui.add_enabled(!disabled, btn).on_hover_text(hover);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record(_probe_key, resp.rect);
+        }
+        if resp.clicked() && !is_active {
+            actions.push(ToolbarAction::SetTransportMode(target_mode));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_simulator_status_and_cta(
+    ui: &mut egui::Ui,
+    sim_view: SimulatorToolbarView,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let (status_text, status_color, status_hover) = if sim_view.active && sim_view.streaming {
+        (
+            format!("● 连续仿真中 · {} 帧", sim_view.stream_frames),
+            palette.accent,
+            "模拟串口正在按设定周期持续注入协议帧",
+        )
+    } else if sim_view.active {
+        (
+            "● 模拟串口就绪".to_string(),
+            palette.rx_green,
+            "虚拟模拟串口已启动，可单帧注入或启动连续仿真",
+        )
+    } else {
+        (
+            "○ 未启动".to_string(),
+            palette.text_muted,
+            "点击「启动模拟口」开启内置虚拟串口",
+        )
+    };
+    let status_resp = nowrap_label(ui, RichText::new(status_text).strong().color(status_color))
+        .on_hover_text(status_hover);
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
-        p.record("mode_serial", serial_resp.rect);
+        p.record("sim_status", status_resp.rect);
     }
-    if serial_resp.clicked() && !serial_active {
-        actions.push(ToolbarAction::SetTransportMode(AppTransportMode::Serial));
+    #[cfg(not(test))]
+    drop(status_resp);
+
+    if sim_view.active {
+        let stop_btn = egui::Button::new(
+            RichText::new("停止模拟口")
+                .strong()
+                .color(palette.alert_red),
+        )
+        .fill(palette.error_surface_bg())
+        .stroke(Stroke::new(1.0, palette.alert_red))
+        .corner_radius(control_radius);
+        let resp = ui
+            .add(stop_btn)
+            .on_hover_text("关闭当前虚拟模拟串口会话并停止后台仿真流");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("sim_primary_cta", resp.rect);
+        }
+        if resp.clicked() {
+            actions.push(ToolbarAction::SimStop);
+        }
+    } else {
+        let start_btn = egui::Button::new(
+            RichText::new("启动模拟口")
+                .strong()
+                .color(palette.accent_fg),
+        )
+        .fill(palette.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(control_radius);
+        let resp = ui
+            .add(start_btn)
+            .on_hover_text("开启内置虚拟模拟串口，无需物理硬件即可调试协议与波形");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("sim_primary_cta", resp.rect);
+        }
+        if resp.clicked() {
+            actions.push(ToolbarAction::SimStart);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_simulator_quick_actions(
+    ui: &mut egui::Ui,
+    sim_view: SimulatorToolbarView,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<ToolbarAction>,
+    #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
+) {
+    let inject_btn = egui::Button::new(RichText::new("发送 1 帧").color(if sim_view.active {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    }))
+    .fill(palette.bg_elevated)
+    .stroke(Stroke::new(1.0, palette.border))
+    .corner_radius(control_radius);
+    let inject_resp = ui
+        .add_enabled(sim_view.active, inject_btn)
+        .on_hover_text("按「模拟串口」面板当前配置立即注入 1 帧");
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("sim_inject_once", inject_resp.rect);
+    }
+    if inject_resp.clicked() {
+        actions.push(ToolbarAction::SimInjectOnce);
     }
 
-    let replay_btn = egui::Button::new(RichText::new("离线回放").small().color(if replay_active {
-        palette.accent_fg
+    let stream_btn = if sim_view.streaming {
+        egui::Button::new(
+            RichText::new("停止仿真")
+                .strong()
+                .color(palette.warning_text_fg()),
+        )
+        .fill(palette.warning_surface_bg())
+        .stroke(Stroke::new(1.0, palette.tx_amber))
+        .corner_radius(control_radius)
     } else {
-        palette.text_primary
-    }))
-    .fill(if replay_active {
-        palette.accent
-    } else {
-        palette.bg_elevated
-    })
-    .stroke(Stroke::new(
-        1.0,
-        if replay_active {
-            palette.accent
+        egui::Button::new(
+            RichText::new("连续仿真")
+                .strong()
+                .color(if sim_view.active {
+                    palette.rx_green
+                } else {
+                    palette.text_muted
+                }),
+        )
+        .fill(if sim_view.active {
+            palette.success_surface_bg()
         } else {
-            palette.border
-        },
-    ))
-    .corner_radius(control_radius);
-    let replay_resp = ui
-        .add_enabled(!disabled, replay_btn)
-        .on_hover_text("加载 .bcrec / .log / .bin 录制文件或一键体验示例离线回放");
+            palette.bg_elevated
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if sim_view.active {
+                palette.rx_green
+            } else {
+                palette.border
+            },
+        ))
+        .corner_radius(control_radius)
+    };
+    let stream_resp =
+        ui.add_enabled(sim_view.active, stream_btn)
+            .on_hover_text(if sim_view.streaming {
+                "停止连续仿真周期帧流"
+            } else {
+                "启动连续仿真周期帧流"
+            });
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
-        p.record("mode_replay", replay_resp.rect);
+        p.record("sim_stream_toggle", stream_resp.rect);
     }
-    if replay_resp.clicked() && !replay_active {
-        actions.push(ToolbarAction::SetTransportMode(AppTransportMode::Replay));
+    if stream_resp.clicked() {
+        actions.push(ToolbarAction::SimToggleStream);
     }
 }
 
@@ -762,25 +931,6 @@ fn render_replay_source_buttons(
             .pick_file()
     {
         actions.push(ToolbarAction::OpenReplayFile(path));
-    }
-
-    let demo_btn = egui::Button::new(
-        RichText::new("▶ 通用示例演示")
-            .strong()
-            .color(palette.accent_fg),
-    )
-    .fill(palette.accent)
-    .stroke(Stroke::NONE)
-    .corner_radius(control_radius);
-    let demo_resp = ui
-        .add_enabled(!replay_view.loading, demo_btn)
-        .on_hover_text("一键加载通用二进制帧演示（含丢帧、数值突跳与 CRC 错帧）");
-    #[cfg(test)]
-    if let Some(p) = probe.as_deref_mut() {
-        p.record("replay_demo", demo_resp.rect);
-    }
-    if demo_resp.clicked() {
-        actions.push(ToolbarAction::LoadExampleDemo);
     }
 }
 
@@ -1577,6 +1727,7 @@ fn render_toolbar_inner(
     state: &mut ToolbarState,
     config: &mut SerialConfig,
     app_mode: AppTransportMode,
+    sim_view: SimulatorToolbarView,
     replay_view: ReplayToolbarView<'_>,
     transport_state: &TransportState,
     active_protocol: ProtocolKind,
@@ -1590,6 +1741,154 @@ fn render_toolbar_inner(
     let is_connecting = matches!(transport_state, TransportState::Connecting);
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
     let total_width = ui.available_width();
+
+    if app_mode == AppTransportMode::Simulator {
+        let single_row = should_use_single_row_simulator_toolbar(total_width);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.used_single_row = single_row;
+        }
+
+        if single_row {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                render_brand(
+                    ui,
+                    palette,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_mode_toggle(
+                    ui,
+                    app_mode,
+                    false,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_simulator_status_and_cta(
+                    ui,
+                    sim_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_simulator_quick_actions(
+                    ui,
+                    sim_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_protocol_and_preset_group(
+                    ui,
+                    active_protocol,
+                    active_preset,
+                    false,
+                    false,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                render_utility_buttons(
+                    ui,
+                    theme_mode,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+        } else {
+            // Balanced two-row Simulator layout for standard (1280px) & compact (860..900px) windows
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                render_brand(
+                    ui,
+                    palette,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_mode_toggle(
+                    ui,
+                    app_mode,
+                    false,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_simulator_status_and_cta(
+                    ui,
+                    sim_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                render_utility_buttons(
+                    ui,
+                    theme_mode,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
+                render_simulator_quick_actions(
+                    ui,
+                    sim_view,
+                    control_radius,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+                ui.separator();
+                render_protocol_and_preset_group(
+                    ui,
+                    active_protocol,
+                    active_preset,
+                    false,
+                    true,
+                    palette,
+                    &mut actions,
+                    #[cfg(test)]
+                    &mut probe,
+                );
+            });
+        }
+
+        return actions;
+    }
 
     if app_mode == AppTransportMode::Replay {
         let single_row = should_use_single_row_replay_toolbar(total_width, replay_view.active);
@@ -2390,7 +2689,7 @@ mod tests {
                 1440.0_f32,
                 false,
                 TransportState::Disconnected,
-                Some(1usize),
+                Some(2usize),
             ),
             (
                 "wide_1440_custom_connected",
@@ -2418,7 +2717,7 @@ mod tests {
                 1600.0_f32,
                 true,
                 TransportState::Connected,
-                Some(1usize),
+                Some(2usize),
             ),
             (
                 "fullscreen_1920_preset",
@@ -2489,6 +2788,7 @@ mod tests {
                             &mut state,
                             &mut config,
                             AppTransportMode::Serial,
+                            SimulatorToolbarView::default(),
                             ReplayToolbarView::default(),
                             &transport_state,
                             ProtocolKind::FireWater,
@@ -2580,8 +2880,8 @@ mod tests {
                 );
             }
 
-            // At 1600px and 1920px, verify strict single-row layout with right-aligned utilities
-            if viewport_width >= 1600.0 {
+            // At 1600px (preset) and 1920px, verify strict single-row layout with right-aligned utilities
+            if viewport_width >= 1920.0 || (viewport_width >= 1600.0 && !custom_baud) {
                 assert!(
                     probe.used_single_row,
                     "{label}: wide/fullscreen viewport must use single-row toolbar mode"
@@ -2666,6 +2966,7 @@ mod tests {
                                     &mut state,
                                     &mut config,
                                     AppTransportMode::Replay,
+                                    SimulatorToolbarView::default(),
                                     replay_view,
                                     &TransportState::Disconnected,
                                     ProtocolKind::CustomTemplate,
@@ -2746,5 +3047,126 @@ mod tests {
             format_replay_progress_text(zero_dur, 0.75, true),
             "跳转 75%"
         );
+    }
+
+    #[test]
+    fn test_toolbar_simulator_mode_headless_zero_overlap_across_window_sizes() {
+        let sim_states = [
+            (
+                "stopped",
+                SimulatorToolbarView {
+                    active: false,
+                    streaming: false,
+                    stream_frames: 0,
+                    tx_loopback: false,
+                },
+            ),
+            (
+                "ready",
+                SimulatorToolbarView {
+                    active: true,
+                    streaming: false,
+                    stream_frames: 0,
+                    tx_loopback: false,
+                },
+            ),
+            (
+                "streaming",
+                SimulatorToolbarView {
+                    active: true,
+                    streaming: true,
+                    stream_frames: 12_345,
+                    tx_loopback: true,
+                },
+            ),
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for viewport_width in [860.0_f32, 900.0_f32, 1280.0_f32, 1600.0_f32, 1920.0_f32] {
+                for (tag, sim_view) in sim_states {
+                    let ctx = egui::Context::default();
+                    theme::install_fonts_and_theme(&ctx, mode);
+                    let palette = ThemePalette::for_mode(mode);
+                    let mut state = ToolbarState::default();
+                    let mut config = SerialConfig::default();
+
+                    let screen_rect = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(viewport_width, 820.0),
+                    );
+                    let mut probe = ToolbarLayoutProbe::default();
+                    let mut panel_rect = egui::Rect::NOTHING;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let resp = egui::Panel::top("test_sim_toolbar")
+                                .frame(
+                                    egui::Frame::side_top_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                                )
+                                .show(ui, |ui| {
+                                    render_toolbar_inner(
+                                        ui,
+                                        &mut state,
+                                        &mut config,
+                                        AppTransportMode::Simulator,
+                                        sim_view,
+                                        ReplayToolbarView::default(),
+                                        &TransportState::Connected,
+                                        ProtocolKind::CustomTemplate,
+                                        WorkspacePreset::Workbench,
+                                        mode,
+                                        &palette,
+                                        Some(&mut probe),
+                                    )
+                                });
+                            panel_rect = resp.response.rect;
+                        },
+                    );
+                    out.textures_delta.clear();
+
+                    for (name, rect) in &probe.controls {
+                        assert!(
+                            rect.left() >= panel_rect.left() - 0.5
+                                && rect.right() <= panel_rect.right() + 0.5,
+                            "{mode:?} sim {tag} w={viewport_width}: '{name}' overflowed panel: rect={rect:?}, panel={panel_rect:?}"
+                        );
+                    }
+                    for i in 0..probe.controls.len() {
+                        for j in (i + 1)..probe.controls.len() {
+                            let (na, ra) = probe.controls[i];
+                            let (nb, rb) = probe.controls[j];
+                            assert!(
+                                !ra.intersects(rb),
+                                "{mode:?} sim {tag} w={viewport_width}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                            );
+                        }
+                    }
+
+                    if viewport_width >= 1600.0 {
+                        assert_eq!(
+                            probe.row_count(),
+                            1,
+                            "{mode:?} sim {tag} w={viewport_width}: wide simulator toolbar must stay single-row, got {} rows ({:?})",
+                            probe.row_count(),
+                            probe.controls
+                        );
+                    } else if viewport_width >= 900.0 {
+                        assert_eq!(
+                            probe.row_count(),
+                            2,
+                            "{mode:?} sim {tag} w={viewport_width}: standard/narrow simulator toolbar must be balanced 2-row, got {} rows ({:?})",
+                            probe.row_count(),
+                            probe.controls
+                        );
+                    }
+                }
+            }
+        }
     }
 }

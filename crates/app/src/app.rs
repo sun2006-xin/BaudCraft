@@ -5,21 +5,21 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use baudcraft_core::{
     DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES, PortInfo,
-    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, ReplayRecord,
-    SerialConfig, TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
+    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, SerialConfig,
+    TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
 };
-use baudcraft_protocols::{
-    FaultInjection, TemplateEncodeInput, encode_template_frame, try_create_codec_with_template,
-};
+use baudcraft_protocols::try_create_codec_with_template;
 use baudcraft_transports::{
-    GenericTransportParts, RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts,
-    enumerate_serial_ports, open_replay_from_records, open_replay_transport, open_serial_transport,
+    GenericTransportParts, RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot,
+    SimHandle, TransportParts, enumerate_serial_ports, open_replay_transport,
+    open_serial_transport, open_simulator_transport,
 };
 use egui::{ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
@@ -35,12 +35,17 @@ use crate::ui::oscilloscope_panel::{
 use crate::ui::send_panel::{
     MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
 };
+use crate::ui::simulator_panel::{
+    SimOneShotFault, SimulatorAction, SimulatorPanelState, SimulatorPanelView, advance_sequence,
+    render_simulator_panel,
+};
 use crate::ui::status_bar::{
     DiskLogFormat, StatusBarAction, StatusBarState, StatusNotice, StatusSnapshot, render_status_bar,
 };
 use crate::ui::terminal_panel::{TerminalAction, TerminalPanelState, render_terminal_panel};
 use crate::ui::toolbar::{
-    AppTransportMode, ReplayToolbarView, ToolbarAction, ToolbarState, render_toolbar,
+    AppTransportMode, ReplayToolbarView, SimulatorToolbarView, ToolbarAction, ToolbarState,
+    render_toolbar,
 };
 use crate::win_dwm;
 
@@ -56,6 +61,7 @@ const REPLAY_LOOP_EOF_DWELL: Duration = Duration::from_millis(150);
 pub enum PanelTab {
     Terminal,
     SendControl,
+    Simulator,
     Oscilloscope,
     FrameInspector,
 }
@@ -66,6 +72,7 @@ impl PanelTab {
         match self {
             Self::Terminal => "收发终端",
             Self::SendControl => "发送控制",
+            Self::Simulator => "模拟串口",
             Self::Oscilloscope => "波形显示器",
             Self::FrameInspector => "协议帧检视",
         }
@@ -76,6 +83,7 @@ impl PanelTab {
         match self {
             Self::Terminal => ViewportId::from_hash_of("baudcraft_detached_terminal_viewport"),
             Self::SendControl => ViewportId::from_hash_of("baudcraft_detached_send_viewport"),
+            Self::Simulator => ViewportId::from_hash_of("baudcraft_detached_simulator_viewport"),
             Self::Oscilloscope => {
                 ViewportId::from_hash_of("baudcraft_detached_oscilloscope_viewport")
             }
@@ -177,6 +185,9 @@ pub struct BaudCraftApp {
     workspace_preset: WorkspacePreset,
     transport_state: TransportState,
     session: Option<SessionEngine>,
+    sim_handle: Option<SimHandle>,
+    sim_shared_seq: Arc<AtomicU64>,
+    sim_pending_one_shot: Arc<Mutex<Option<SimOneShotFault>>>,
     pending_open: Option<PendingOpen>,
     pending_replay_open: Option<PendingReplayOpen>,
     next_open_attempt_id: u64,
@@ -191,6 +202,7 @@ pub struct BaudCraftApp {
     toolbar_state: ToolbarState,
     terminal_state: TerminalPanelState,
     send_state: SendPanelState,
+    simulator_state: SimulatorPanelState,
     oscilloscope_state: OscilloscopeState,
     frame_inspector_state: FrameInspectorState,
     status_state: StatusBarState,
@@ -229,6 +241,7 @@ impl BaudCraftApp {
         let workspace_preset = WorkspacePreset::default();
         let active_template = ProtocolTemplate::generic_binary_example();
         let frame_inspector_state = FrameInspectorState::from_template(&active_template);
+        let simulator_state = SimulatorPanelState::from_template(&active_template);
         let mut app = Self {
             app_mode: AppTransportMode::default(),
             config: SerialConfig::default(),
@@ -241,6 +254,9 @@ impl BaudCraftApp {
             workspace_preset,
             transport_state: TransportState::Disconnected,
             session: None,
+            sim_handle: None,
+            sim_shared_seq: Arc::new(AtomicU64::new(0)),
+            sim_pending_one_shot: Arc::new(Mutex::new(None)),
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -255,6 +271,7 @@ impl BaudCraftApp {
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
+            simulator_state,
             oscilloscope_state: OscilloscopeState::new(),
             frame_inspector_state,
             status_state: StatusBarState::default(),
@@ -481,8 +498,49 @@ impl BaudCraftApp {
         try_create_codec_with_template(kind, Some(self.active_template.clone()))
     }
 
-    fn switch_transport_mode(&mut self, mode: AppTransportMode) {
+    fn simulator_toolbar_view(&self) -> SimulatorToolbarView {
+        match self.sim_handle {
+            Some(ref handle) if !handle.is_closed() => SimulatorToolbarView {
+                active: true,
+                streaming: handle.is_streaming(),
+                stream_frames: self
+                    .simulator_state
+                    .manual_injected_frames
+                    .saturating_add(handle.stream_frame_count()),
+                tx_loopback: handle.tx_loopback(),
+            },
+            _ => SimulatorToolbarView {
+                active: false,
+                streaming: false,
+                stream_frames: 0,
+                tx_loopback: self.simulator_state.tx_loopback,
+            },
+        }
+    }
+
+    fn simulator_panel_view(&self) -> SimulatorPanelView {
+        match self.sim_handle {
+            Some(ref handle) if !handle.is_closed() => SimulatorPanelView {
+                active: true,
+                streaming: handle.is_streaming(),
+                injected_frames: self
+                    .simulator_state
+                    .manual_injected_frames
+                    .saturating_add(handle.stream_frame_count()),
+                dropped_frames: handle.dropped_stream_frames(),
+            },
+            _ => SimulatorPanelView::default(),
+        }
+    }
+
+    fn switch_transport_mode(&mut self, ctx: &egui::Context, mode: AppTransportMode) {
         if self.app_mode == mode {
+            if mode == AppTransportMode::Simulator {
+                if self.sim_handle.as_ref().is_none_or(SimHandle::is_closed) {
+                    self.start_simulator_session(ctx);
+                }
+                focus_or_add_dock_tab(&mut self.dock_state, PanelTab::Simulator);
+            }
             return;
         }
         self.pending_open = None;
@@ -493,11 +551,390 @@ impl BaudCraftApp {
         self.toolbar_state.replay_seek_draft = None;
         self.transport_state = TransportState::Disconnected;
         self.app_mode = mode;
-        let label = match mode {
-            AppTransportMode::Serial => "串口实时模式",
-            AppTransportMode::Replay => "离线回放模式",
+
+        match mode {
+            AppTransportMode::Serial => {
+                self.status_state.notice = Some(StatusNotice::info("已切换至串口实时模式"));
+            }
+            AppTransportMode::Simulator => {
+                if self.protocol_kind == ProtocolKind::Raw {
+                    self.protocol_kind = ProtocolKind::CustomTemplate;
+                }
+                self.simulator_state
+                    .sync_with_template(&self.active_template);
+                self.start_simulator_session(ctx);
+                focus_or_add_dock_tab(&mut self.dock_state, PanelTab::Simulator);
+            }
+            AppTransportMode::Replay => {
+                self.status_state.notice = Some(StatusNotice::info("已切换至离线回放模式"));
+            }
+        }
+    }
+
+    fn start_simulator_session(&mut self, ctx: &egui::Context) {
+        self.pending_open = None;
+        self.pending_replay_open = None;
+        self.shutdown_active_session();
+        self.app_mode = AppTransportMode::Simulator;
+        self.simulator_state
+            .sync_with_template(&self.active_template);
+
+        let (parts, sim_handle) = open_simulator_transport();
+        sim_handle.set_tx_loopback(self.simulator_state.tx_loopback);
+
+        let session =
+            SessionEngine::spawn_with_controls_and_log(parts, SessionCapacities::default(), None);
+        session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+
+        let mut protocol_apply_err: Option<String> = None;
+        if self.protocol_kind != ProtocolKind::Raw {
+            match self.build_codec_for(self.protocol_kind) {
+                Ok(codec) => {
+                    if let Err(err) = session.set_codec(self.protocol_kind, codec) {
+                        self.protocol_kind = session.active_protocol();
+                        protocol_apply_err = Some(err.to_string());
+                    }
+                }
+                Err(err) => {
+                    self.protocol_kind = session.active_protocol();
+                    protocol_apply_err = Some(err);
+                }
+            }
+        }
+
+        self.sim_shared_seq
+            .store(self.simulator_state.next_sequence, Ordering::Release);
+        {
+            let mut guard = self
+                .sim_pending_one_shot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = None;
+        }
+        self.simulator_state.sim_start_instant = Instant::now();
+        self.simulator_state.manual_injected_frames = 0;
+        self.simulator_state.last_error = None;
+
+        self.sim_handle = Some(sim_handle);
+        self.session = Some(session);
+        self.transport_state = TransportState::Connected;
+        self.cached_stats = SessionStatsSnapshot::default();
+        self.cached_log_dropped = 0;
+        self.cached_log_errors = 0;
+        self.cached_is_logging = false;
+        self.cached_periodic_running = false;
+        self.status_state.notice = if let Some(err) = protocol_apply_err {
+            Some(StatusNotice::error(format!(
+                "模拟串口已启动，但应用协议失败: {err}"
+            )))
+        } else {
+            Some(StatusNotice::info(format!(
+                "模拟串口已就绪（协议：{}，可直接单帧注入或启动连续仿真）",
+                protocol_kind_label(self.protocol_kind)
+            )))
         };
-        self.status_state.notice = Some(StatusNotice::info(format!("已切换至{label}")));
+        self.request_repaint_all_viewports(ctx);
+    }
+
+    fn stop_simulator_session(&mut self) {
+        self.shutdown_active_session();
+        self.transport_state = TransportState::Disconnected;
+        self.simulator_state.last_error = None;
+        self.status_state.notice = Some(StatusNotice::info("已停止模拟串口会话"));
+    }
+
+    fn inject_current_simulator_frame(&mut self, ctx: &egui::Context) {
+        let Some(ref sim) = self.sim_handle else {
+            let msg = "模拟串口尚未启动，请先点击「启动模拟串口」";
+            self.simulator_state.last_error = Some(msg.to_string());
+            self.status_state.notice = Some(StatusNotice::warning(msg));
+            return;
+        };
+        if sim.is_closed() {
+            let msg = "模拟串口会话已关闭，请重新启动模拟串口";
+            self.simulator_state.last_error = Some(msg.to_string());
+            self.status_state.notice = Some(StatusNotice::warning(msg));
+            return;
+        }
+
+        let seq = if sim.is_streaming() {
+            self.sim_shared_seq.load(Ordering::Acquire)
+        } else {
+            self.simulator_state.next_sequence
+        };
+        let ts_ms = self.simulator_state.effective_timestamp_ms();
+        let preview = match self.simulator_state.build_preview(
+            self.protocol_kind,
+            &self.active_template,
+            self.simulator_state.manual_tick,
+            seq,
+            ts_ms,
+            None,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.simulator_state.last_error = Some(err.clone());
+                self.status_state.notice =
+                    Some(StatusNotice::error(format!("构造模拟帧失败: {err}")));
+                return;
+            }
+        };
+
+        if preview.wire_bytes.is_empty() {
+            let msg = "当前构造帧为空（请填写原始 Hex 或切换至协议模板）";
+            self.simulator_state.last_error = Some(msg.to_string());
+            self.status_state.notice = Some(StatusNotice::warning(msg));
+            return;
+        }
+
+        let inject_res = if self.simulator_state.split_frame_enabled {
+            sim.inject_split(&preview.wire_bytes, self.simulator_state.split_at_byte)
+        } else {
+            sim.inject_bytes(&preview.wire_bytes)
+        };
+
+        match inject_res {
+            Ok(_) => {
+                self.simulator_state.last_error = None;
+                self.simulator_state.manual_tick = self.simulator_state.manual_tick.wrapping_add(1);
+                self.simulator_state.manual_injected_frames = self
+                    .simulator_state
+                    .manual_injected_frames
+                    .saturating_add(1);
+                if self.simulator_state.auto_increment_seq
+                    && self.protocol_kind == ProtocolKind::CustomTemplate
+                {
+                    let step = match self.simulator_state.active_fault_injection() {
+                        baudcraft_protocols::FaultInjection::SkipSequence(delta) => {
+                            delta.saturating_add(1)
+                        }
+                        _ => 1,
+                    };
+                    let next_seq = advance_sequence(seq, step, self.active_template.seq_modulus);
+                    self.simulator_state.next_sequence = next_seq;
+                    self.sim_shared_seq.store(next_seq, Ordering::Release);
+                }
+                self.request_repaint_all_viewports(ctx);
+            }
+            Err(err) => {
+                let msg = format!("注入模拟帧失败: {err}");
+                self.simulator_state.last_error = Some(msg.clone());
+                self.status_state.notice = Some(StatusNotice::error(msg));
+            }
+        }
+    }
+
+    fn start_simulator_stream(&mut self, ctx: &egui::Context) {
+        let Some(ref sim) = self.sim_handle else {
+            let msg = "启动连续仿真失败：模拟串口尚未启动";
+            self.simulator_state.last_error = Some(msg.to_string());
+            self.status_state.notice = Some(StatusNotice::warning(msg));
+            return;
+        };
+        if sim.is_closed() {
+            let msg = "启动连续仿真失败：模拟串口会话已关闭";
+            self.simulator_state.last_error = Some(msg.to_string());
+            self.status_state.notice = Some(StatusNotice::warning(msg));
+            return;
+        }
+
+        let snapshot = match self
+            .simulator_state
+            .create_stream_snapshot(self.protocol_kind, &self.active_template)
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.simulator_state.last_error = Some(err.clone());
+                self.status_state.notice =
+                    Some(StatusNotice::error(format!("启动连续仿真失败: {err}")));
+                return;
+            }
+        };
+
+        let interval_ms = snapshot.interval_ms;
+        self.sim_shared_seq
+            .store(self.simulator_state.next_sequence, Ordering::Release);
+        {
+            let mut guard = self
+                .sim_pending_one_shot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = None;
+        }
+
+        let shared_seq = Arc::clone(&self.sim_shared_seq);
+        let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
+        let sim_start = self.simulator_state.sim_start_instant;
+
+        match sim.start_chunk_stream(
+            Duration::from_millis(interval_ms),
+            Box::new(move |tick| {
+                #[allow(clippy::cast_possible_truncation)]
+                let elapsed_ms = sim_start.elapsed().as_millis() as u64;
+                snapshot.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms)
+            }),
+        ) {
+            Ok(()) => {
+                self.simulator_state.last_error = None;
+                self.status_state.notice = Some(StatusNotice::info(format!(
+                    "已启动连续仿真（周期 {interval_ms} ms，协议：{}）",
+                    protocol_kind_label(self.protocol_kind)
+                )));
+                self.request_repaint_all_viewports(ctx);
+            }
+            Err(err) => {
+                let msg = format!("启动连续仿真失败: {err}");
+                self.simulator_state.last_error = Some(msg.clone());
+                self.status_state.notice = Some(StatusNotice::error(msg));
+            }
+        }
+    }
+
+    fn stop_simulator_stream(&mut self) {
+        if let Some(ref sim) = self.sim_handle {
+            sim.stop_stream();
+        }
+        self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
+        self.status_state.notice = Some(StatusNotice::info("已停止连续仿真"));
+    }
+
+    fn restart_simulator_stream_if_streaming(&mut self) {
+        let Some(ref sim) = self.sim_handle else {
+            return;
+        };
+        if !sim.is_streaming() || sim.is_closed() {
+            return;
+        }
+
+        self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
+        match self
+            .simulator_state
+            .create_stream_snapshot(self.protocol_kind, &self.active_template)
+        {
+            Ok(snapshot) => {
+                let interval_ms = snapshot.interval_ms;
+                let shared_seq = Arc::clone(&self.sim_shared_seq);
+                let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
+                let sim_start = self.simulator_state.sim_start_instant;
+                if let Err(err) = sim.start_chunk_stream(
+                    Duration::from_millis(interval_ms),
+                    Box::new(move |tick| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let elapsed_ms = sim_start.elapsed().as_millis() as u64;
+                        snapshot.generate_tick_chunks(
+                            tick,
+                            &shared_seq,
+                            &pending_one_shot,
+                            elapsed_ms,
+                        )
+                    }),
+                ) {
+                    sim.stop_stream();
+                    let msg = format!("按新协议热重启连续仿真失败（已暂停流）: {err}");
+                    self.simulator_state.last_error = Some(msg.clone());
+                    self.status_state.notice = Some(StatusNotice::error(msg));
+                }
+            }
+            Err(err) => {
+                sim.stop_stream();
+                self.status_state.notice =
+                    Some(StatusNotice::warning(format!("已暂停连续仿真：{err}")));
+            }
+        }
+    }
+
+    fn handle_simulator_actions(&mut self, ctx: &egui::Context, actions: Vec<SimulatorAction>) {
+        for action in actions {
+            match action {
+                SimulatorAction::StartSimulator => {
+                    self.start_simulator_session(ctx);
+                }
+                SimulatorAction::StopSimulator => {
+                    self.stop_simulator_session();
+                }
+                SimulatorAction::InjectCurrentFrame => {
+                    self.inject_current_simulator_frame(ctx);
+                }
+                SimulatorAction::StartStream => {
+                    self.start_simulator_stream(ctx);
+                }
+                SimulatorAction::StopStream => {
+                    self.stop_simulator_stream();
+                }
+                SimulatorAction::TriggerOneShotFault(fault) => {
+                    {
+                        let mut guard = self
+                            .sim_pending_one_shot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *guard = Some(fault);
+                    }
+                    let label = match fault {
+                        SimOneShotFault::SkipSequence(d) => format!("跳序号 (+{d})"),
+                        SimOneShotFault::CorruptChecksum => "破坏校验".to_string(),
+                        SimOneShotFault::PrependNoise => "前置噪声".to_string(),
+                        SimOneShotFault::SplitHalf => "半包拆包".to_string(),
+                    };
+                    self.status_state.notice = Some(StatusNotice::info(format!(
+                        "已排队流中瞬时故障：{label}（将在下一仿真帧注入）"
+                    )));
+                    self.request_repaint_all_viewports(ctx);
+                }
+                SimulatorAction::SetTxLoopback(enabled) => {
+                    self.simulator_state.tx_loopback = enabled;
+                    if let Some(ref sim) = self.sim_handle {
+                        sim.set_tx_loopback(enabled);
+                    }
+                    let msg = if enabled {
+                        "已开启模拟串口 TX→RX 环回（发送控制区发出的数据将直接回显到 RX）"
+                    } else {
+                        "已关闭模拟串口 TX→RX 环回"
+                    };
+                    self.status_state.notice = Some(StatusNotice::info(msg));
+                }
+                SimulatorAction::InjectRawHex { bytes, split } => {
+                    let Some(ref sim) = self.sim_handle else {
+                        self.status_state.notice =
+                            Some(StatusNotice::warning("注入原始 Hex 失败：请先启动模拟串口"));
+                        continue;
+                    };
+                    let res = if split {
+                        sim.inject_split(&bytes, self.simulator_state.split_at_byte)
+                    } else {
+                        sim.inject_bytes(&bytes)
+                    };
+                    match res {
+                        Ok(n) => {
+                            self.simulator_state.last_error = None;
+                            self.simulator_state.manual_injected_frames = self
+                                .simulator_state
+                                .manual_injected_frames
+                                .saturating_add(1);
+                            self.status_state.notice = Some(StatusNotice::info(format!(
+                                "已{}注入 {n} 字节原始 Hex 至模拟串口 RX",
+                                if split { "拆包" } else { "" }
+                            )));
+                            self.request_repaint_all_viewports(ctx);
+                        }
+                        Err(err) => {
+                            let msg = format!("注入原始 Hex 失败: {err}");
+                            self.simulator_state.last_error = Some(msg.clone());
+                            self.status_state.notice = Some(StatusNotice::error(msg));
+                        }
+                    }
+                }
+                SimulatorAction::SwitchProtocol(kind) => {
+                    self.apply_protocol_selection(kind);
+                }
+                SimulatorAction::CopyPreviewHex(hex) => {
+                    let len = hex.len();
+                    ctx.copy_text(hex);
+                    self.status_state.notice = Some(StatusNotice::info(format!(
+                        "已复制预览线缆 Hex（{len} 字符）到剪贴板"
+                    )));
+                }
+            }
+        }
     }
 
     fn is_replay_read_only(&self) -> bool {
@@ -631,108 +1068,6 @@ impl BaudCraftApp {
         self.request_repaint_all_viewports(ctx);
     }
 
-    /// Generates a 37-frame generic binary example diagnostic stream (`#1..=#38`, skipping `#13`
-    /// to show sequence-gap detection, `#23` channel-2 spike to `99.00`, `#24` corrupted CRC).
-    fn build_generic_example_records() -> Result<Vec<ReplayRecord>, String> {
-        const INTERVAL_MS: u64 = 150;
-        const INTERVAL_NS: u64 = INTERVAL_MS * 1_000_000;
-        let tpl = ProtocolTemplate::generic_binary_example();
-        let ch1_offsets: [f64; 12] = [
-            0.00, 0.03, 0.06, 0.08, 0.09, 0.07, 0.04, 0.00, -0.04, -0.07, -0.06, -0.03,
-        ];
-        let ch2_offsets: [f64; 12] = [
-            0.00, 0.18, 0.35, 0.52, 0.70, 0.88, 0.95, 0.82, 0.64, 0.45, 0.28, 0.12,
-        ];
-
-        let mut records = Vec::with_capacity(37);
-        for seq in 1u64..=38 {
-            if seq == 13 {
-                continue;
-            }
-            let idx = ((seq - 1) as usize) % ch1_offsets.len();
-            let ch1 = if seq == 23 {
-                24.60
-            } else {
-                24.50 + ch1_offsets[idx]
-            };
-            let ch2 = if seq == 23 {
-                99.00
-            } else {
-                58.40 + ch2_offsets[idx]
-            };
-            let fault = if seq == 24 {
-                FaultInjection::CorruptChecksum
-            } else {
-                FaultInjection::None
-            };
-            let encoded = encode_template_frame(
-                &tpl,
-                &TemplateEncodeInput {
-                    field_values: vec![
-                        ("节点地址".to_string(), 1.0),
-                        ("通道 1".to_string(), ch1),
-                        ("通道 2".to_string(), ch2),
-                    ],
-                    seq: Some(seq),
-                    device_ts_ms: Some((seq - 1) * INTERVAL_MS),
-                    fault,
-                    ..TemplateEncodeInput::default()
-                },
-            )?;
-            records.push(ReplayRecord {
-                offset_ns: (seq - 1) * INTERVAL_NS,
-                data: encoded.wire_bytes,
-            });
-        }
-        Ok(records)
-    }
-
-    /// Launches the built-in generic binary telemetry example demonstration in offline replay mode
-    /// with zero temporary files.
-    pub fn start_example_demo(&mut self, ctx: &egui::Context) {
-        self.start_example_demo_with_speed(ctx, 1.0);
-    }
-
-    fn start_example_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
-        let records = match Self::build_generic_example_records() {
-            Ok(records) => records,
-            Err(err) => {
-                self.status_state.notice =
-                    Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
-                return;
-            }
-        };
-        let cfg = ReplayConfig {
-            speed,
-            // Keep underlying transport non-looping so UI orchestrates atomic cycle resets at EOF.
-            loop_enabled: false,
-            ..ReplayConfig::default()
-        };
-        let parts = match open_replay_from_records(records, &cfg) {
-            Ok(parts) => parts,
-            Err(err) => {
-                self.status_state.notice =
-                    Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
-                return;
-            }
-        };
-
-        self.app_mode = AppTransportMode::Replay;
-        self.active_template = ProtocolTemplate::generic_binary_example();
-        self.frame_inspector_state
-            .sync_from_template(&self.active_template);
-        self.protocol_kind = ProtocolKind::CustomTemplate;
-
-        // Ensure both Waveform Plotter and Frame Inspector are visible for side-by-side traceback
-        if !dock_contains_tab(&self.dock_state, PanelTab::Oscilloscope)
-            || !dock_contains_tab(&self.dock_state, PanelTab::FrameInspector)
-        {
-            self.apply_workspace_preset(WorkspacePreset::Workbench);
-        }
-
-        self.activate_replay_session(ctx, "通用二进制帧演示".to_string(), parts, true);
-    }
-
     fn seek_replay(&mut self, ratio: f64) -> bool {
         self.replay_loop_eof_since = None;
         let clamped = ratio.clamp(0.0, 1.0);
@@ -827,11 +1162,14 @@ impl BaudCraftApp {
         self.protocol_kind = ProtocolKind::CustomTemplate;
         self.frame_inspector_state
             .sync_from_template(&self.active_template);
+        self.simulator_state
+            .sync_with_template(&self.active_template);
         self.clear_waveform();
+        self.restart_simulator_stream_if_streaming();
         let notice = if self.session.is_some() {
             format!("已应用自定义协议模板「{template_name}」并热切换解码器")
         } else {
-            format!("已应用自定义协议模板「{template_name}」（打开串口或回放后自动生效）")
+            format!("已应用自定义协议模板「{template_name}」（打开串口或模拟串口后自动生效）")
         };
         self.status_state.notice = Some(StatusNotice::info(notice));
     }
@@ -947,6 +1285,9 @@ impl BaudCraftApp {
     }
 
     fn shutdown_active_session(&mut self) {
+        if let Some(sim) = self.sim_handle.take() {
+            sim.shutdown();
+        }
         if let Some(session) = self.session.take() {
             session.shutdown_and_flush();
         }
@@ -1039,6 +1380,14 @@ impl BaudCraftApp {
                 self.cached_replay_progress = session
                     .replay_control()
                     .map(|c| self.overlay_replay_loop_flag(c.progress()));
+                if self
+                    .sim_handle
+                    .as_ref()
+                    .is_some_and(SimHandle::is_streaming)
+                {
+                    self.simulator_state.next_sequence =
+                        self.sim_shared_seq.load(Ordering::Acquire);
+                }
                 active_traffic = self.cached_stats.rx_bps > 0.0 || self.cached_stats.tx_bps > 0.0;
 
                 if self.replay_loop_enabled
@@ -1080,11 +1429,14 @@ impl BaudCraftApp {
         }
 
         if let Some(err) = fatal_error {
-            let was_replay_session = self.app_mode == AppTransportMode::Replay
+            let was_non_serial_session = self.app_mode != AppTransportMode::Serial
                 || self
                     .session
                     .as_ref()
                     .is_some_and(|s| s.replay_control().is_some());
+            if let Some(sim) = self.sim_handle.take() {
+                sim.shutdown();
+            }
             // Take and shut down the old session FIRST so Reader/Writer threads are cancelled and
             // joined and the disk logger BufWriter is flushed before draining finite residual RX.
             // This eliminates any livelock when Writer fails while Reader is still streaming.
@@ -1117,7 +1469,7 @@ impl BaudCraftApp {
             self.cached_replay_progress = None;
             self.replay_loop_enabled = false;
             self.replay_loop_eof_since = None;
-            self.transport_state = if was_replay_session {
+            self.transport_state = if was_non_serial_session {
                 TransportState::Disconnected
             } else {
                 TransportState::Error(err)
@@ -1241,9 +1593,14 @@ impl BaudCraftApp {
         if let Some(eof_since) = self.replay_loop_eof_since {
             let remaining = REPLAY_LOOP_EOF_DWELL.saturating_sub(eof_since.elapsed());
             ctx.request_repaint_after(remaining);
-        } else if !needs_immediate_repaint && self.cached_replay_progress.is_some_and(|p| p.playing)
+        } else if !needs_immediate_repaint
+            && (self.cached_replay_progress.is_some_and(|p| p.playing)
+                || self
+                    .sim_handle
+                    .as_ref()
+                    .is_some_and(SimHandle::is_streaming))
         {
-            // Smoothly update offline replay progress bar & elapsed time between inter-frame gaps
+            // Smoothly update offline replay progress bar & simulator live counters
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if !needs_immediate_repaint && active_traffic {
             // Smoothly decay 1-second sliding throughput window back to 0 B/s after burst ends
@@ -1254,7 +1611,7 @@ impl BaudCraftApp {
     fn handle_toolbar_actions(&mut self, ctx: &egui::Context, actions: Vec<ToolbarAction>) {
         for action in actions {
             match action {
-                ToolbarAction::SetTransportMode(mode) => self.switch_transport_mode(mode),
+                ToolbarAction::SetTransportMode(mode) => self.switch_transport_mode(ctx, mode),
                 ToolbarAction::RefreshPorts => self.refresh_ports(),
                 ToolbarAction::Connect => self.initiate_connect(ctx),
                 ToolbarAction::Disconnect => self.disconnect(),
@@ -1314,11 +1671,28 @@ impl BaudCraftApp {
                 ToolbarAction::SetWorkspacePreset(preset) => {
                     self.apply_workspace_preset(preset);
                 }
+                ToolbarAction::SimStart => {
+                    self.start_simulator_session(ctx);
+                }
+                ToolbarAction::SimStop => {
+                    self.stop_simulator_session();
+                }
+                ToolbarAction::SimInjectOnce => {
+                    self.inject_current_simulator_frame(ctx);
+                }
+                ToolbarAction::SimToggleStream => {
+                    if self
+                        .sim_handle
+                        .as_ref()
+                        .is_some_and(SimHandle::is_streaming)
+                    {
+                        self.stop_simulator_stream();
+                    } else {
+                        self.start_simulator_stream(ctx);
+                    }
+                }
                 ToolbarAction::OpenReplayFile(path) => {
                     self.initiate_open_replay_file(ctx, path);
-                }
-                ToolbarAction::LoadExampleDemo => {
-                    self.start_example_demo(ctx);
                 }
                 ToolbarAction::ReplayPlay => {
                     self.replay_loop_eof_since = None;
@@ -1475,6 +1849,7 @@ impl BaudCraftApp {
                         if should_clear_waveform {
                             self.clear_waveform();
                         }
+                        self.restart_simulator_stream_if_streaming();
                         self.status_state.notice = Some(StatusNotice::info(format!(
                             "解码协议已热切换为 {}",
                             protocol_kind_label(kind)
@@ -1557,8 +1932,8 @@ impl BaudCraftApp {
                     self.status_state.notice =
                         Some(StatusNotice::info(format!("已定位帧 {detail}")));
                 }
-                OscilloscopeAction::LoadExampleDemo => {
-                    self.start_example_demo(ctx);
+                OscilloscopeAction::OpenSimulator => {
+                    self.switch_transport_mode(ctx, AppTransportMode::Simulator);
                 }
             }
         }
@@ -1742,10 +2117,12 @@ impl BaudCraftApp {
         let mut reattach = Vec::new();
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
+        let mut simulator_actions = Vec::new();
         let mut oscilloscope_actions = Vec::new();
         let mut inspector_actions = Vec::new();
         let mut detached_clear = false;
         let mut detached_refresh = false;
+        let sim_panel_view = self.simulator_panel_view();
 
         for tab in detached {
             let viewport_id = tab.secondary_viewport_id();
@@ -1787,6 +2164,16 @@ impl BaudCraftApp {
                                 palette,
                             ));
                         }
+                        PanelTab::Simulator => {
+                            simulator_actions.extend(render_simulator_panel(
+                                ui,
+                                &mut self.simulator_state,
+                                sim_panel_view,
+                                self.protocol_kind,
+                                &self.active_template,
+                                palette,
+                            ));
+                        }
                         PanelTab::Oscilloscope => {
                             let highlighted = self.highlighted_frame();
                             oscilloscope_actions.extend(render_oscilloscope_panel(
@@ -1824,6 +2211,7 @@ impl BaudCraftApp {
             || detached_refresh
             || !terminal_actions.is_empty()
             || !send_actions.is_empty()
+            || !simulator_actions.is_empty()
             || !oscilloscope_actions.is_empty()
             || !inspector_actions.is_empty();
 
@@ -1833,6 +2221,7 @@ impl BaudCraftApp {
         self.apply_global_shortcuts(detached_clear, detached_refresh);
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
+        self.handle_simulator_actions(ctx, simulator_actions);
         self.handle_oscilloscope_actions(ctx, oscilloscope_actions);
         self.handle_frame_inspector_actions(inspector_actions);
 
@@ -1881,7 +2270,8 @@ impl eframe::App for BaudCraftApp {
         let prev_theme_mode = self.theme_mode;
         let palette = ThemePalette::for_mode(self.theme_mode);
 
-        // 1. Top serial / offline replay toolbar
+        // 1. Top serial / simulator / offline replay toolbar
+        let sim_view = self.simulator_toolbar_view();
         let replay_view = ReplayToolbarView {
             active: self.cached_replay_progress.is_some(),
             loading: self.pending_replay_open.is_some(),
@@ -1901,6 +2291,7 @@ impl eframe::App for BaudCraftApp {
                     &mut self.toolbar_state,
                     &mut self.config,
                     self.app_mode,
+                    sim_view,
                     replay_view,
                     &self.transport_state,
                     self.protocol_kind,
@@ -1920,6 +2311,7 @@ impl eframe::App for BaudCraftApp {
         let palette = ThemePalette::for_mode(self.theme_mode);
 
         // 2. Bottom telemetry & disk logging status bar
+        let sim_view_after = self.simulator_toolbar_view();
         let status_actions = egui::Panel::bottom("baudcraft_bottom_status")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
@@ -1938,6 +2330,7 @@ impl eframe::App for BaudCraftApp {
                     log_errors: self.cached_log_errors,
                     is_logging: self.cached_is_logging,
                     has_session: self.session.is_some(),
+                    sim_view: sim_view_after,
                     replay_loading: self.pending_replay_open.is_some(),
                     replay_progress: self.cached_replay_progress,
                 };
@@ -1949,12 +2342,14 @@ impl eframe::App for BaudCraftApp {
         // 3. Central dockable workbench area
         let mut terminal_actions = Vec::new();
         let mut send_actions = Vec::new();
+        let mut simulator_actions = Vec::new();
         let mut oscilloscope_actions = Vec::new();
         let mut inspector_actions = Vec::new();
         let mut detach_requests = Vec::new();
 
         let highlighted_frame = self.highlighted_frame();
         let is_read_only_send = self.is_replay_read_only();
+        let sim_panel_view = self.simulator_panel_view();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())
@@ -1971,6 +2366,8 @@ impl eframe::App for BaudCraftApp {
                     selected_frame_id: self.selected_frame_id,
                     terminal_state: &mut self.terminal_state,
                     send_state: &mut self.send_state,
+                    simulator_state: &mut self.simulator_state,
+                    sim_panel_view,
                     oscilloscope_state: &mut self.oscilloscope_state,
                     frame_inspector_state: &mut self.frame_inspector_state,
                     protocol_kind: self.protocol_kind,
@@ -1984,6 +2381,7 @@ impl eframe::App for BaudCraftApp {
                     palette: &palette,
                     terminal_actions: &mut terminal_actions,
                     send_actions: &mut send_actions,
+                    simulator_actions: &mut simulator_actions,
                     oscilloscope_actions: &mut oscilloscope_actions,
                     inspector_actions: &mut inspector_actions,
                     detach_requests: &mut detach_requests,
@@ -2001,6 +2399,7 @@ impl eframe::App for BaudCraftApp {
         }
         self.handle_terminal_actions(terminal_actions);
         self.handle_send_actions(send_actions);
+        self.handle_simulator_actions(&ctx, simulator_actions);
         self.handle_oscilloscope_actions(&ctx, oscilloscope_actions);
         self.handle_frame_inspector_actions(inspector_actions);
 
@@ -2021,6 +2420,8 @@ struct WorkbenchTabViewer<'a> {
     selected_frame_id: Option<u64>,
     terminal_state: &'a mut TerminalPanelState,
     send_state: &'a mut SendPanelState,
+    simulator_state: &'a mut SimulatorPanelState,
+    sim_panel_view: SimulatorPanelView,
     oscilloscope_state: &'a mut OscilloscopeState,
     frame_inspector_state: &'a mut FrameInspectorState,
     protocol_kind: ProtocolKind,
@@ -2034,6 +2435,7 @@ struct WorkbenchTabViewer<'a> {
     palette: &'a ThemePalette,
     terminal_actions: &'a mut Vec<TerminalAction>,
     send_actions: &'a mut Vec<SendAction>,
+    simulator_actions: &'a mut Vec<SimulatorAction>,
     oscilloscope_actions: &'a mut Vec<OscilloscopeAction>,
     inspector_actions: &'a mut Vec<FrameInspectorAction>,
     detach_requests: &'a mut Vec<PanelTab>,
@@ -2087,6 +2489,16 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.palette,
                 ));
             }
+            PanelTab::Simulator => {
+                self.simulator_actions.extend(render_simulator_panel(
+                    ui,
+                    self.simulator_state,
+                    self.sim_panel_view,
+                    self.protocol_kind,
+                    self.active_template,
+                    self.palette,
+                ));
+            }
             PanelTab::Oscilloscope => {
                 self.oscilloscope_actions.extend(render_oscilloscope_panel(
                     ui,
@@ -2126,13 +2538,21 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
         WorkspacePreset::SerialOnly => {
             let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
             let surface = dock_state.main_surface_mut();
-            surface.split_below(NodeIndex::root(), 0.68, vec![PanelTab::SendControl]);
+            surface.split_below(
+                NodeIndex::root(),
+                0.68,
+                vec![PanelTab::SendControl, PanelTab::Simulator],
+            );
             dock_state
         }
         WorkspacePreset::Oscilloscope => {
             let mut dock_state = DockState::new(vec![PanelTab::Oscilloscope]);
             let surface = dock_state.main_surface_mut();
-            surface.split_below(NodeIndex::root(), 0.62, vec![PanelTab::FrameInspector]);
+            surface.split_below(
+                NodeIndex::root(),
+                0.62,
+                vec![PanelTab::FrameInspector, PanelTab::Simulator],
+            );
             dock_state
         }
         WorkspacePreset::Workbench => {
@@ -2140,7 +2560,11 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
             let surface = dock_state.main_surface_mut();
             let [left_node, right_node] =
                 surface.split_right(NodeIndex::root(), 0.46, vec![PanelTab::Oscilloscope]);
-            surface.split_below(left_node, 0.68, vec![PanelTab::SendControl]);
+            surface.split_below(
+                left_node,
+                0.68,
+                vec![PanelTab::SendControl, PanelTab::Simulator],
+            );
             surface.split_below(right_node, 0.62, vec![PanelTab::FrameInspector]);
             dock_state
         }
@@ -2153,6 +2577,20 @@ pub fn dock_contains_tab(dock_state: &DockState<PanelTab>, target: PanelTab) -> 
     dock_state.iter_all_tabs().any(|(_, tab)| *tab == target)
 }
 
+/// Brings `target` to the active foreground tab in `dock_state`, or appends it to the focused
+/// leaf if it was previously removed.
+pub fn focus_or_add_dock_tab(dock_state: &mut DockState<PanelTab>, target: PanelTab) {
+    if let Some(tab_path) = dock_state.find_tab(&target) {
+        if dock_state.set_active_tab(tab_path).is_ok() {
+            dock_state.set_focused_node_and_surface(tab_path.node_path());
+        } else {
+            dock_state.push_to_focused_leaf(target);
+        }
+    } else {
+        dock_state.push_to_focused_leaf(target);
+    }
+}
+
 fn build_detached_viewport_builder(
     tab: PanelTab,
     app_icon: Option<&Arc<egui::IconData>>,
@@ -2160,6 +2598,7 @@ fn build_detached_viewport_builder(
     let default_size = match tab {
         PanelTab::Terminal => [960.0, 540.0],
         PanelTab::SendControl => [640.0, 260.0],
+        PanelTab::Simulator => [520.0, 620.0],
         PanelTab::Oscilloscope => [1024.0, 620.0],
         PanelTab::FrameInspector => [760.0, 520.0],
     };
@@ -2284,13 +2723,113 @@ fn is_disk_logger_error(err: &TransportError) -> bool {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use baudcraft_transports::{LogSinkConfig, MockTransport};
+    use baudcraft_core::ReplayRecord;
+    use baudcraft_protocols::{FaultInjection, TemplateEncodeInput, encode_template_frame};
+    use baudcraft_transports::{LogSinkConfig, MockTransport, open_replay_from_records};
 
     use super::*;
+    use crate::ui::simulator_panel::SimFaultSelection;
+
+    impl BaudCraftApp {
+        /// Test fixture generating a 37-frame generic binary replay stream (`#1..=#38`, skipping
+        /// `#13`, `#23` channel-2 spike to `99.00`, `#24` bad CRC) for offline replay tests.
+        fn build_generic_example_records() -> Result<Vec<ReplayRecord>, String> {
+            const INTERVAL_MS: u64 = 150;
+            const INTERVAL_NS: u64 = INTERVAL_MS * 1_000_000;
+            let tpl = ProtocolTemplate::generic_binary_example();
+            let ch1_offsets: [f64; 12] = [
+                0.00, 0.03, 0.06, 0.08, 0.09, 0.07, 0.04, 0.00, -0.04, -0.07, -0.06, -0.03,
+            ];
+            let ch2_offsets: [f64; 12] = [
+                0.00, 0.18, 0.35, 0.52, 0.70, 0.88, 0.95, 0.82, 0.64, 0.45, 0.28, 0.12,
+            ];
+
+            let mut records = Vec::with_capacity(37);
+            for seq in 1u64..=38 {
+                if seq == 13 {
+                    continue;
+                }
+                let idx = ((seq - 1) as usize) % ch1_offsets.len();
+                let ch1 = if seq == 23 {
+                    24.60
+                } else {
+                    24.50 + ch1_offsets[idx]
+                };
+                let ch2 = if seq == 23 {
+                    99.00
+                } else {
+                    58.40 + ch2_offsets[idx]
+                };
+                let fault = if seq == 24 {
+                    FaultInjection::CorruptChecksum
+                } else {
+                    FaultInjection::None
+                };
+                let encoded = encode_template_frame(
+                    &tpl,
+                    &TemplateEncodeInput {
+                        field_values: vec![
+                            ("节点地址".to_string(), 1.0),
+                            ("通道 1".to_string(), ch1),
+                            ("通道 2".to_string(), ch2),
+                        ],
+                        seq: Some(seq),
+                        device_ts_ms: Some((seq - 1) * INTERVAL_MS),
+                        fault,
+                        ..TemplateEncodeInput::default()
+                    },
+                )?;
+                records.push(ReplayRecord {
+                    offset_ns: (seq - 1) * INTERVAL_NS,
+                    data: encoded.wire_bytes,
+                });
+            }
+            Ok(records)
+        }
+
+        fn start_example_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
+            let records = match Self::build_generic_example_records() {
+                Ok(records) => records,
+                Err(err) => {
+                    self.status_state.notice =
+                        Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
+                    return;
+                }
+            };
+            let cfg = ReplayConfig {
+                speed,
+                loop_enabled: false,
+                ..ReplayConfig::default()
+            };
+            let parts = match open_replay_from_records(records, &cfg) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    self.status_state.notice =
+                        Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
+                    return;
+                }
+            };
+
+            self.app_mode = AppTransportMode::Replay;
+            self.active_template = ProtocolTemplate::generic_binary_example();
+            self.frame_inspector_state
+                .sync_from_template(&self.active_template);
+            self.protocol_kind = ProtocolKind::CustomTemplate;
+
+            if !dock_contains_tab(&self.dock_state, PanelTab::Oscilloscope)
+                || !dock_contains_tab(&self.dock_state, PanelTab::FrameInspector)
+            {
+                self.apply_workspace_preset(WorkspacePreset::Workbench);
+            }
+
+            self.activate_replay_session(ctx, "离线录制测试流".to_string(), parts, true);
+        }
+    }
 
     fn new_headless_app_with_session(session: SessionEngine) -> BaudCraftApp {
         let active_template = ProtocolTemplate::generic_binary_example();
         let frame_inspector_state = FrameInspectorState::from_template(&active_template);
+        let simulator_state = SimulatorPanelState::from_template(&active_template);
         BaudCraftApp {
             app_mode: AppTransportMode::Serial,
             config: SerialConfig {
@@ -2306,6 +2845,9 @@ mod tests {
             workspace_preset: WorkspacePreset::Workbench,
             transport_state: TransportState::Connected,
             session: Some(session),
+            sim_handle: None,
+            sim_shared_seq: Arc::new(AtomicU64::new(0)),
+            sim_pending_one_shot: Arc::new(Mutex::new(None)),
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -2320,6 +2862,7 @@ mod tests {
             toolbar_state: ToolbarState::default(),
             terminal_state: TerminalPanelState::default(),
             send_state: SendPanelState::default(),
+            simulator_state,
             oscilloscope_state: OscilloscopeState::new(),
             frame_inspector_state,
             status_state: StatusBarState::default(),
@@ -2452,13 +2995,16 @@ mod tests {
         let all_in_one = build_dock_preset(WorkspacePreset::Workbench);
         assert!(dock_contains_tab(&serial_only, PanelTab::Terminal));
         assert!(dock_contains_tab(&serial_only, PanelTab::SendControl));
+        assert!(dock_contains_tab(&serial_only, PanelTab::Simulator));
         assert!(!dock_contains_tab(&serial_only, PanelTab::Oscilloscope));
         assert!(!dock_contains_tab(&serial_only, PanelTab::FrameInspector));
         assert!(dock_contains_tab(&scope_only, PanelTab::Oscilloscope));
         assert!(dock_contains_tab(&scope_only, PanelTab::FrameInspector));
+        assert!(dock_contains_tab(&scope_only, PanelTab::Simulator));
         assert!(!dock_contains_tab(&scope_only, PanelTab::Terminal));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Terminal));
         assert!(dock_contains_tab(&all_in_one, PanelTab::SendControl));
+        assert!(dock_contains_tab(&all_in_one, PanelTab::Simulator));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Oscilloscope));
         assert!(dock_contains_tab(&all_in_one, PanelTab::FrameInspector));
     }
@@ -3066,6 +3612,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw_input, |ui| {
+                    let sim_view = app.simulator_toolbar_view();
                     top_rect = egui::Panel::top("test_wb_top")
                         .frame(
                             egui::Frame::side_top_panel(ui.style())
@@ -3079,6 +3626,7 @@ mod tests {
                                 &mut app.toolbar_state,
                                 &mut app.config,
                                 app.app_mode,
+                                sim_view,
                                 ReplayToolbarView::default(),
                                 &app.transport_state,
                                 app.protocol_kind,
@@ -3108,6 +3656,7 @@ mod tests {
                                 log_errors: app.cached_log_errors,
                                 is_logging: app.cached_is_logging,
                                 has_session: app.session.is_some(),
+                                sim_view: app.simulator_toolbar_view(),
                                 replay_loading: app.pending_replay_open.is_some(),
                                 replay_progress: app.cached_replay_progress,
                             };
@@ -3118,6 +3667,7 @@ mod tests {
 
                     let mut terminal_actions = Vec::new();
                     let mut send_actions = Vec::new();
+                    let mut simulator_actions = Vec::new();
                     let mut oscilloscope_actions = Vec::new();
                     let mut inspector_actions = Vec::new();
                     let mut detach_requests = Vec::new();
@@ -3133,6 +3683,7 @@ mod tests {
                                 theme::dock_style_for_mode(ui.style().as_ref(), app.theme_mode);
                             let highlighted_frame = app.highlighted_frame();
                             let is_read_only_send = app.is_replay_read_only();
+                            let sim_panel_view = app.simulator_panel_view();
                             let mut viewer = WorkbenchTabViewer {
                                 terminal_buffer: &mut app.terminal_buffer,
                                 waveform_store: &app.waveform_store,
@@ -3141,6 +3692,8 @@ mod tests {
                                 selected_frame_id: app.selected_frame_id,
                                 terminal_state: &mut app.terminal_state,
                                 send_state: &mut app.send_state,
+                                simulator_state: &mut app.simulator_state,
+                                sim_panel_view,
                                 oscilloscope_state: &mut app.oscilloscope_state,
                                 frame_inspector_state: &mut app.frame_inspector_state,
                                 protocol_kind: app.protocol_kind,
@@ -3154,6 +3707,7 @@ mod tests {
                                 palette: &palette,
                                 terminal_actions: &mut terminal_actions,
                                 send_actions: &mut send_actions,
+                                simulator_actions: &mut simulator_actions,
                                 oscilloscope_actions: &mut oscilloscope_actions,
                                 inspector_actions: &mut inspector_actions,
                                 detach_requests: &mut detach_requests,
@@ -4035,6 +4589,7 @@ mod tests {
                         log_errors: 0,
                         is_logging: false,
                         has_session: false,
+                        sim_view: app.simulator_toolbar_view(),
                         replay_loading: app.pending_replay_open.is_some(),
                         replay_progress: app.cached_replay_progress,
                     };
@@ -4269,5 +4824,325 @@ mod tests {
                 .is_some_and(|n| n.severity == crate::ui::status_bar::NoticeSeverity::Error),
             "Replay runtime error must be surfaced in status_state.notice"
         );
+    }
+
+    #[test]
+    fn test_simulator_mode_switch_starts_virtual_transport_and_focuses_tab() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        assert_eq!(app.app_mode, AppTransportMode::Serial);
+        assert_eq!(app.protocol_kind, ProtocolKind::Raw);
+        assert!(app.sim_handle.is_none());
+
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetTransportMode(AppTransportMode::Simulator)],
+        );
+
+        assert_eq!(app.app_mode, AppTransportMode::Simulator);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+        assert_eq!(app.transport_state, TransportState::Connected);
+        assert!(app.sim_handle.as_ref().is_some_and(|h| !h.is_closed()));
+        assert!(app.session.is_some());
+        assert_eq!(
+            app.dock_state.find_active_focused().map(|(_, tab)| *tab),
+            Some(PanelTab::Simulator),
+            "switching to Simulator mode must focus PanelTab::Simulator"
+        );
+
+        app.stop_simulator_session();
+        assert!(app.sim_handle.is_none());
+        assert!(app.session.is_none());
+        assert_eq!(app.transport_state, TransportState::Disconnected);
+    }
+
+    #[test]
+    fn test_simulator_open_from_waveform_empty_state_action() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.handle_oscilloscope_actions(&ctx, vec![OscilloscopeAction::OpenSimulator]);
+
+        assert_eq!(app.app_mode, AppTransportMode::Simulator);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+        assert!(app.sim_handle.is_some());
+        assert_eq!(
+            app.dock_state.find_active_focused().map(|(_, tab)| *tab),
+            Some(PanelTab::Simulator)
+        );
+    }
+
+    #[test]
+    fn test_simulator_single_frame_split_gap_bad_crc_and_noise_resync_end_to_end() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.next_sequence = 0;
+        app.simulator_state.auto_increment_seq = true;
+        app.simulator_state.auto_timestamp_ms = false;
+
+        // 1. Normal frame (seq=0)
+        app.simulator_state.manual_timestamp_ms = 100;
+        app.simulator_state.fault_selection = SimFaultSelection::None;
+        app.simulator_state.split_frame_enabled = false;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+
+        // 2. Split-frame (seq=1)
+        app.simulator_state.manual_timestamp_ms = 200;
+        app.simulator_state.split_frame_enabled = true;
+        app.simulator_state.split_at_byte = 5;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+
+        // 3. SkipSequence(delta=2) -> seq=2+2=4 (missing #2, #3 -> 2 frames lost!)
+        app.simulator_state.manual_timestamp_ms = 500;
+        app.simulator_state.split_frame_enabled = false;
+        app.simulator_state.fault_selection = SimFaultSelection::SkipSequence;
+        app.simulator_state.skip_seq_delta = 2;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+
+        // 4. CorruptChecksum (seq=5) -> recorded in FrameHistoryStore with checksum_ok=Some(false),
+        //    must NOT pollute WaveformStore
+        app.simulator_state.manual_timestamp_ms = 600;
+        app.simulator_state.fault_selection = SimFaultSelection::CorruptChecksum;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+
+        // 5. PrependNoise (seq=6) -> TemplateCodec resyncs past leading garbage and decodes cleanly
+        app.simulator_state.manual_timestamp_ms = 700;
+        app.simulator_state.fault_selection = SimFaultSelection::PrependNoise;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.frame_history.len() < 5 && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            !app.terminal_buffer.lines().is_empty(),
+            "injected simulator frames must populate TerminalBuffer"
+        );
+        assert_eq!(
+            app.frame_history.len(),
+            5,
+            "all 5 simulator frames (normal, split, skip, bad CRC, noise-resync) must appear in FrameHistoryStore"
+        );
+        assert_eq!(app.frame_history.checksum_error_count(), 1);
+
+        let seqs: Vec<(Option<u64>, Option<bool>)> = app
+            .frame_history
+            .iter()
+            .map(|f| (f.seq, f.checksum_ok))
+            .collect();
+        assert_eq!(
+            seqs,
+            vec![
+                (Some(0), Some(true)),
+                (Some(1), Some(true)),
+                (Some(4), Some(true)),
+                (Some(5), Some(false)),
+                (Some(6), Some(true)),
+            ]
+        );
+
+        // WaveformStore must contain 4 valid frames + gap sentinels (never the bad CRC frame #5)
+        assert_eq!(app.waveform_store.channel_count(), 2);
+        let gaps: Vec<(u64, u64, u64)> = app
+            .waveform_store
+            .gaps()
+            .iter()
+            .map(|g| (g.prev_seq, g.next_seq, g.missing_count))
+            .collect();
+        assert!(
+            gaps.contains(&(1, 4, 2)),
+            "SkipSequence(delta=2) must record #1 -> #4 (2 missing frames) gap in WaveformStore, got {gaps:?}"
+        );
+        assert!(
+            gaps.contains(&(4, 6, 1)),
+            "bad-CRC frame #5 must be excluded from WaveformStore, producing #4 -> #6 gap, got {gaps:?}"
+        );
+        assert_eq!(app.waveform_store.total_missing_frames(), 3);
+
+        app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_simulator_continuous_stream_mid_stream_oneshot_fault_and_clean_shutdown() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.interval_ms = 20;
+        app.simulator_state.fault_selection = SimFaultSelection::None;
+
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        assert!(
+            app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming),
+            "continuous stream must be active"
+        );
+
+        // Wait for at least 2 clean frames before injecting one-shot CorruptChecksum mid-stream
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 2 && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.frame_history.len() >= 2);
+
+        app.handle_simulator_actions(
+            &ctx,
+            vec![SimulatorAction::TriggerOneShotFault(
+                SimOneShotFault::CorruptChecksum,
+            )],
+        );
+
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.checksum_error_count() < 1 && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.frame_history.checksum_error_count(),
+            1,
+            "mid-stream one-shot CorruptChecksum must trigger exactly 1 checksum error without stopping stream"
+        );
+
+        // Clean stream stop and session shutdown
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StopStream]);
+        assert!(!app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+        app.stop_simulator_session();
+        assert!(app.sim_handle.is_none());
+        assert!(app.session.is_none());
+    }
+
+    #[test]
+    fn test_simulator_tx_rx_loopback_end_to_end() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::SetTxLoopback(true)]);
+        assert!(app.sim_handle.as_ref().is_some_and(SimHandle::tx_loopback));
+
+        // Send via SendControl -> SimWriter -> loopback -> SimReader -> TerminalBuffer RX
+        app.handle_send_actions(vec![SendAction::SendOnce {
+            payload: b"PING_LOOPBACK\r\n".to_vec(),
+            raw_input: "PING_LOOPBACK".to_string(),
+        }]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !app.terminal_buffer.lines().iter().any(|l| {
+            l.direction == baudcraft_core::Direction::Rx && l.as_ascii_text() == "PING_LOOPBACK"
+        }) && Instant::now() < deadline
+        {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            app.terminal_buffer.lines().iter().any(|l| {
+                l.direction == baudcraft_core::Direction::Rx && l.as_ascii_text() == "PING_LOOPBACK"
+            }),
+            "TX→RX loopback must echo SendPanel payload back into TerminalBuffer RX"
+        );
+
+        app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_simulator_mode_switching_serial_replay_cleanly_shuts_down_stream() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.interval_ms = 20;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        let sim_clone = app.sim_handle.clone().expect("active sim handle");
+        assert!(sim_clone.is_streaming());
+
+        // Switching Simulator -> Serial must cleanly shut down simulator stream & handle
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetTransportMode(AppTransportMode::Serial)],
+        );
+        assert_eq!(app.app_mode, AppTransportMode::Serial);
+        assert!(app.sim_handle.is_none());
+        assert!(app.session.is_none());
+        assert!(sim_clone.is_closed());
+        assert!(!sim_clone.is_streaming());
+
+        // Serial -> Replay -> Simulator -> Replay must also leave zero leaked state
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetTransportMode(AppTransportMode::Replay)],
+        );
+        assert_eq!(app.app_mode, AppTransportMode::Replay);
+        assert!(app.sim_handle.is_none());
+        assert!(app.session.is_none());
+
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetTransportMode(AppTransportMode::Simulator)],
+        );
+        let sim2 = app.sim_handle.clone().expect("second sim handle");
+        app.handle_toolbar_actions(
+            &ctx,
+            vec![ToolbarAction::SetTransportMode(AppTransportMode::Replay)],
+        );
+        assert!(app.sim_handle.is_none());
+        assert!(sim2.is_closed());
+    }
+
+    #[test]
+    fn test_no_forbidden_terminology_or_hardcoded_rgb_outside_theme() {
+        let app_src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let ui_files = [
+            app_src_dir.join("app.rs"),
+            app_src_dir.join("ui").join("toolbar.rs"),
+            app_src_dir.join("ui").join("status_bar.rs"),
+            app_src_dir.join("ui").join("simulator_panel.rs"),
+            app_src_dir.join("ui").join("oscilloscope_panel.rs"),
+            app_src_dir.join("ui").join("frame_inspector_panel.rs"),
+            app_src_dir.join("ui").join("send_panel.rs"),
+            app_src_dir.join("ui").join("terminal_panel.rs"),
+        ];
+
+        let forbidden_term = concat!("示", "波器");
+        let forbidden_rgb = concat!("Color32::", "from_rgb");
+        let forbidden_rgba = concat!("Color32::", "from_rgba");
+
+        for path in ui_files {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            // Strip #[cfg(test)] tail so test assertions themselves are not flagged, while still
+            // checking 100% of production code & comments in every UI file.
+            let prod_code = content
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(content.as_str());
+            assert!(
+                !prod_code.contains(forbidden_term),
+                "forbidden UI term '{forbidden_term}' found in {}",
+                path.display()
+            );
+            assert!(
+                !prod_code.contains(forbidden_rgb) && !prod_code.contains(forbidden_rgba),
+                "hardcoded Color32::from_rgb/rgba found outside theme.rs in {}",
+                path.display()
+            );
+        }
     }
 }

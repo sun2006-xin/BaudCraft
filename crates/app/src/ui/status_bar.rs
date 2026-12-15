@@ -10,7 +10,7 @@ use baudcraft_transports::{LogSinkConfig, SessionStatsSnapshot};
 use egui::{CornerRadius, RichText, Stroke, Vec2};
 
 use crate::theme::{self, ThemePalette};
-use crate::ui::toolbar::AppTransportMode;
+use crate::ui::toolbar::{AppTransportMode, SimulatorToolbarView};
 
 /// Minimum inner status bar width to keep telemetry and disk-capture controls on one clean row.
 pub const STATUS_SINGLE_ROW_MIN_WIDTH: f32 = 1200.0;
@@ -184,6 +184,7 @@ pub struct StatusSnapshot<'a> {
     pub log_errors: u64,
     pub is_logging: bool,
     pub has_session: bool,
+    pub sim_view: SimulatorToolbarView,
     pub replay_loading: bool,
     pub replay_progress: Option<ReplayProgress>,
 }
@@ -320,9 +321,36 @@ fn render_telemetry_section(
     actions: &mut Vec<StatusBarAction>,
     #[cfg(test)] probe: &mut Option<&mut StatusBarLayoutProbe>,
 ) {
-    // 1. Transport state badge (covers Offline Replay + 5-state Serial transport;
-    // Replay mode NEVER renders serial `[一键重连]` even if a load failed).
-    if snapshot.app_mode == AppTransportMode::Replay || snapshot.replay_progress.is_some() {
+    // 1. Transport state badge (covers Simulator, Offline Replay, and 5-state Serial transport;
+    // Simulator & Replay modes NEVER render serial `[一键重连]`).
+    if snapshot.app_mode == AppTransportMode::Simulator {
+        let (text, color, hover) = if snapshot.sim_view.active && snapshot.sim_view.streaming {
+            (
+                "● 模拟串口运行中 · 连续仿真".to_string(),
+                palette.accent,
+                "内置虚拟模拟串口正在按周期自动注入协议帧，支持落盘录制与实时故障注入",
+            )
+        } else if snapshot.sim_view.active {
+            (
+                "● 模拟串口就绪".to_string(),
+                palette.rx_green,
+                "内置虚拟模拟串口已就绪，可单帧注入、启动连续仿真或开启落盘录制",
+            )
+        } else {
+            (
+                "○ 模拟串口未启动".to_string(),
+                palette.text_muted,
+                "点击顶部「启动模拟口」或在「模拟串口」面板中开启虚拟串口会话",
+            )
+        };
+        let resp = nowrap_label(ui, RichText::new(text).strong().color(color)).on_hover_text(hover);
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.record("status_badge", resp.rect);
+        }
+        #[cfg(not(test))]
+        drop(resp);
+    } else if snapshot.app_mode == AppTransportMode::Replay || snapshot.replay_progress.is_some() {
         let (text, color, hover) = if let Some(progress) = snapshot.replay_progress {
             if progress.playing {
                 (
@@ -365,7 +393,7 @@ fn render_telemetry_section(
             (
                 "○ 离线回放待机".to_string(),
                 palette.text_muted,
-                "点击顶部「打开录制」或「▶ 通用示例演示」加载离线录制文件",
+                "点击顶部「打开录制」加载 .bcrec / .log / .bin 离线录制文件",
             )
         };
         let resp = nowrap_label(ui, RichText::new(text).strong().color(color)).on_hover_text(hover);
@@ -734,7 +762,11 @@ fn render_capture_section(
                     .corner_radius(control_radius),
             )
             .on_disabled_hover_text(if !is_connected || !snapshot.has_session {
-                "请先连接串口后再开启高速落盘抓包"
+                if snapshot.app_mode == AppTransportMode::Simulator {
+                    "请先启动模拟串口后再开启高速落盘抓包"
+                } else {
+                    "请先连接串口后再开启高速落盘抓包"
+                }
             } else {
                 "请先填写有效的抓包文件路径"
             });
@@ -977,6 +1009,7 @@ mod tests {
                 log_errors: 0,
                 is_logging: false,
                 has_session: true,
+                sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
             };
@@ -1102,6 +1135,7 @@ mod tests {
                 log_errors: 0,
                 is_logging,
                 has_session: matches!(transport_state, TransportState::Connected),
+                sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
             };
@@ -1237,6 +1271,7 @@ mod tests {
                 log_errors: 0,
                 is_logging,
                 has_session: matches!(transport_state, TransportState::Connected),
+                sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
             };
@@ -1367,6 +1402,7 @@ mod tests {
                     log_errors: 0,
                     is_logging: false,
                     has_session: true,
+                    sim_view: SimulatorToolbarView::default(),
                     replay_loading: false,
                     replay_progress: Some(progress),
                 };
@@ -1457,6 +1493,7 @@ mod tests {
                 log_errors: 0,
                 is_logging: false,
                 has_session: false,
+                sim_view: SimulatorToolbarView::default(),
                 replay_loading,
                 replay_progress: None,
             };
@@ -1490,6 +1527,147 @@ mod tests {
                 probe.rect_of("status_badge").is_some(),
                 "Replay mode status bar must render replay status badge"
             );
+        }
+    }
+
+    #[test]
+    fn test_status_bar_simulator_mode_light_dark_zero_overlap_and_no_reconnect() {
+        let sim_states = [
+            (
+                "stopped",
+                SimulatorToolbarView {
+                    active: false,
+                    streaming: false,
+                    stream_frames: 0,
+                    tx_loopback: false,
+                },
+                TransportState::Disconnected,
+                false,
+            ),
+            (
+                "ready",
+                SimulatorToolbarView {
+                    active: true,
+                    streaming: false,
+                    stream_frames: 0,
+                    tx_loopback: false,
+                },
+                TransportState::Connected,
+                false,
+            ),
+            (
+                "streaming_logging",
+                SimulatorToolbarView {
+                    active: true,
+                    streaming: true,
+                    stream_frames: 512,
+                    tx_loopback: true,
+                },
+                TransportState::Connected,
+                true,
+            ),
+        ];
+
+        for mode in [
+            crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Dark,
+        ] {
+            for width in [860.0_f32, 900.0_f32, 1280.0_f32, 1600.0_f32, 1920.0_f32] {
+                for (tag, sim_view, transport_state, is_logging) in sim_states.clone() {
+                    let ctx = egui::Context::default();
+                    theme::install_fonts_and_theme(&ctx, mode);
+                    let palette = ThemePalette::for_mode(mode);
+                    let mut state = StatusBarState::default();
+                    state.set_log_format(DiskLogFormat::StructuredRec);
+                    let config = SerialConfig::default();
+                    let snapshot = StatusSnapshot {
+                        app_mode: AppTransportMode::Simulator,
+                        transport_state: &transport_state,
+                        config: &config,
+                        available_port_count: 0,
+                        stats: SessionStatsSnapshot {
+                            rx_bytes: 2048,
+                            tx_bytes: 128,
+                            rx_bps: 1500.0,
+                            tx_bps: 64.0,
+                            rx_dropped: 0,
+                            tx_dropped: 0,
+                            waveform_dropped: 0,
+                            decode_errors: 1,
+                        },
+                        log_dropped: 0,
+                        log_errors: 0,
+                        is_logging,
+                        has_session: sim_view.active,
+                        sim_view,
+                        replay_loading: false,
+                        replay_progress: None,
+                    };
+                    let screen_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
+                    let mut probe = StatusBarLayoutProbe::default();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::Panel::bottom("test_status_simulator")
+                                .frame(
+                                    egui::Frame::side_top_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .inner_margin(egui::Margin::symmetric(12, 7)),
+                                )
+                                .show(ui, |ui| {
+                                    render_status_bar_inner(
+                                        ui,
+                                        &mut state,
+                                        &snapshot,
+                                        &palette,
+                                        Some(&mut probe),
+                                    )
+                                });
+                        },
+                    );
+                    out.textures_delta.clear();
+
+                    assert!(
+                        probe.rect_of("reconnect_btn").is_none(),
+                        "{mode:?} sim {tag} w={width}: Simulator mode must NEVER render serial reconnect button"
+                    );
+                    assert!(probe.rect_of("status_badge").is_some());
+
+                    for (name, rect) in &probe.controls {
+                        assert!(
+                            rect.left() >= screen_rect.left() - 0.5
+                                && rect.right() <= screen_rect.right() + 0.5,
+                            "{mode:?} sim {tag} w={width}: '{name}' overflowed screen_rect: {rect:?}"
+                        );
+                    }
+                    for i in 0..probe.controls.len() {
+                        for j in (i + 1)..probe.controls.len() {
+                            let (na, ra) = probe.controls[i];
+                            let (nb, rb) = probe.controls[j];
+                            assert!(
+                                !ra.intersects(rb),
+                                "{mode:?} sim {tag} w={width}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                            );
+                        }
+                    }
+                    let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
+                    let path_y = probe.rect_of("log_path").expect("log_path").center().y;
+                    let btn_y = probe
+                        .rect_of("log_action_btn")
+                        .expect("log_action_btn")
+                        .center()
+                        .y;
+                    assert!(
+                        (btn_y - path_y).abs() < 6.0 && (path_y - fmt_y).abs() < 6.0,
+                        "{mode:?} sim {tag} w={width}: disk capture controls split across rows"
+                    );
+                }
+            }
         }
     }
 }
