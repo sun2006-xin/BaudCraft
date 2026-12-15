@@ -577,6 +577,7 @@ impl BaudCraftApp {
         self.pending_open = None;
         self.pending_replay_open = None;
         self.shutdown_active_session();
+        self.clear_waveform();
         self.app_mode = AppTransportMode::Simulator;
         self.simulator_state
             .sync_with_template(&self.active_template);
@@ -812,15 +813,32 @@ impl BaudCraftApp {
         self.status_state.notice = Some(StatusNotice::info("已停止连续仿真"));
     }
 
-    fn restart_simulator_stream_if_streaming(&mut self) -> Result<(), String> {
+    fn pause_simulator_stream_for_swap(&mut self) -> bool {
+        let Some(ref sim) = self.sim_handle else {
+            return false;
+        };
+        if !sim.is_streaming() || sim.is_closed() {
+            return false;
+        }
+        sim.stop_stream();
+        self.sim_live_stream_config = None;
+        self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
+        true
+    }
+
+    fn restart_simulator_stream_after_swap(&mut self, was_streaming: bool) -> Result<(), String> {
+        if !was_streaming {
+            return Ok(());
+        }
         let Some(ref sim) = self.sim_handle else {
             return Ok(());
         };
-        if !sim.is_streaming() || sim.is_closed() {
+        if sim.is_closed() {
             return Ok(());
         }
 
-        self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
+        self.sim_shared_seq
+            .store(self.simulator_state.next_sequence, Ordering::Release);
         match self
             .simulator_state
             .create_stream_snapshot(self.protocol_kind, &self.active_template)
@@ -1192,9 +1210,13 @@ impl BaudCraftApp {
             }
         };
 
+        // Stop any running simulator stream BEFORE installing the new codec so no old-template
+        // frame can be enqueued into the session after the new TemplateCodec takes effect.
+        let was_sim_streaming = self.pause_simulator_stream_for_swap();
         if let Some(ref session) = self.session
             && let Err(err) = session.set_codec(ProtocolKind::CustomTemplate, codec)
         {
+            let _ = self.restart_simulator_stream_after_swap(was_sim_streaming);
             let msg = format!("热切换模板「{template_name}」失败: {err}");
             self.frame_inspector_state.draft_error = Some(msg.clone());
             self.status_state.notice = Some(StatusNotice::error(msg));
@@ -1208,7 +1230,7 @@ impl BaudCraftApp {
         self.simulator_state
             .sync_with_template(&self.active_template);
         self.clear_waveform();
-        let stream_restart_res = self.restart_simulator_stream_if_streaming();
+        let stream_restart_res = self.restart_simulator_stream_after_swap(was_sim_streaming);
         let base_notice = if self.session.is_some() {
             format!("已应用自定义协议模板「{template_name}」并热切换解码器")
         } else {
@@ -1335,6 +1357,7 @@ impl BaudCraftApp {
     fn shutdown_active_session(&mut self) {
         if let Some(sim) = self.sim_handle.take() {
             sim.shutdown();
+            self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         }
         self.sim_live_stream_config = None;
         if let Some(session) = self.session.take() {
@@ -1891,33 +1914,45 @@ impl BaudCraftApp {
         let should_clear_waveform = kind != ProtocolKind::Raw
             && self.last_waveform_protocol.is_some_and(|prev| prev != kind);
 
-        if let Some(ref session) = self.session {
+        if self.session.is_some() {
             match self.build_codec_for(kind) {
-                Ok(codec) => match session.set_codec(kind, codec) {
-                    Ok(()) => {
-                        self.protocol_kind = kind;
-                        if should_clear_waveform {
-                            self.clear_waveform();
+                Ok(codec) => {
+                    let was_sim_streaming = self.pause_simulator_stream_for_swap();
+                    let set_res = self
+                        .session
+                        .as_ref()
+                        .expect("session presence verified above")
+                        .set_codec(kind, codec);
+                    match set_res {
+                        Ok(()) => {
+                            self.protocol_kind = kind;
+                            if should_clear_waveform {
+                                self.clear_waveform();
+                            }
+                            let stream_restart_res =
+                                self.restart_simulator_stream_after_swap(was_sim_streaming);
+                            let proto_label = protocol_kind_label(kind);
+                            self.status_state.notice = match stream_restart_res {
+                                Ok(()) => Some(StatusNotice::info(format!(
+                                    "解码协议已热切换为 {proto_label}"
+                                ))),
+                                Err(stream_err) => Some(StatusNotice::warning(format!(
+                                    "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
+                                ))),
+                            };
                         }
-                        let stream_restart_res = self.restart_simulator_stream_if_streaming();
-                        let proto_label = protocol_kind_label(kind);
-                        self.status_state.notice = match stream_restart_res {
-                            Ok(()) => Some(StatusNotice::info(format!(
-                                "解码协议已热切换为 {proto_label}"
-                            ))),
-                            Err(stream_err) => Some(StatusNotice::warning(format!(
-                                "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
-                            ))),
-                        };
+                        Err(err) => {
+                            if let Some(ref session) = self.session {
+                                self.protocol_kind = session.active_protocol();
+                            }
+                            let _ = self.restart_simulator_stream_after_swap(was_sim_streaming);
+                            self.status_state.notice = Some(StatusNotice::error(format!(
+                                "切换解码协议至 {} 失败: {err}",
+                                protocol_kind_label(kind)
+                            )));
+                        }
                     }
-                    Err(err) => {
-                        self.protocol_kind = session.active_protocol();
-                        self.status_state.notice = Some(StatusNotice::error(format!(
-                            "切换解码协议至 {} 失败: {err}",
-                            protocol_kind_label(kind)
-                        )));
-                    }
-                },
+                }
                 Err(err) => {
                     self.status_state.notice = Some(StatusNotice::error(format!(
                         "构建 {} 解码器失败: {err}",
@@ -2846,8 +2881,9 @@ mod tests {
             let records = match Self::build_generic_example_records() {
                 Ok(records) => records,
                 Err(err) => {
-                    self.status_state.notice =
-                        Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "启动离线录制测试流失败: {err}"
+                    )));
                     return;
                 }
             };
@@ -2859,8 +2895,9 @@ mod tests {
             let parts = match open_replay_from_records(records, &cfg) {
                 Ok(parts) => parts,
                 Err(err) => {
-                    self.status_state.notice =
-                        Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "启动离线录制测试流失败: {err}"
+                    )));
                     return;
                 }
             };
@@ -4845,7 +4882,7 @@ mod tests {
         );
         assert!(app.status_state.notice.as_ref().is_some_and(|n| n.severity
             == crate::ui::status_bar::NoticeSeverity::Error
-            && n.message.contains("启动通用示例演示失败")));
+            && n.message.contains("启动离线录制测试流失败")));
     }
 
     #[test]
@@ -5420,6 +5457,185 @@ mod tests {
         );
 
         app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_simulator_restart_and_replay_switch_resets_waveform_epoch_and_seq_without_phantom_gap()
+    {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+        let tpl = ProtocolTemplate::generic_binary_example();
+
+        let encode_frame = |seq: u64, ts_ms: u64, ch1: f64, ch2: f64| -> Vec<u8> {
+            encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), ch2),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some(ts_ms),
+                    fault: FaultInjection::None,
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("encode generic binary frame")
+            .wire_bytes
+        };
+
+        // --- Phase 1: Prior Simulator session advancing waveform epoch to 15.0s and seq to 38 ---
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        let sim1 = app.sim_handle.clone().expect("initial simulator handle");
+        sim1.inject_bytes(&encode_frame(37, 0, 20.0, 50.0))
+            .expect("inject prior anchor frame");
+        sim1.inject_bytes(&encode_frame(38, 15_000, 21.0, 51.0))
+            .expect("inject prior 15s frame");
+
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() < 2 && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 2);
+        let prior_bounds = app
+            .waveform_store
+            .time_bounds()
+            .expect("prior waveform time bounds");
+        assert!((prior_bounds.0 - 0.0).abs() < 1e-6);
+        assert!((prior_bounds.1 - 15.0).abs() < 1e-6);
+        app.selected_frame_id = app.frame_history.iter().last().map(|f| f.frame_id);
+        assert!(app.selected_frame_id.is_some());
+
+        // Stop and restart simulator; reset sequence to 0 and inject 2 fresh frames (t=0.0s, t=0.1s)
+        app.stop_simulator_session();
+        app.simulator_state.next_sequence = 0;
+        app.start_simulator_session(&ctx);
+        assert!(app.waveform_store.is_empty());
+        assert!(app.frame_history.is_empty());
+        assert!(app.selected_frame_id.is_none());
+        assert!(app.waveform_origin_ns.is_none());
+
+        let sim2 = app.sim_handle.clone().expect("restarted simulator handle");
+        sim2.inject_bytes(&encode_frame(0, 0, 25.0, 60.0))
+            .expect("inject fresh frame 0");
+        sim2.inject_bytes(&encode_frame(1, 100, 26.0, 61.0))
+            .expect("inject fresh frame 1");
+
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() < 2 && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 2);
+        assert_eq!(app.frame_history.len(), 2);
+        assert!(
+            app.waveform_store.gaps().is_empty(),
+            "restarted simulator must not record phantom sequence gap: {:?}",
+            app.waveform_store.gaps()
+        );
+        assert_eq!(app.waveform_store.total_missing_frames(), 0);
+        let (t0, t1) = app
+            .waveform_store
+            .time_bounds()
+            .expect("fresh simulator time bounds");
+        assert!(
+            (t0 - 0.0).abs() < 1e-6 && (t1 - 0.1).abs() < 1e-6,
+            "fresh frames must plot at t≈0.0 and t≈0.1 (not clamped at 15.0), got ({t0}, {t1})"
+        );
+
+        // --- Phase 2: Replay session advancing epoch/seq -> switch to Simulator ---
+        let replay_records = vec![
+            ReplayRecord {
+                offset_ns: 0,
+                data: encode_frame(37, 0, 22.0, 52.0),
+            },
+            ReplayRecord {
+                offset_ns: 1_000_000,
+                data: encode_frame(38, 15_000, 23.0, 53.0),
+            },
+        ];
+        let replay_parts = open_replay_from_records(
+            replay_records,
+            &ReplayConfig {
+                speed: 100.0,
+                loop_enabled: false,
+                ..ReplayConfig::default()
+            },
+        )
+        .expect("open replay records");
+        app.app_mode = AppTransportMode::Replay;
+        app.protocol_kind = ProtocolKind::CustomTemplate;
+        app.activate_replay_session(&ctx, "epoch-switch-test".to_string(), replay_parts, true);
+
+        let d3 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() < 2 && Instant::now() < d3 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 2);
+        let replay_bounds = app
+            .waveform_store
+            .time_bounds()
+            .expect("replay waveform time bounds");
+        assert!((replay_bounds.1 - 15.0).abs() < 1e-6);
+        app.selected_frame_id = app.frame_history.iter().last().map(|f| f.frame_id);
+
+        // Switch from Replay -> Simulator and inject fresh frames (seq 0 ts 0, seq 1 ts 100)
+        app.simulator_state.next_sequence = 0;
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        assert!(app.waveform_store.is_empty());
+        assert!(app.frame_history.is_empty());
+        assert!(app.selected_frame_id.is_none());
+
+        let sim3 = app
+            .sim_handle
+            .clone()
+            .expect("post-replay simulator handle");
+        sim3.inject_bytes(&encode_frame(0, 0, 30.0, 70.0))
+            .expect("inject post-replay fresh frame 0");
+        sim3.inject_bytes(&encode_frame(1, 100, 31.0, 71.0))
+            .expect("inject post-replay fresh frame 1");
+
+        let d4 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() < 2 && Instant::now() < d4 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.waveform_store.len(), 2);
+        assert_eq!(app.frame_history.len(), 2);
+        assert!(
+            app.waveform_store.gaps().is_empty(),
+            "Replay -> Simulator switch must not record phantom sequence gap: {:?}",
+            app.waveform_store.gaps()
+        );
+        assert_eq!(app.waveform_store.total_missing_frames(), 0);
+        let (rt0, rt1) = app
+            .waveform_store
+            .time_bounds()
+            .expect("post-replay simulator time bounds");
+        assert!(
+            (rt0 - 0.0).abs() < 1e-6 && (rt1 - 0.1).abs() < 1e-6,
+            "post-replay fresh frames must plot at t≈0.0 and t≈0.1 (not clamped at 15.0), got ({rt0}, {rt1})"
+        );
+
+        // Also verify Simulator -> Serial while streaming syncs next_sequence in shutdown_active_session
+        app.simulator_state.interval_ms = 20;
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        let d5 = Instant::now() + Duration::from_secs(2);
+        while app.sim_shared_seq.load(Ordering::Acquire) < 3 && Instant::now() < d5 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.switch_transport_mode(&ctx, AppTransportMode::Serial);
+        assert_eq!(
+            app.simulator_state.next_sequence,
+            app.sim_shared_seq.load(Ordering::Acquire),
+            "shutdown_active_session must sync next_sequence from sim_shared_seq on mode switch"
+        );
     }
 
     #[test]

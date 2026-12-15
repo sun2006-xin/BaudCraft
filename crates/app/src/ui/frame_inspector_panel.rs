@@ -877,7 +877,7 @@ fn render_frame_inspector_panel_inner(
                     egui::Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
                         let empty_msg = if store.is_empty() {
-                            "暂无协议帧记录 — 切换至「自定义协议模板」或点击顶部「通用示例演示」体验故障溯源"
+                            "暂无协议帧记录 — 切换至「自定义协议模板」并点击顶部「仿真模拟」体验无硬件协议调试与故障溯源"
                         } else {
                             "当前筛选条件下无校验错帧"
                         };
