@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use baudcraft_core::{
-    FieldRole, MAX_WAVEFORM_CHANNELS, ProtocolKind, ProtocolTemplate, format_hex_upper,
-    validate_and_parse_hex,
+    FieldRole, FrameLengthMode, MAX_WAVEFORM_CHANNELS, ProtocolKind, ProtocolTemplate,
+    format_hex_upper, validate_and_parse_hex,
 };
 use baudcraft_protocols::{
     EncodedFramePreview, FaultInjection, TemplateEncodeInput, encode_firewater_line,
@@ -165,6 +165,7 @@ pub enum SimulatorAction {
     InjectCurrentFrame,
     StartStream,
     StopStream,
+    SyncLiveStreamConfig,
     TriggerOneShotFault(SimOneShotFault),
     SetTxLoopback(bool),
     InjectRawHex { bytes: Vec<u8>, split: bool },
@@ -250,9 +251,31 @@ pub fn template_fingerprint(template: &ProtocolTemplate) -> u64 {
 
     mix_bytes(template.name.as_bytes());
     mix_bytes(&template.header);
+    match template.length_mode {
+        FrameLengthMode::Fixed { total_bytes } => {
+            mix_bytes(&[0]);
+            mix_bytes(&(total_bytes as u64).to_le_bytes());
+        }
+        FrameLengthMode::LengthField {
+            offset,
+            width,
+            endian,
+            extra_bytes,
+            max_payload,
+        } => {
+            mix_bytes(&[1, width as u8, endian as u8]);
+            mix_bytes(&(offset as u64).to_le_bytes());
+            mix_bytes(&(extra_bytes as u64).to_le_bytes());
+            mix_bytes(&(max_payload as u64).to_le_bytes());
+        }
+    }
     mix_bytes(&[template.checksum as u8]);
-    if let Some(m) = template.seq_modulus {
-        mix_bytes(&m.to_le_bytes());
+    match template.seq_modulus {
+        Some(m) => {
+            mix_bytes(&[1]);
+            mix_bytes(&m.to_le_bytes());
+        }
+        None => mix_bytes(&[0]),
     }
     for field in &template.fields {
         mix_bytes(field.name.as_bytes());
@@ -260,6 +283,14 @@ pub fn template_fingerprint(template: &ProtocolTemplate) -> u64 {
         mix_bytes(&[field.data_type as u8, field.endian as u8, field.role as u8]);
         mix_bytes(&field.scale.to_bits().to_le_bytes());
         mix_bytes(&field.bias.to_bits().to_le_bytes());
+        mix_bytes(field.unit.as_bytes());
+        match field.when_byte_eq {
+            Some((offset, val)) => {
+                mix_bytes(&[1, val]);
+                mix_bytes(&(offset as u64).to_le_bytes());
+            }
+            None => mix_bytes(&[0]),
+        }
         for (val, label) in &field.value_labels {
             mix_bytes(&val.to_le_bytes());
             mix_bytes(label.as_bytes());
@@ -268,8 +299,8 @@ pub fn template_fingerprint(template: &ProtocolTemplate) -> u64 {
     h
 }
 
-/// Immutable snapshot moved into the background `SimHandle::start_chunk_stream` worker thread so
-/// continuous streaming stays lock-free with respect to UI state.
+/// Live-updatable stream configuration snapshot shared with the background
+/// `SimHandle::start_chunk_stream` worker thread via a short-lived lock per tick.
 #[derive(Debug, Clone)]
 pub struct SimStreamConfig {
     pub protocol_kind: ProtocolKind,
@@ -374,7 +405,7 @@ impl SimStreamConfig {
 /// Persistent UI state for the interactive protocol simulator panel.
 #[derive(Debug, Clone)]
 pub struct SimulatorPanelState {
-    pub template_fingerprint: u64,
+    pub template_fingerprint: Option<u64>,
     pub auto_increment_seq: bool,
     pub next_sequence: u64,
     pub auto_timestamp_ms: bool,
@@ -426,7 +457,7 @@ impl SimulatorPanelState {
         }
 
         let mut state = Self {
-            template_fingerprint: 0,
+            template_fingerprint: None,
             auto_increment_seq: true,
             next_sequence: 0,
             auto_timestamp_ms: true,
@@ -459,7 +490,7 @@ impl SimulatorPanelState {
     /// fields whose names remain unchanged and seeding informative defaults for new fields.
     pub fn sync_with_template(&mut self, template: &ProtocolTemplate) {
         let fp = template_fingerprint(template);
-        if fp == self.template_fingerprint && !self.field_configs.is_empty() {
+        if self.template_fingerprint == Some(fp) {
             return;
         }
 
@@ -527,7 +558,7 @@ impl SimulatorPanelState {
             self.field_configs.push(config);
         }
 
-        self.template_fingerprint = fp;
+        self.template_fingerprint = Some(fp);
     }
 
     /// Returns the effective device timestamp (in ms) for the current frame.
@@ -826,6 +857,42 @@ fn nowrap_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::R
     ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
 }
 
+/// Measures `text` with `font_id` and, when its natural width exceeds `max_text_width`,
+/// truncates cleanly on a UTF-8 character boundary with a trailing `"…"` ellipsis so badge pills
+/// never overflow narrow dock panes.
+fn layout_clamped_badge_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: &egui::FontId,
+    fg: Color32,
+    max_text_width: f32,
+) -> (std::sync::Arc<egui::Galley>, bool) {
+    let full = painter.layout_no_wrap(text.to_owned(), font_id.clone(), fg);
+    if !max_text_width.is_finite() || full.size().x <= max_text_width {
+        return (full, false);
+    }
+
+    let char_ends: Vec<usize> = text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    let mut lo = 0usize;
+    let mut hi = char_ends.len();
+    let mut best = painter.layout_no_wrap("…".to_string(), font_id.clone(), fg);
+
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = &text[..char_ends[mid - 1]];
+        let candidate = format!("{prefix}…");
+        let galley = painter.layout_no_wrap(candidate, font_id.clone(), fg);
+        if galley.size().x <= max_text_width {
+            best = galley;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    (best, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_badge_pill(
     ui: &mut egui::Ui,
@@ -834,11 +901,17 @@ fn render_badge_pill(
     bg: Color32,
     border: Color32,
     corner_radius: CornerRadius,
-    hover_text: impl Into<egui::WidgetText>,
+    hover_text: &str,
 ) -> egui::Response {
     let font_id = egui::TextStyle::Small.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font_id, fg);
-    let desired_size = Vec2::new(galley.size().x + 12.0, (galley.size().y + 4.0).max(20.0));
+    let max_pill_width = (ui.max_rect().width() - 2.0).max(48.0);
+    let max_text_width = (max_pill_width - 12.0).max(16.0);
+    let (galley, was_truncated) =
+        layout_clamped_badge_galley(ui.painter(), text, &font_id, fg, max_text_width);
+    let desired_size = Vec2::new(
+        (galley.size().x + 12.0).min(max_pill_width),
+        (galley.size().y + 4.0).max(20.0),
+    );
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(
@@ -854,7 +927,15 @@ fn render_badge_pill(
         );
         ui.painter().galley(text_pos, galley, fg);
     }
-    response.on_hover_text(hover_text)
+    if was_truncated {
+        if hover_text.is_empty() {
+            response.on_hover_text(text)
+        } else {
+            response.on_hover_text(format!("{text}\n{hover_text}"))
+        }
+    } else {
+        response.on_hover_text(hover_text)
+    }
 }
 
 fn section_card_frame(palette: &ThemePalette) -> egui::Frame {
@@ -899,6 +980,7 @@ fn render_simulator_panel_inner(
     state.sync_with_template(active_template);
 
     let mut actions = Vec::new();
+    let mut config_changed = false;
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
 
     egui::ScrollArea::vertical()
@@ -1027,8 +1109,9 @@ fn render_simulator_panel_inner(
                         }
                     }
 
+                    let can_inject_once = view.active && !view.streaming;
                     let inject_btn = egui::Button::new(
-                        RichText::new("发送 1 帧").color(if view.active {
+                        RichText::new("发送 1 帧").color(if can_inject_once {
                             palette.text_primary
                         } else {
                             palette.text_muted
@@ -1038,8 +1121,13 @@ fn render_simulator_panel_inner(
                     .stroke(Stroke::new(1.0, palette.border))
                     .corner_radius(control_radius);
                     let inject_resp = ui
-                        .add_enabled(view.active, inject_btn)
-                        .on_hover_text("按当前字段与故障配置立即向模拟串口 RX 注入 1 帧");
+                        .add_enabled(can_inject_once, inject_btn)
+                        .on_hover_text("按当前字段与故障配置立即向模拟串口 RX 注入 1 帧")
+                        .on_disabled_hover_text(if view.streaming {
+                            "连续仿真运行中，请使用「流中瞬时注入」或先停止连续仿真"
+                        } else {
+                            "请先启动模拟串口后再发送单帧"
+                        });
                     #[cfg(test)]
                     if let Some(p) = probe.as_deref_mut() {
                         p.record("inject_once", inject_resp.rect);
@@ -1180,8 +1268,9 @@ fn render_simulator_panel_inner(
                         if let Some(p) = probe.as_deref_mut() {
                             p.record(format!("fault_{mode:?}"), resp.rect);
                         }
-                        if resp.clicked() {
+                        if resp.clicked() && state.fault_selection != mode {
                             state.fault_selection = mode;
+                            config_changed = true;
                         }
                     }
                 });
@@ -1199,12 +1288,13 @@ fn render_simulator_panel_inner(
                                 .range(1..=1000)
                                 .prefix("+"),
                         );
+                        if r.changed() {
+                            config_changed = true;
+                        }
                         #[cfg(test)]
                         if let Some(p) = probe.as_deref_mut() {
                             p.record("skip_delta", r.rect);
                         }
-                        #[cfg(not(test))]
-                        drop(r);
                     }
                     if state.fault_selection == SimFaultSelection::TruncateTail {
                         nowrap_label(
@@ -1218,23 +1308,25 @@ fn render_simulator_panel_inner(
                                 .range(1..=64)
                                 .suffix(" B"),
                         );
+                        if r.changed() {
+                            config_changed = true;
+                        }
                         #[cfg(test)]
                         if let Some(p) = probe.as_deref_mut() {
                             p.record("truncate_bytes", r.rect);
                         }
-                        #[cfg(not(test))]
-                        drop(r);
                     }
 
                     let split_resp = ui
                         .checkbox(&mut state.split_frame_enabled, "拆包半包发送")
                         .on_hover_text("将单帧拆分为两段独立 RX 块注入，验证协议流式拼帧能力");
+                    if split_resp.changed() {
+                        config_changed = true;
+                    }
                     #[cfg(test)]
                     if let Some(p) = probe.as_deref_mut() {
                         p.record("split_toggle", split_resp.rect);
                     }
-                    #[cfg(not(test))]
-                    drop(split_resp);
 
                     if state.split_frame_enabled {
                         nowrap_label(
@@ -1246,12 +1338,13 @@ fn render_simulator_panel_inner(
                                 .range(1..=64)
                                 .suffix(" B"),
                         );
+                        if r.changed() {
+                            config_changed = true;
+                        }
                         #[cfg(test)]
                         if let Some(p) = probe.as_deref_mut() {
                             p.record("split_at", r.rect);
                         }
-                        #[cfg(not(test))]
-                        drop(r);
                     }
                 });
 
@@ -1267,43 +1360,60 @@ fn render_simulator_panel_inner(
                                 .color(palette.warning_text_fg()),
                         );
 
+                        let is_custom_template = protocol_kind == ProtocolKind::CustomTemplate;
                         let one_shots = [
                             (
                                 "+1 跳帧",
                                 SimOneShotFault::SkipSequence(state.skip_seq_delta.max(1)),
                                 "oneshot_skip",
                                 "下一帧跳过序号以触发波形断线与丢帧告警",
+                                is_custom_template,
+                                Some("跳序号仅在自定义模板协议下生效"),
                             ),
                             (
                                 "+1 坏校验",
                                 SimOneShotFault::CorruptChecksum,
                                 "oneshot_crc",
                                 "下一帧翻转尾校验字节以测试 CRC 错误拦截",
+                                true,
+                                None,
                             ),
                             (
                                 "+1 噪声帧",
                                 SimOneShotFault::PrependNoise,
                                 "oneshot_noise",
                                 "下一帧前置随机噪声字节以测试帧头重同步",
+                                true,
+                                None,
                             ),
                             (
                                 "+1 拆包",
                                 SimOneShotFault::SplitHalf,
                                 "oneshot_split",
                                 "下一帧按中点拆成两段独立分片发送",
+                                true,
+                                None,
                             ),
                         ];
 
-                        for (label, fault_kind, _key, hover) in one_shots {
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .small()
-                                    .color(palette.warning_text_fg()),
-                            )
-                            .fill(palette.warning_surface_bg())
-                            .stroke(Stroke::new(1.0, palette.tx_amber))
-                            .corner_radius(control_radius);
-                            let resp = ui.add(btn).on_hover_text(hover);
+                        for (label, fault_kind, _key, hover, enabled, disabled_hover) in one_shots {
+                            let (fg, bg, border) = if enabled {
+                                (
+                                    palette.warning_text_fg(),
+                                    palette.warning_surface_bg(),
+                                    palette.tx_amber,
+                                )
+                            } else {
+                                (palette.text_muted, palette.bg_panel, palette.border)
+                            };
+                            let btn = egui::Button::new(RichText::new(label).small().color(fg))
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(control_radius);
+                            let mut resp = ui.add_enabled(enabled, btn).on_hover_text(hover);
+                            if let Some(reason) = disabled_hover {
+                                resp = resp.on_disabled_hover_text(reason);
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record(_key, resp.rect);
@@ -1515,12 +1625,13 @@ fn render_simulator_panel_inner(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             let seq_chk = ui.checkbox(&mut state.auto_increment_seq, "自动递增序号");
+                            if seq_chk.changed() {
+                                config_changed = true;
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record("seq_auto", seq_chk.rect);
                             }
-                            #[cfg(not(test))]
-                            drop(seq_chk);
 
                             nowrap_label(
                                 ui,
@@ -1530,20 +1641,22 @@ fn render_simulator_panel_inner(
                                 !view.streaming,
                                 egui::DragValue::new(&mut state.next_sequence).speed(1.0),
                             );
+                            if seq_drag.changed() {
+                                config_changed = true;
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record("seq_value", seq_drag.rect);
                             }
-                            #[cfg(not(test))]
-                            drop(seq_drag);
 
                             let ts_chk = ui.checkbox(&mut state.auto_timestamp_ms, "自动设备时间");
+                            if ts_chk.changed() {
+                                config_changed = true;
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record("ts_auto", ts_chk.rect);
                             }
-                            #[cfg(not(test))]
-                            drop(ts_chk);
 
                             if !state.auto_timestamp_ms {
                                 let ts_drag = ui.add(
@@ -1551,12 +1664,13 @@ fn render_simulator_panel_inner(
                                         .speed(10.0)
                                         .suffix(" ms"),
                                 );
+                                if ts_drag.changed() {
+                                    config_changed = true;
+                                }
                                 #[cfg(test)]
                                 if let Some(p) = probe.as_deref_mut() {
                                     p.record("ts_manual", ts_drag.rect);
                                 }
-                                #[cfg(not(test))]
-                                drop(ts_drag);
                             }
                         });
 
@@ -1571,7 +1685,7 @@ fn render_simulator_panel_inner(
                                 template_field.map_or(&[][..], |f| f.value_labels.as_slice());
                             let unit = template_field.map_or("", |f| f.unit.as_str());
 
-                            render_field_config_row(
+                            if render_field_config_row(
                                 ui,
                                 idx,
                                 cfg,
@@ -1581,7 +1695,9 @@ fn render_simulator_panel_inner(
                                 palette,
                                 #[cfg(test)]
                                 &mut probe,
-                            );
+                            ) {
+                                config_changed = true;
+                            }
                         }
 
                         ui.add_space(4.0);
@@ -1604,12 +1720,13 @@ fn render_simulator_panel_inner(
                                         .hint_text("可选 offset=HH，如 2=01, 5=FF"),
                                 )
                                 .on_hover_text("在非帧头、非长度、非校验区域按偏移覆盖原始字节");
+                            if resp.changed() {
+                                config_changed = true;
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record("raw_overrides", resp.rect);
                             }
-                            #[cfg(not(test))]
-                            drop(resp);
                         });
                         if let Some(err) = overrides_err {
                             ui.add(
@@ -1642,12 +1759,13 @@ fn render_simulator_panel_inner(
                                 egui::DragValue::new(&mut state.stream_channel_count)
                                     .range(1..=MAX_WAVEFORM_CHANNELS),
                             );
+                            if ch_resp.changed() {
+                                config_changed = true;
+                            }
                             #[cfg(test)]
                             if let Some(p) = probe.as_deref_mut() {
                                 p.record("stream_ch_count", ch_resp.rect);
                             }
-                            #[cfg(not(test))]
-                            drop(ch_resp);
 
                             if protocol_kind == ProtocolKind::FireWater {
                                 nowrap_label(
@@ -1660,12 +1778,13 @@ fn render_simulator_panel_inner(
                                         .desired_width(88.0)
                                         .hint_text("可选, 如 d"),
                                 );
+                                if pfx_resp.changed() {
+                                    config_changed = true;
+                                }
                                 #[cfg(test)]
                                 if let Some(p) = probe.as_deref_mut() {
                                     p.record("fw_prefix", pfx_resp.rect);
                                 }
-                                #[cfg(not(test))]
-                                drop(pfx_resp);
                             }
                         });
 
@@ -1675,7 +1794,7 @@ fn render_simulator_panel_inner(
                             .clamp(1, MAX_WAVEFORM_CHANNELS)
                             .min(state.generic_channels.len());
                         for (idx, cfg) in state.generic_channels[..count].iter_mut().enumerate() {
-                            render_field_config_row(
+                            if render_field_config_row(
                                 ui,
                                 idx,
                                 cfg,
@@ -1685,7 +1804,9 @@ fn render_simulator_panel_inner(
                                 palette,
                                 #[cfg(test)]
                                 &mut probe,
-                            );
+                            ) {
+                                config_changed = true;
+                            }
                         }
                     }
                     ProtocolKind::Raw => {
@@ -1755,12 +1876,13 @@ fn render_simulator_panel_inner(
                         .code_editor()
                         .hint_text("粘贴十六进制字节，如: AA 55 01 01 08 00 00 03 E8 09 C4 19 64"),
                 );
+                if hex_edit_resp.changed() && protocol_kind == ProtocolKind::Raw {
+                    config_changed = true;
+                }
                 #[cfg(test)]
                 if let Some(p) = probe.as_deref_mut() {
                     p.record("raw_hex_input", hex_edit_resp.rect);
                 }
-                #[cfg(not(test))]
-                drop(hex_edit_resp);
 
                 let parsed_raw = if state.raw_hex_input.trim().is_empty() {
                     state.raw_hex_error = None;
@@ -1845,6 +1967,10 @@ fn render_simulator_panel_inner(
             });
         });
 
+    if view.streaming && config_changed {
+        actions.push(SimulatorAction::SyncLiveStreamConfig);
+    }
+
     actions
 }
 
@@ -1858,7 +1984,8 @@ fn render_field_config_row(
     salt_prefix: &str,
     palette: &ThemePalette,
     #[cfg(test)] probe: &mut Option<&mut SimulatorLayoutProbe>,
-) {
+) -> bool {
+    let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
 
@@ -1905,6 +2032,7 @@ fn render_field_config_row(
                         {
                             cfg.base = val_f64;
                             cfg.mode = SimSignalMode::Fixed;
+                            changed = true;
                         }
                     }
                 })
@@ -1922,7 +2050,12 @@ fn render_field_config_row(
             .width(68.0)
             .show_ui(ui, |ui| {
                 for mode in SimSignalMode::ALL {
-                    ui.selectable_value(&mut cfg.mode, mode, mode.label());
+                    if ui
+                        .selectable_value(&mut cfg.mode, mode, mode.label())
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 }
             })
             .response;
@@ -1936,12 +2069,13 @@ fn render_field_config_row(
         let base_resp = ui
             .add(egui::DragValue::new(&mut cfg.base).speed(0.5).prefix("值:"))
             .on_hover_text("基准值 / 固定值");
+        if base_resp.changed() {
+            changed = true;
+        }
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record(format!("{salt_prefix}_{idx}_base"), base_resp.rect);
         }
-        #[cfg(not(test))]
-        drop(base_resp);
 
         if cfg.mode != SimSignalMode::Fixed {
             let amp_resp = ui
@@ -1951,12 +2085,13 @@ fn render_field_config_row(
                         .prefix("幅:"),
                 )
                 .on_hover_text("波形幅值 / 阶跃增量");
+            if amp_resp.changed() {
+                changed = true;
+            }
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record(format!("{salt_prefix}_{idx}_amp"), amp_resp.rect);
             }
-            #[cfg(not(test))]
-            drop(amp_resp);
 
             let period_resp = ui
                 .add(
@@ -1966,14 +2101,16 @@ fn render_field_config_row(
                         .suffix("帧"),
                 )
                 .on_hover_text("波形周期（帧数）");
+            if period_resp.changed() {
+                changed = true;
+            }
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.record(format!("{salt_prefix}_{idx}_period"), period_resp.rect);
             }
-            #[cfg(not(test))]
-            drop(period_resp);
         }
     });
+    changed
 }
 
 #[cfg(test)]
@@ -2273,6 +2410,126 @@ mod tests {
                                     "{mode:?} {size_label} {proto:?} streaming={streaming}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_template_fingerprint_zero_field_cache_and_attribute_sensitivity() {
+        let mut zero_tpl = ProtocolTemplate::generic_binary_example();
+        zero_tpl.fields.clear();
+        let mut state = SimulatorPanelState::from_template(&zero_tpl);
+        let fp_zero = template_fingerprint(&zero_tpl);
+        assert_eq!(state.template_fingerprint, Some(fp_zero));
+        assert!(state.field_configs.is_empty());
+
+        // Subsequent sync on the same 0-field template must hit cache (fingerprint unchanged)
+        state.sync_with_template(&zero_tpl);
+        assert_eq!(state.template_fingerprint, Some(fp_zero));
+
+        // Changing length_mode, field.unit, or field.when_byte_eq must alter the fingerprint
+        let base = ProtocolTemplate::generic_binary_example();
+        let fp_base = template_fingerprint(&base);
+
+        let mut diff_len = base.clone();
+        diff_len.length_mode = FrameLengthMode::Fixed { total_bytes: 16 };
+        assert_ne!(template_fingerprint(&diff_len), fp_base);
+
+        let mut diff_unit = base.clone();
+        diff_unit.fields[0].unit = "mV".to_string();
+        assert_ne!(template_fingerprint(&diff_unit), fp_base);
+
+        let mut diff_cond = base.clone();
+        diff_cond.fields[0].when_byte_eq = Some((2, 0x01));
+        assert_ne!(template_fingerprint(&diff_cond), fp_base);
+    }
+
+    #[test]
+    fn test_simulator_panel_headless_layout_corrupt_checksum_and_zero_field_long_name() {
+        let mut zero_field_long_tpl = ProtocolTemplate::generic_binary_example();
+        zero_field_long_tpl.name =
+            "超长导入协议模板名称_CustomIndustrialTelemetryFrame_Protocol_V2_60Chars".to_string();
+        assert!(zero_field_long_tpl.name.chars().count() >= 55);
+        zero_field_long_tpl.fields.clear();
+
+        let standard_tpl = ProtocolTemplate::generic_binary_example();
+        let scenarios = [
+            ("corrupt_checksum_standard", &standard_tpl),
+            (
+                "corrupt_checksum_zero_field_long_name",
+                &zero_field_long_tpl,
+            ),
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (scenario_label, tpl) in scenarios {
+                for streaming in [false, true] {
+                    let ctx = egui::Context::default();
+                    theme::install_fonts_and_theme(&ctx, mode);
+                    let palette = ThemePalette::for_mode(mode);
+                    let mut state = SimulatorPanelState::from_template(tpl);
+                    state.fault_selection = SimFaultSelection::CorruptChecksum;
+                    state.split_frame_enabled = streaming;
+                    let view = SimulatorPanelView {
+                        active: true,
+                        streaming,
+                        injected_frames: 128,
+                        dropped_frames: 2,
+                    };
+                    let screen_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(380.0, 420.0));
+                    let mut probe = SimulatorLayoutProbe::default();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default()
+                                .frame(
+                                    egui::Frame::central_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .inner_margin(egui::Margin::same(8)),
+                                )
+                                .show(ui, |ui| {
+                                    let actions = render_simulator_panel_inner(
+                                        ui,
+                                        &mut state,
+                                        view,
+                                        ProtocolKind::CustomTemplate,
+                                        tpl,
+                                        &palette,
+                                        Some(&mut probe),
+                                    );
+                                    assert!(actions.is_empty());
+                                });
+                        },
+                    );
+                    out.textures_delta.clear();
+
+                    assert!(
+                        probe.controls.len() >= 10,
+                        "{mode:?} {scenario_label}: expected recorded controls, got {}",
+                        probe.controls.len()
+                    );
+                    for (name, rect) in &probe.controls {
+                        assert!(
+                            rect.left() >= screen_rect.left() - 0.5
+                                && rect.right() <= screen_rect.right() + 0.5,
+                            "{mode:?} {scenario_label} streaming={streaming}: control '{name}' clipped horizontally! rect={rect:?}, screen={screen_rect:?}"
+                        );
+                    }
+                    for i in 0..probe.controls.len() {
+                        for j in (i + 1)..probe.controls.len() {
+                            let (na, ra) = &probe.controls[i];
+                            let (nb, rb) = &probe.controls[j];
+                            assert!(
+                                !ra.intersects(*rb),
+                                "{mode:?} {scenario_label} streaming={streaming}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                            );
                         }
                     }
                 }

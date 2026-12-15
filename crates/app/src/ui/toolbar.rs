@@ -762,7 +762,8 @@ fn render_simulator_quick_actions(
     actions: &mut Vec<ToolbarAction>,
     #[cfg(test)] probe: &mut Option<&mut ToolbarLayoutProbe>,
 ) {
-    let inject_btn = egui::Button::new(RichText::new("发送 1 帧").color(if sim_view.active {
+    let can_inject_once = sim_view.active && !sim_view.streaming;
+    let inject_btn = egui::Button::new(RichText::new("发送 1 帧").color(if can_inject_once {
         palette.text_primary
     } else {
         palette.text_muted
@@ -771,8 +772,13 @@ fn render_simulator_quick_actions(
     .stroke(Stroke::new(1.0, palette.border))
     .corner_radius(control_radius);
     let inject_resp = ui
-        .add_enabled(sim_view.active, inject_btn)
-        .on_hover_text("按「模拟串口」面板当前配置立即注入 1 帧");
+        .add_enabled(can_inject_once, inject_btn)
+        .on_hover_text("按「模拟串口」面板当前配置立即注入 1 帧")
+        .on_disabled_hover_text(if sim_view.streaming {
+            "连续仿真运行中，请使用「流中瞬时注入」或先停止连续仿真"
+        } else {
+            "请先启动模拟串口后再发送单帧"
+        });
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.record("sim_inject_once", inject_resp.rect);

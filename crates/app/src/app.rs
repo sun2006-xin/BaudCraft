@@ -36,8 +36,8 @@ use crate::ui::send_panel::{
     MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
 };
 use crate::ui::simulator_panel::{
-    SimOneShotFault, SimulatorAction, SimulatorPanelState, SimulatorPanelView, advance_sequence,
-    render_simulator_panel,
+    SimOneShotFault, SimStreamConfig, SimulatorAction, SimulatorPanelState, SimulatorPanelView,
+    advance_sequence, render_simulator_panel,
 };
 use crate::ui::status_bar::{
     DiskLogFormat, StatusBarAction, StatusBarState, StatusNotice, StatusSnapshot, render_status_bar,
@@ -188,6 +188,7 @@ pub struct BaudCraftApp {
     sim_handle: Option<SimHandle>,
     sim_shared_seq: Arc<AtomicU64>,
     sim_pending_one_shot: Arc<Mutex<Option<SimOneShotFault>>>,
+    sim_live_stream_config: Option<Arc<Mutex<SimStreamConfig>>>,
     pending_open: Option<PendingOpen>,
     pending_replay_open: Option<PendingReplayOpen>,
     next_open_attempt_id: u64,
@@ -257,6 +258,7 @@ impl BaudCraftApp {
             sim_handle: None,
             sim_shared_seq: Arc::new(AtomicU64::new(0)),
             sim_pending_one_shot: Arc::new(Mutex::new(None)),
+            sim_live_stream_config: None,
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -638,6 +640,7 @@ impl BaudCraftApp {
 
     fn stop_simulator_session(&mut self) {
         self.shutdown_active_session();
+        self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         self.transport_state = TransportState::Disconnected;
         self.simulator_state.last_error = None;
         self.status_state.notice = Some(StatusNotice::info("已停止模拟串口会话"));
@@ -656,12 +659,14 @@ impl BaudCraftApp {
             self.status_state.notice = Some(StatusNotice::warning(msg));
             return;
         }
+        if sim.is_streaming() {
+            self.status_state.notice = Some(StatusNotice::warning(
+                "连续仿真运行中，请使用流中瞬时注入按钮或先停止仿真后再单步发送",
+            ));
+            return;
+        }
 
-        let seq = if sim.is_streaming() {
-            self.sim_shared_seq.load(Ordering::Acquire)
-        } else {
-            self.simulator_state.next_sequence
-        };
+        let seq = self.simulator_state.next_sequence;
         let ts_ms = self.simulator_state.effective_timestamp_ms();
         let preview = match self.simulator_state.build_preview(
             self.protocol_kind,
@@ -752,6 +757,8 @@ impl BaudCraftApp {
         };
 
         let interval_ms = snapshot.interval_ms;
+        let shared_cfg = Arc::new(Mutex::new(snapshot));
+        let worker_cfg = Arc::clone(&shared_cfg);
         self.sim_shared_seq
             .store(self.simulator_state.next_sequence, Ordering::Release);
         {
@@ -769,12 +776,17 @@ impl BaudCraftApp {
         match sim.start_chunk_stream(
             Duration::from_millis(interval_ms),
             Box::new(move |tick| {
+                let cfg = worker_cfg
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 #[allow(clippy::cast_possible_truncation)]
                 let elapsed_ms = sim_start.elapsed().as_millis() as u64;
-                snapshot.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms)
+                cfg.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms)
             }),
         ) {
             Ok(()) => {
+                self.sim_live_stream_config = Some(shared_cfg);
                 self.simulator_state.last_error = None;
                 self.status_state.notice = Some(StatusNotice::info(format!(
                     "已启动连续仿真（周期 {interval_ms} ms，协议：{}）",
@@ -783,6 +795,7 @@ impl BaudCraftApp {
                 self.request_repaint_all_viewports(ctx);
             }
             Err(err) => {
+                self.sim_live_stream_config = None;
                 let msg = format!("启动连续仿真失败: {err}");
                 self.simulator_state.last_error = Some(msg.clone());
                 self.status_state.notice = Some(StatusNotice::error(msg));
@@ -794,16 +807,17 @@ impl BaudCraftApp {
         if let Some(ref sim) = self.sim_handle {
             sim.stop_stream();
         }
+        self.sim_live_stream_config = None;
         self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         self.status_state.notice = Some(StatusNotice::info("已停止连续仿真"));
     }
 
-    fn restart_simulator_stream_if_streaming(&mut self) {
+    fn restart_simulator_stream_if_streaming(&mut self) -> Result<(), String> {
         let Some(ref sim) = self.sim_handle else {
-            return;
+            return Ok(());
         };
         if !sim.is_streaming() || sim.is_closed() {
-            return;
+            return Ok(());
         }
 
         self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
@@ -813,32 +827,42 @@ impl BaudCraftApp {
         {
             Ok(snapshot) => {
                 let interval_ms = snapshot.interval_ms;
+                let shared_cfg = Arc::new(Mutex::new(snapshot));
+                let worker_cfg = Arc::clone(&shared_cfg);
                 let shared_seq = Arc::clone(&self.sim_shared_seq);
                 let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
                 let sim_start = self.simulator_state.sim_start_instant;
-                if let Err(err) = sim.start_chunk_stream(
+                match sim.start_chunk_stream(
                     Duration::from_millis(interval_ms),
                     Box::new(move |tick| {
+                        let cfg = worker_cfg
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
                         #[allow(clippy::cast_possible_truncation)]
                         let elapsed_ms = sim_start.elapsed().as_millis() as u64;
-                        snapshot.generate_tick_chunks(
-                            tick,
-                            &shared_seq,
-                            &pending_one_shot,
-                            elapsed_ms,
-                        )
+                        cfg.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms)
                     }),
                 ) {
-                    sim.stop_stream();
-                    let msg = format!("按新协议热重启连续仿真失败（已暂停流）: {err}");
-                    self.simulator_state.last_error = Some(msg.clone());
-                    self.status_state.notice = Some(StatusNotice::error(msg));
+                    Ok(()) => {
+                        self.sim_live_stream_config = Some(shared_cfg);
+                        self.simulator_state.last_error = None;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        sim.stop_stream();
+                        self.sim_live_stream_config = None;
+                        let msg = format!("按新协议热重启连续仿真失败: {err}");
+                        self.simulator_state.last_error = Some(msg.clone());
+                        Err(msg)
+                    }
                 }
             }
             Err(err) => {
                 sim.stop_stream();
-                self.status_state.notice =
-                    Some(StatusNotice::warning(format!("已暂停连续仿真：{err}")));
+                self.sim_live_stream_config = None;
+                self.simulator_state.last_error = Some(err.clone());
+                Err(err)
             }
         }
     }
@@ -860,6 +884,25 @@ impl BaudCraftApp {
                 }
                 SimulatorAction::StopStream => {
                     self.stop_simulator_stream();
+                }
+                SimulatorAction::SyncLiveStreamConfig => {
+                    if let Some(shared_cfg) = self.sim_live_stream_config.as_ref() {
+                        match self
+                            .simulator_state
+                            .create_stream_snapshot(self.protocol_kind, &self.active_template)
+                        {
+                            Ok(new_cfg) => {
+                                let mut guard =
+                                    shared_cfg.lock().unwrap_or_else(PoisonError::into_inner);
+                                *guard = new_cfg;
+                                self.simulator_state.last_error = None;
+                            }
+                            Err(err) => {
+                                self.simulator_state.last_error =
+                                    Some(format!("实时参数暂未生效（保持上次有效配置）：{err}"));
+                            }
+                        }
+                    }
                 }
                 SimulatorAction::TriggerOneShotFault(fault) => {
                     {
@@ -1165,13 +1208,18 @@ impl BaudCraftApp {
         self.simulator_state
             .sync_with_template(&self.active_template);
         self.clear_waveform();
-        self.restart_simulator_stream_if_streaming();
-        let notice = if self.session.is_some() {
+        let stream_restart_res = self.restart_simulator_stream_if_streaming();
+        let base_notice = if self.session.is_some() {
             format!("已应用自定义协议模板「{template_name}」并热切换解码器")
         } else {
             format!("已应用自定义协议模板「{template_name}」（打开串口或模拟串口后自动生效）")
         };
-        self.status_state.notice = Some(StatusNotice::info(notice));
+        self.status_state.notice = match stream_restart_res {
+            Ok(()) => Some(StatusNotice::info(base_notice)),
+            Err(stream_err) => Some(StatusNotice::warning(format!(
+                "{base_notice}，但已暂停连续仿真：{stream_err}"
+            ))),
+        };
     }
 
     fn import_template_json(&mut self, path: PathBuf) {
@@ -1288,6 +1336,7 @@ impl BaudCraftApp {
         if let Some(sim) = self.sim_handle.take() {
             sim.shutdown();
         }
+        self.sim_live_stream_config = None;
         if let Some(session) = self.session.take() {
             session.shutdown_and_flush();
         }
@@ -1437,6 +1486,7 @@ impl BaudCraftApp {
             if let Some(sim) = self.sim_handle.take() {
                 sim.shutdown();
             }
+            self.sim_live_stream_config = None;
             // Take and shut down the old session FIRST so Reader/Writer threads are cancelled and
             // joined and the disk logger BufWriter is flushed before draining finite residual RX.
             // This eliminates any livelock when Writer fails while Reader is still streaming.
@@ -1849,11 +1899,16 @@ impl BaudCraftApp {
                         if should_clear_waveform {
                             self.clear_waveform();
                         }
-                        self.restart_simulator_stream_if_streaming();
-                        self.status_state.notice = Some(StatusNotice::info(format!(
-                            "解码协议已热切换为 {}",
-                            protocol_kind_label(kind)
-                        )));
+                        let stream_restart_res = self.restart_simulator_stream_if_streaming();
+                        let proto_label = protocol_kind_label(kind);
+                        self.status_state.notice = match stream_restart_res {
+                            Ok(()) => Some(StatusNotice::info(format!(
+                                "解码协议已热切换为 {proto_label}"
+                            ))),
+                            Err(stream_err) => Some(StatusNotice::warning(format!(
+                                "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
+                            ))),
+                        };
                     }
                     Err(err) => {
                         self.protocol_kind = session.active_protocol();
@@ -2848,6 +2903,7 @@ mod tests {
             sim_handle: None,
             sim_shared_seq: Arc::new(AtomicU64::new(0)),
             sim_pending_one_shot: Arc::new(Mutex::new(None)),
+            sim_live_stream_config: None,
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -5104,6 +5160,266 @@ mod tests {
         );
         assert!(app.sim_handle.is_none());
         assert!(sim2.is_closed());
+    }
+
+    #[test]
+    fn test_simulator_manual_inject_blocked_while_streaming_prevents_seq_race() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.next_sequence = 0;
+        app.simulator_state.auto_increment_seq = true;
+        app.simulator_state.interval_ms = 20;
+        app.simulator_state.fault_selection = SimFaultSelection::None;
+
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        assert!(app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+
+        // Wait for initial streamed frames
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 3 && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.frame_history.len() >= 3);
+
+        // Attempting single-frame inject while streaming must be blocked cleanly with Warning notice
+        for _ in 0..5 {
+            app.inject_current_simulator_frame(&ctx);
+            let notice = app
+                .status_state
+                .notice
+                .as_ref()
+                .expect("manual inject while streaming must emit warning notice");
+            assert_eq!(
+                notice.severity,
+                crate::ui::status_bar::NoticeSeverity::Warning
+            );
+            assert!(notice.message.contains("连续仿真运行中"));
+        }
+        assert_eq!(
+            app.simulator_state.manual_injected_frames, 0,
+            "blocked manual inject must not increment manual_injected_frames"
+        );
+
+        // Let stream continue for a few more frames
+        let target_len = app.frame_history.len() + 4;
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < target_len && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.frame_history.len() >= target_len);
+
+        // Verify strictly monotonic sequence numbers without duplicates, gaps, or rewinds
+        let seqs: Vec<u64> = app.frame_history.iter().filter_map(|f| f.seq).collect();
+        assert!(seqs.len() >= target_len);
+        for pair in seqs.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "streamed sequence must remain strictly contiguous (+1) without race: {seqs:?}"
+            );
+        }
+        assert_eq!(app.waveform_store.total_missing_frames(), 0);
+
+        // Directly stopping the simulator session while streaming must sync next_sequence & clear live config
+        app.stop_simulator_session();
+        assert!(app.sim_live_stream_config.is_none());
+        assert_eq!(
+            app.simulator_state.next_sequence,
+            app.sim_shared_seq.load(Ordering::Acquire),
+            "stop_simulator_session must sync next_sequence from sim_shared_seq"
+        );
+        assert!(app.simulator_state.next_sequence >= target_len as u64);
+    }
+
+    #[test]
+    fn test_simulator_hot_restart_error_preserves_warning_notice_and_last_error() {
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.interval_ms = 20;
+        app.simulator_state.raw_hex_input.clear();
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        assert!(app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+        assert!(app.sim_live_stream_config.is_some());
+
+        // Switching to Raw with empty raw_hex_input fails hot-restart -> must pause stream,
+        // preserve Warning notice (never overwrite with Info), and populate last_error.
+        app.apply_protocol_selection(ProtocolKind::Raw);
+
+        assert_eq!(app.protocol_kind, ProtocolKind::Raw);
+        assert!(!app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+        assert!(app.sim_live_stream_config.is_none());
+        assert!(
+            app.simulator_state.last_error.is_some(),
+            "hot-restart failure must populate simulator_state.last_error"
+        );
+        let notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("hot-restart failure must emit status notice");
+        assert_eq!(
+            notice.severity,
+            crate::ui::status_bar::NoticeSeverity::Warning,
+            "hot-restart failure must preserve Warning severity instead of overwriting with Info: {notice:?}"
+        );
+        assert!(notice.message.contains("已暂停连续仿真"));
+
+        // Also verify apply_custom_template preserves Warning + last_error if hot-restart fails
+        app.apply_protocol_selection(ProtocolKind::CustomTemplate);
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        assert!(app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+
+        app.simulator_state.raw_overrides_input = "bad_override_syntax".to_string();
+        let mut updated_tpl = ProtocolTemplate::generic_binary_example();
+        updated_tpl.name = "热更新测试模板".to_string();
+        app.apply_custom_template(updated_tpl);
+
+        assert!(!app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+        assert!(app.sim_live_stream_config.is_none());
+        assert!(app.simulator_state.last_error.is_some());
+        let tpl_notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("template hot-restart failure must emit status notice");
+        assert_eq!(
+            tpl_notice.severity,
+            crate::ui::status_bar::NoticeSeverity::Warning
+        );
+        assert!(tpl_notice.message.contains("已暂停连续仿真"));
+
+        app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_simulator_live_stream_config_updates_running_worker_in_place() {
+        use crate::ui::simulator_panel::SimSignalMode;
+
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        let ctx = egui::Context::default();
+
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        app.simulator_state.interval_ms = 20;
+        app.simulator_state.fault_selection = SimFaultSelection::None;
+
+        let ch1_cfg = app
+            .simulator_state
+            .field_configs
+            .iter_mut()
+            .find(|c| c.field_name == "通道 1")
+            .expect("generic binary template must have 通道 1 field");
+        ch1_cfg.mode = SimSignalMode::Fixed;
+        ch1_cfg.base = 10.0;
+        ch1_cfg.amplitude = 0.0;
+
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::StartStream]);
+        assert!(app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming));
+        assert!(app.sim_live_stream_config.is_some());
+
+        // Wait for initial Fixed(10.0) decoded frames
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < d1 {
+            app.poll_active_session_events();
+            if app
+                .waveform_store
+                .latest_value(0)
+                .is_some_and(|v| (v - 10.0).abs() < 0.05)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.waveform_store
+                .latest_value(0)
+                .is_some_and(|v| (v - 10.0).abs() < 0.05),
+            "initial stream must decode 通道 1 == 10.0, got {:?}",
+            app.waveform_store.latest_value(0)
+        );
+
+        // Update field config to Fixed(42.5) and sync LIVE without stopping stream
+        {
+            let ch1_cfg = app
+                .simulator_state
+                .field_configs
+                .iter_mut()
+                .find(|c| c.field_name == "通道 1")
+                .expect("通道 1 field");
+            ch1_cfg.base = 42.5;
+        }
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::SyncLiveStreamConfig]);
+        assert!(
+            app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming),
+            "SyncLiveStreamConfig must update worker in-place without stopping stream"
+        );
+        assert!(app.simulator_state.last_error.is_none());
+
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < d2 {
+            app.poll_active_session_events();
+            if app
+                .waveform_store
+                .latest_value(0)
+                .is_some_and(|v| (v - 42.5).abs() < 0.05)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.waveform_store
+                .latest_value(0)
+                .is_some_and(|v| (v - 42.5).abs() < 0.05),
+            "running stream must reflect live-tuned 42.5 value in-place, got {:?}",
+            app.waveform_store.latest_value(0)
+        );
+
+        // Invalid raw_overrides_input must surface last_error while keeping previous valid stream alive
+        let frames_before_invalid = app.frame_history.len();
+        app.simulator_state.raw_overrides_input = "2=ZZ_INVALID".to_string();
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::SyncLiveStreamConfig]);
+        assert!(
+            app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming),
+            "invalid mid-typing edit must keep running stream alive"
+        );
+        assert!(
+            app.simulator_state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("保持上次有效配置")),
+            "invalid live sync must populate descriptive last_error: {:?}",
+            app.simulator_state.last_error
+        );
+
+        let d3 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < frames_before_invalid + 2 && Instant::now() < d3 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.frame_history.len() >= frames_before_invalid + 2,
+            "stream must continue delivering frames using previous valid config"
+        );
+        assert!(
+            app.waveform_store
+                .latest_value(0)
+                .is_some_and(|v| (v - 42.5).abs() < 0.05),
+            "previous valid 42.5 config must remain active during invalid edit"
+        );
+
+        app.stop_simulator_session();
     }
 
     #[test]
