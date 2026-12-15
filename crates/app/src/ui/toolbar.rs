@@ -1,6 +1,6 @@
 //! Top workbench toolbar: Serial vs Offline Replay mode switch, port discovery, VID:PID reconnect
 //! matching, preset + custom baud rate validation, framing parameters, live DTR/RTS control,
-//! offline recording playback bar, and one-click GrainSilo demo launch.
+//! offline recording playback bar, and one-click example demo launch.
 
 use std::path::PathBuf;
 
@@ -115,7 +115,7 @@ pub enum ToolbarAction {
     SetProtocol(ProtocolKind),
     SetWorkspacePreset(WorkspacePreset),
     OpenReplayFile(PathBuf),
-    LoadGrainSiloDemo,
+    LoadExampleDemo,
     ReplayPlay,
     ReplayPause,
     ReplaySetSpeed(f64),
@@ -652,7 +652,7 @@ fn render_mode_toggle(
     .corner_radius(control_radius);
     let replay_resp = ui
         .add_enabled(!disabled, replay_btn)
-        .on_hover_text("加载 .bcrec / .log / .bin 录制文件或一键体验粮仓探杆离线演示");
+        .on_hover_text("加载 .bcrec / .log / .bin 录制文件或一键体验示例离线回放");
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.record("mode_replay", replay_resp.rect);
@@ -765,7 +765,7 @@ fn render_replay_source_buttons(
     }
 
     let demo_btn = egui::Button::new(
-        RichText::new("▶ 粮仓探杆演示")
+        RichText::new("▶ 通用示例演示")
             .strong()
             .color(palette.accent_fg),
     )
@@ -774,15 +774,13 @@ fn render_replay_source_buttons(
     .corner_radius(control_radius);
     let demo_resp = ui
         .add_enabled(!replay_view.loading, demo_btn)
-        .on_hover_text(
-            "一键加载内置 38 帧 AutoLink v2.2.0 粮仓探杆演示（含丢帧、99%RH 突跳与 CRC 错帧）",
-        );
+        .on_hover_text("一键加载通用二进制帧演示（含丢帧、数值突跳与 CRC 错帧）");
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.record("replay_demo", demo_resp.rect);
     }
     if demo_resp.clicked() {
-        actions.push(ToolbarAction::LoadGrainSiloDemo);
+        actions.push(ToolbarAction::LoadExampleDemo);
     }
 }
 
@@ -2639,7 +2637,7 @@ mod tests {
                 let replay_view = ReplayToolbarView {
                     active: is_active,
                     loading: false,
-                    source_label: is_active.then_some("粮仓探杆演示 (AutoLink v2.2.0)"),
+                    source_label: is_active.then_some("通用二进制帧演示"),
                     progress: is_active.then_some(active_progress),
                 };
 

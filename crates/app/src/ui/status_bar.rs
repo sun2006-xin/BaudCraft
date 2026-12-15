@@ -365,7 +365,7 @@ fn render_telemetry_section(
             (
                 "○ 离线回放待机".to_string(),
                 palette.text_muted,
-                "点击顶部「打开录制」或「▶ 粮仓探杆演示」加载离线录制文件",
+                "点击顶部「打开录制」或「▶ 通用示例演示」加载离线录制文件",
             )
         };
         let resp = nowrap_label(ui, RichText::new(text).strong().color(color)).on_hover_text(hover);

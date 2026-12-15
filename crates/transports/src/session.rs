@@ -3507,12 +3507,31 @@ mod tests {
 
     #[test]
     fn test_spawn_with_controls_non_serial_errors_and_timestamp_passthrough_to_structured_frame() {
-        use baudcraft_core::build_grainsilo_demo_records;
-        use baudcraft_protocols::TemplateCodec;
+        use baudcraft_core::ProtocolTemplate;
+        use baudcraft_protocols::{TemplateCodec, TemplateEncodeInput, encode_template_frame};
 
-        let demo = build_grainsilo_demo_records();
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let demo_frames: Vec<Vec<u8>> = (1u64..=10)
+            .map(|seq| {
+                encode_template_frame(
+                    &tpl,
+                    &TemplateEncodeInput {
+                        field_values: vec![
+                            ("节点地址".to_string(), 1.0),
+                            ("通道 1".to_string(), 24.5),
+                            ("通道 2".to_string(), 58.0),
+                        ],
+                        seq: Some(seq),
+                        device_ts_ms: Some(seq * 100),
+                        ..TemplateEncodeInput::default()
+                    },
+                )
+                .expect("encode generic test frame")
+                .wire_bytes
+            })
+            .collect();
         let sample_ts = 123_456_789u64;
-        let sample_frame = demo[0].data.clone();
+        let sample_frame = demo_frames[0].clone();
 
         let ((_, writer, _), _harness) = MockTransport::new_pair();
         let mut queue = std::collections::VecDeque::new();
@@ -3610,7 +3629,7 @@ mod tests {
         session2
             .set_codec(
                 ProtocolKind::CustomTemplate,
-                Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+                Some(Box::new(TemplateCodec::generic_binary_example())),
             )
             .expect("switch to CustomTemplate");
         reader_ready.store(true, Ordering::Release);
@@ -3651,13 +3670,13 @@ mod tests {
         session3
             .set_codec(
                 ProtocolKind::CustomTemplate,
-                Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+                Some(Box::new(TemplateCodec::generic_binary_example())),
             )
             .expect("switch to CustomTemplate");
 
         // Inject 10 frames without draining waveform channel -> waveform_dropped must increment
-        for rec in demo.iter().take(10) {
-            harness3.inject_rx(&rec.data);
+        for frame in &demo_frames {
+            harness3.inject_rx(frame);
         }
         assert!(wait_until(Duration::from_secs(1), || {
             session3.stats().waveform_dropped > 0

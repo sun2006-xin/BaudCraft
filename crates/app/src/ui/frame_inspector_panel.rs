@@ -22,7 +22,7 @@ pub enum FrameInspectorAction {
     SelectFrame(u64),
     ClearFrames,
     ApplyTemplate(ProtocolTemplate),
-    ResetBuiltinAutoLinkTemplate,
+    ResetBuiltinDefaultTemplate,
     ImportTemplateJson(PathBuf),
     ExportTemplateJson(PathBuf),
 }
@@ -231,7 +231,7 @@ pub struct FrameInspectorState {
 
 impl Default for FrameInspectorState {
     fn default() -> Self {
-        Self::from_template(&ProtocolTemplate::autolink_v22_grainsilo_probe())
+        Self::from_template(&ProtocolTemplate::generic_binary_example())
     }
 }
 
@@ -877,7 +877,7 @@ fn render_frame_inspector_panel_inner(
                     egui::Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
                         let empty_msg = if store.is_empty() {
-                            "暂无协议帧记录 — 切换至「自定义协议模板」或点击顶部「粮仓探杆演示」体验故障溯源"
+                            "暂无协议帧记录 — 切换至「自定义协议模板」或点击顶部「通用示例演示」体验故障溯源"
                         } else {
                             "当前筛选条件下无校验错帧"
                         };
@@ -1765,17 +1765,16 @@ fn render_template_editor(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("恢复 AutoLink 粮仓探杆默认")
-                                        .color(palette.text_primary),
+                                    RichText::new("恢复默认示例模板").color(palette.text_primary),
                                 )
                                 .fill(palette.bg_panel)
                                 .stroke(Stroke::new(1.0, palette.border))
                                 .corner_radius(control_radius),
                             )
-                            .on_hover_text("恢复内置 AutoLink v2.2.0 粮仓探杆 (SHT31) 协议模板")
+                            .on_hover_text("恢复内置通用二进制帧示例协议模板")
                             .clicked()
                         {
-                            actions.push(FrameInspectorAction::ResetBuiltinAutoLinkTemplate);
+                            actions.push(FrameInspectorAction::ResetBuiltinDefaultTemplate);
                         }
                     });
                 });
@@ -1784,20 +1783,53 @@ fn render_template_editor(
 
 #[cfg(test)]
 mod tests {
-    use baudcraft_core::{
-        DecodedEvent, DecodedField, ProtocolCodec, TimeSource, build_grainsilo_demo_records,
+    use baudcraft_core::{DecodedEvent, DecodedField, ProtocolCodec, ReplayRecord, TimeSource};
+    use baudcraft_protocols::{
+        FaultInjection, TemplateCodec, TemplateEncodeInput, encode_template_frame,
     };
-    use baudcraft_protocols::TemplateCodec;
 
     use super::*;
     use crate::theme::ThemeMode;
 
-    fn build_grainsilo_store() -> FrameHistoryStore {
+    fn build_generic_demo_store() -> FrameHistoryStore {
         let mut store = FrameHistoryStore::default();
-        let mut codec = TemplateCodec::autolink_v22_grainsilo();
-        let demo = build_grainsilo_demo_records();
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let mut codec = TemplateCodec::generic_binary_example();
         let mut events = Vec::new();
-        for rec in &demo {
+        for seq in 1u64..=38 {
+            if seq == 13 {
+                continue;
+            }
+            let ch1 = 24.50 + ((seq % 12) as f64) * 0.05;
+            let ch2 = if seq == 23 {
+                99.00
+            } else {
+                58.00 + ((seq % 12) as f64) * 0.15
+            };
+            let fault = if seq == 24 {
+                FaultInjection::CorruptChecksum
+            } else {
+                FaultInjection::None
+            };
+            let encoded = encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), ch2),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some((seq - 1) * 150),
+                    fault,
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("encode generic demo frame");
+            let rec = ReplayRecord {
+                offset_ns: (seq - 1) * 150_000_000,
+                data: encoded.wire_bytes,
+            };
             events.clear();
             codec.decode(&rec.data, rec.offset_ns, &mut events);
             for ev in events.drain(..) {
@@ -1898,13 +1930,13 @@ mod tests {
     }
 
     #[test]
-    fn test_only_checksum_errors_filter_isolates_grainsilo_bad_crc_frame_24() {
-        let store = build_grainsilo_store();
-        assert_eq!(store.len(), 38);
+    fn test_only_checksum_errors_filter_isolates_bad_crc_frame_24() {
+        let store = build_generic_demo_store();
+        assert_eq!(store.len(), 37);
         assert_eq!(store.checksum_error_count(), 1);
 
         let mut state = FrameInspectorState::default();
-        assert_eq!(state.collect_visible_indices(&store), 38);
+        assert_eq!(state.collect_visible_indices(&store), 37);
 
         state.only_checksum_errors = true;
         assert_eq!(state.collect_visible_indices(&store), 1);
@@ -1959,11 +1991,11 @@ mod tests {
 
     #[test]
     fn test_template_editor_draft_roundtrip_and_validation_guards() {
-        let builtin = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let builtin = ProtocolTemplate::generic_binary_example();
         let mut state = FrameInspectorState::from_template(&builtin);
         let built = state
             .build_validated_template()
-            .expect("built-in AutoLink draft must validate cleanly");
+            .expect("built-in generic example draft must validate cleanly");
         assert_eq!(built, builtin);
 
         // Invalid header hex preserves user input without mutating and reports error
@@ -1974,9 +2006,9 @@ mod tests {
 
         // Invalid condition format reports error
         state.sync_from_template(&builtin);
-        state.draft_fields[4].cond_input = "bad_cond".to_string();
+        state.draft_fields[3].cond_input = "bad_cond".to_string();
         assert!(state.build_validated_template().is_err());
-        assert_eq!(state.draft_fields[4].cond_input, "bad_cond");
+        assert_eq!(state.draft_fields[3].cond_input, "bad_cond");
 
         // Valid custom condition & scale
         assert_eq!(parse_when_byte_eq(""), Ok(None));
@@ -1986,8 +2018,8 @@ mod tests {
 
     #[test]
     fn test_frame_inspector_dual_theme_headless_zero_overflow_across_widths() {
-        let store = build_grainsilo_store();
-        let tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let store = build_generic_demo_store();
+        let tpl = ProtocolTemplate::generic_binary_example();
         let frame23_id = store
             .iter()
             .find(|r| r.seq == Some(23))
@@ -2002,14 +2034,9 @@ mod tests {
         let empty_store = FrameHistoryStore::default();
         let scenarios: &[(&str, &FrameHistoryStore, Option<u64>, bool)] = &[
             ("empty_closed", &empty_store, None, false),
-            ("grainsilo_select_23", &store, Some(frame23_id), false),
-            (
-                "grainsilo_select_24_bad_crc",
-                &store,
-                Some(frame24_id),
-                false,
-            ),
-            ("grainsilo_editor_open", &store, Some(frame23_id), true),
+            ("generic_select_23", &store, Some(frame23_id), false),
+            ("generic_select_24_bad_crc", &store, Some(frame24_id), false),
+            ("generic_editor_open", &store, Some(frame23_id), true),
         ];
 
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
@@ -2122,7 +2149,7 @@ mod tests {
             });
         }
 
-        let tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let tpl = ProtocolTemplate::generic_binary_example();
         let mut state = FrameInspectorState::from_template(&tpl);
         let ctx = egui::Context::default();
         theme::install_fonts_and_theme(&ctx, ThemeMode::Light);

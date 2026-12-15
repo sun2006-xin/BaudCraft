@@ -90,7 +90,7 @@ pub enum OscilloscopeAction {
     ClearWaveform,
     ExportCsv(PathBuf),
     SelectFrame(u64),
-    LoadGrainSiloDemo,
+    LoadExampleDemo,
 }
 
 /// Bidirectional frame-selection highlight context passed from the application controller into
@@ -2036,11 +2036,11 @@ fn render_empty_state(
                     let (title, subtitle, hints): (&str, &str, &[&str]) = match active_protocol {
                         ProtocolKind::Raw => (
                             "波形显示器待机 — 当前为 Raw 透传模式",
-                            "请在顶部工具栏将「协议」切换为 FireWater CSV、JustFloat 二进制或 AutoLink / 自定义模板，实时解析串口流并绘制波形。",
+                            "请在顶部工具栏将「协议」切换为 FireWater CSV、JustFloat 二进制或自定义协议模板，实时解析串口流并绘制波形。",
                             &[
                                 "FireWater 示例:  ch1,ch2,ch3\\n",
                                 "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
-                                "AutoLink / 自定义模板:  二进制帧解码 + 丢帧/溯源",
+                                "自定义协议模板:  二进制帧解码 + 丢帧/溯源",
                             ],
                         ),
                         ProtocolKind::FireWater => (
@@ -2088,7 +2088,7 @@ fn render_empty_state(
                     if active_protocol == ProtocolKind::Raw {
                         ui.add_space(12.0);
                         let demo_btn = egui::Button::new(
-                            RichText::new("▶ 体验「AutoLink 粮仓探杆」故障溯源演示")
+                            RichText::new("▶ 体验「通用二进制帧」故障溯源演示")
                                 .strong()
                                 .color(palette.accent_fg),
                         )
@@ -2096,14 +2096,14 @@ fn render_empty_state(
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(theme::CORNER_RADIUS));
                         let demo_resp = ui.add(demo_btn).on_hover_text(
-                            "无需硬件：一键回放 38 帧真实 AutoLink v2.2.0 粮仓探杆数据，体验温湿度曲线、丢帧竖标、99%RH 突跳与 CRC 错帧溯源",
+                            "无需硬件：一键回放通用二进制遥测帧示例，体验双通道波形、丢帧竖标、数值突跳与 CRC 错帧溯源",
                         );
                         #[cfg(test)]
                         if let Some(p) = probe.as_deref_mut() {
                             p.record("demo_cta", demo_resp.rect);
                         }
                         if demo_resp.clicked() {
-                            actions.push(OscilloscopeAction::LoadGrainSiloDemo);
+                            actions.push(OscilloscopeAction::LoadExampleDemo);
                         }
                     }
                 });
@@ -3358,7 +3358,7 @@ mod tests {
             );
 
             // Raw empty state must render three separate clean single-line protocol example hints
-            // (FireWater, JustFloat, and AutoLink / CustomTemplate).
+            // (FireWater, JustFloat, and CustomTemplate).
             assert_eq!(
                 probe.empty_hint_rects.len(),
                 3,

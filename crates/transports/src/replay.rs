@@ -966,8 +966,8 @@ pub fn open_replay_transport(
     open_replay_from_records(records, config)
 }
 
-/// Opens a replay transport directly from in-memory [`ReplayRecord`] entries (e.g.
-/// [`baudcraft_core::build_grainsilo_demo_records`]) with zero temporary files.
+/// Opens a replay transport directly from in-memory [`ReplayRecord`] entries with zero temporary
+/// files.
 ///
 /// The returned transport starts in paused state (`is_playing() == false`) so callers can attach
 /// a [`SessionEngine`](crate::SessionEngine) and configure a protocol codec before invoking
@@ -1061,10 +1061,12 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use baudcraft_core::{
-        DecodedEvent, DecodedFrameRecord, ProtocolKind, ReplayConfig, ReplayRecord, TransportError,
-        build_grainsilo_demo_records,
+        DecodedEvent, DecodedFrameRecord, ProtocolKind, ProtocolTemplate, ReplayConfig,
+        ReplayRecord, TransportError,
     };
-    use baudcraft_protocols::TemplateCodec;
+    use baudcraft_protocols::{
+        FaultInjection, TemplateCodec, TemplateEncodeInput, encode_template_frame,
+    };
 
     use super::*;
     use crate::SessionEngine;
@@ -1237,17 +1239,60 @@ mod tests {
         remove_if_exists(&disk_rec);
     }
 
+    fn build_generic_replay_records() -> Vec<ReplayRecord> {
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let mut records = Vec::with_capacity(37);
+        for seq in 1u64..=38 {
+            if seq == 13 {
+                continue;
+            }
+            let offset_ns = (seq - 1) * 150_000_000;
+            let ch1 = 24.50 + ((seq % 12) as f64) * 0.05;
+            let ch2 = if seq == 23 {
+                99.00
+            } else {
+                58.00 + ((seq % 12) as f64) * 0.15
+            };
+            let fault = if seq == 24 {
+                FaultInjection::CorruptChecksum
+            } else {
+                FaultInjection::None
+            };
+            let encoded = encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), ch2),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some((seq - 1) * 150),
+                    fault,
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("encode generic replay record");
+            records.push(ReplayRecord {
+                offset_ns,
+                data: encoded.wire_bytes,
+            });
+        }
+        records
+    }
+
     #[test]
-    fn test_grainsilo_demo_e2e_replay_38_frames_with_template_codec() {
-        let demo_records = build_grainsilo_demo_records();
-        assert_eq!(demo_records.len(), 38);
+    fn test_generic_binary_e2e_replay_37_frames_with_template_codec() {
+        let demo_records = build_generic_replay_records();
+        assert_eq!(demo_records.len(), 37);
 
         let cfg = ReplayConfig {
-            speed: 50.0, // 5.7s recording completes in ~114ms
+            speed: 50.0, // 5.55s recording completes in ~111ms
             loop_enabled: false,
             ..ReplayConfig::default()
         };
-        let parts = open_replay_from_records(demo_records.clone(), &cfg).expect("open demo replay");
+        let parts =
+            open_replay_from_records(demo_records.clone(), &cfg).expect("open generic replay");
         let session = SessionEngine::spawn_with_controls_default(parts);
         assert!(!session.has_serial_control());
         let replay_ctrl = session
@@ -1257,7 +1302,7 @@ mod tests {
         session
             .set_codec(
                 ProtocolKind::CustomTemplate,
-                Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+                Some(Box::new(TemplateCodec::generic_binary_example())),
             )
             .expect("set TemplateCodec");
 
@@ -1266,7 +1311,7 @@ mod tests {
         let mut frames: Vec<DecodedFrameRecord> = Vec::new();
         let mut topology_events: Vec<usize> = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && frames.len() < 38 {
+        while Instant::now() < deadline && frames.len() < 37 {
             session.drain_waveform_with_budget(Duration::from_millis(10), |ev| match ev {
                 DecodedEvent::StructuredFrame(rec) => frames.push(*rec),
                 DecodedEvent::ChannelTopologyChanged { channel_count } => {
@@ -1274,21 +1319,21 @@ mod tests {
                 }
                 DecodedEvent::WaveformBatch { .. } | DecodedEvent::CodecWarning(_) => {}
             });
-            if frames.len() < 38 {
+            if frames.len() < 37 {
                 thread::sleep(Duration::from_millis(2));
             }
         }
 
-        assert_eq!(frames.len(), 38, "must decode all 38 GrainSilo demo frames");
+        assert_eq!(frames.len(), 37, "must decode all 37 encoded replay frames");
         assert_eq!(
             topology_events,
             vec![2],
-            "AutoLink SHT31 probe emits 2-channel topology change once"
+            "generic binary example emits 2-channel topology change once"
         );
         let plotted_count = frames.iter().filter(|f| !f.plot_values.is_empty()).count();
         assert_eq!(
             plotted_count, 36,
-            "36 valid READ_SAMPLE frames carry 2 plot channels (#1..12, #14..23, #25..38); #24 bad CRC and #39 READ_INFO do not plot"
+            "36 valid frames carry 2 plot channels (#1..12, #14..23, #25..38); #24 bad CRC does not plot"
         );
 
         // Timestamps must exactly preserve recorded acquisition offsets (independent of 50x speed)
@@ -1306,7 +1351,7 @@ mod tests {
         assert!(!seqs.contains(&Some(13)));
         assert!(seqs.contains(&Some(14)));
 
-        // Verify #23: valid CRC, 99.00%RH + SENSOR_ERR
+        // Verify #23: valid CRC, 99.00 spike on channel 2
         let f23 = frames
             .iter()
             .find(|f| f.seq == Some(23))
@@ -1323,20 +1368,12 @@ mod tests {
         assert_eq!(f24.checksum_ok, Some(false));
         assert!(f24.plot_values.is_empty());
 
-        // Verify #39: 0x04 READ_INFO
-        let f39 = frames
-            .iter()
-            .find(|f| f.seq == Some(39))
-            .expect("frame #39");
-        assert_eq!(f39.checksum_ok, Some(true));
-        assert_eq!(f39.msg_type.as_deref(), Some("0x04 READ_INFO"));
-
         // Non-loop playback must auto-pause cleanly at EOF without emitting Disconnected error
         thread::sleep(Duration::from_millis(20));
         assert!(!replay_ctrl.is_playing());
         let progress = replay_ctrl.progress();
-        assert_eq!(progress.current_index, 38);
-        assert_eq!(progress.total_records, 38);
+        assert_eq!(progress.current_index, 37);
+        assert_eq!(progress.total_records, 37);
         assert!((progress.ratio() - 1.0).abs() < 1e-12);
         while let Some(state) = session.try_recv_state() {
             assert!(

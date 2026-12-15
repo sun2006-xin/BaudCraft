@@ -2,12 +2,17 @@
 
 pub mod checksum;
 pub mod firewater;
+pub mod frame_encoder;
 pub mod justfloat;
 pub mod template_codec;
 
 pub use baudcraft_core::{DecodedEvent, ProtocolCodec, ProtocolKind, ProtocolTemplate};
 pub use checksum::{checksum_matches, crc16_ccitt, crc16_modbus, sum8, verify_checksum, xor8};
 pub use firewater::FireWaterCodec;
+pub use frame_encoder::{
+    EncodedFramePreview, FaultInjection, TemplateEncodeInput, encode_firewater_line,
+    encode_justfloat_frame, encode_template_frame,
+};
 pub use justfloat::{JUSTFLOAT_TAIL, JustFloatCodec};
 pub use template_codec::TemplateCodec;
 
@@ -20,15 +25,15 @@ pub const DEFAULT_MAX_ABS_VALUE: f64 = 1e12;
 /// Creates a boxed [`ProtocolCodec`] instance for the requested [`ProtocolKind`].
 ///
 /// - [`ProtocolKind::Raw`] returns `None` (bypass).
-/// - [`ProtocolKind::CustomTemplate`] returns the built-in `AutoLink v2.2.0` GrainSilo probe
-///   decoder.
+/// - [`ProtocolKind::CustomTemplate`] returns a decoder configured with
+///   [`ProtocolTemplate::generic_binary_example`].
 #[must_use]
 pub fn create_codec(kind: ProtocolKind) -> Option<Box<dyn ProtocolCodec>> {
     match kind {
         ProtocolKind::Raw => None,
         ProtocolKind::FireWater => Some(Box::new(FireWaterCodec::default())),
         ProtocolKind::JustFloat => Some(Box::new(JustFloatCodec::default())),
-        ProtocolKind::CustomTemplate => Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+        ProtocolKind::CustomTemplate => Some(Box::new(TemplateCodec::generic_binary_example())),
     }
 }
 
@@ -46,7 +51,7 @@ pub fn try_create_codec_with_template(
         ProtocolKind::JustFloat => Ok(Some(Box::new(JustFloatCodec::default()))),
         ProtocolKind::CustomTemplate => match template {
             Some(tpl) => Ok(Some(Box::new(TemplateCodec::new(tpl)?))),
-            None => Ok(Some(Box::new(TemplateCodec::autolink_v22_grainsilo()))),
+            None => Ok(Some(Box::new(TemplateCodec::generic_binary_example()))),
         },
     }
 }
@@ -67,8 +72,6 @@ pub fn create_codec_with_template(
 
 #[cfg(test)]
 mod tests {
-    use baudcraft_core::build_grainsilo_demo_records;
-
     use super::*;
 
     #[test]
@@ -96,12 +99,26 @@ mod tests {
             DecodedEvent::WaveformBatch { timestamp_ns: 200, channels } if channels == &vec![3.25]
         )));
 
-        // CustomTemplate defaults to built-in AutoLink v2.2.0 GrainSilo probe decoder
+        // CustomTemplate defaults to built-in generic binary telemetry example decoder
         let mut custom = create_codec(ProtocolKind::CustomTemplate)
-            .expect("CustomTemplate factory must return default AutoLink codec");
-        let demo = build_grainsilo_demo_records();
+            .expect("CustomTemplate factory must return default generic example codec");
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let encoded = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("节点地址".to_string(), 1.0),
+                    ("通道 1".to_string(), 12.34),
+                    ("通道 2".to_string(), -5.67),
+                ],
+                seq: Some(1),
+                device_ts_ms: Some(100),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode generic example frame");
         out.clear();
-        custom.decode(&demo[0].data, demo[0].offset_ns, &mut out);
+        custom.decode(&encoded.wire_bytes, 300, &mut out);
         assert!(out.iter().any(|e| matches!(
             e,
             DecodedEvent::StructuredFrame(rec) if rec.checksum_ok == Some(true) && rec.seq == Some(1)
@@ -116,14 +133,21 @@ mod tests {
                 .is_none()
         );
 
-        let valid_tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let valid_tpl = ProtocolTemplate::generic_binary_example();
         let mut codec =
             try_create_codec_with_template(ProtocolKind::CustomTemplate, Some(valid_tpl.clone()))
                 .expect("valid template ok")
                 .expect("codec present");
-        let demo = build_grainsilo_demo_records();
+        let encoded = encode_template_frame(
+            &valid_tpl,
+            &TemplateEncodeInput {
+                seq: Some(2),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode generic example frame");
         let mut out = Vec::new();
-        codec.decode(&demo[0].data, 50, &mut out);
+        codec.decode(&encoded.wire_bytes, 50, &mut out);
         assert!(
             out.iter()
                 .any(|e| matches!(e, DecodedEvent::StructuredFrame(_)))

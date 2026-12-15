@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use baudcraft_core::{
     DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES, PortInfo,
-    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, SerialConfig,
-    TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
-    build_grainsilo_demo_records,
+    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, ReplayRecord,
+    SerialConfig, TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
 };
-use baudcraft_protocols::try_create_codec_with_template;
+use baudcraft_protocols::{
+    FaultInjection, TemplateEncodeInput, encode_template_frame, try_create_codec_with_template,
+};
 use baudcraft_transports::{
     GenericTransportParts, RepaintHook, SessionEngine, SessionStatsSnapshot, TransportParts,
     enumerate_serial_ports, open_replay_from_records, open_replay_transport, open_serial_transport,
@@ -226,7 +227,7 @@ impl BaudCraftApp {
             ));
 
         let workspace_preset = WorkspacePreset::default();
-        let active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let active_template = ProtocolTemplate::generic_binary_example();
         let frame_inspector_state = FrameInspectorState::from_template(&active_template);
         let mut app = Self {
             app_mode: AppTransportMode::default(),
@@ -630,30 +631,94 @@ impl BaudCraftApp {
         self.request_repaint_all_viewports(ctx);
     }
 
-    /// Launches the built-in 38-frame AutoLink v2.2.0 GrainSilo SHT31 diagnostic demonstration
-    /// in offline replay mode with zero temporary files.
-    pub fn start_grainsilo_demo(&mut self, ctx: &egui::Context) {
-        self.start_grainsilo_demo_with_speed(ctx, 1.0);
+    /// Generates a 37-frame generic binary example diagnostic stream (`#1..=#38`, skipping `#13`
+    /// to show sequence-gap detection, `#23` channel-2 spike to `99.00`, `#24` corrupted CRC).
+    fn build_generic_example_records() -> Result<Vec<ReplayRecord>, String> {
+        const INTERVAL_MS: u64 = 150;
+        const INTERVAL_NS: u64 = INTERVAL_MS * 1_000_000;
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let ch1_offsets: [f64; 12] = [
+            0.00, 0.03, 0.06, 0.08, 0.09, 0.07, 0.04, 0.00, -0.04, -0.07, -0.06, -0.03,
+        ];
+        let ch2_offsets: [f64; 12] = [
+            0.00, 0.18, 0.35, 0.52, 0.70, 0.88, 0.95, 0.82, 0.64, 0.45, 0.28, 0.12,
+        ];
+
+        let mut records = Vec::with_capacity(37);
+        for seq in 1u64..=38 {
+            if seq == 13 {
+                continue;
+            }
+            let idx = ((seq - 1) as usize) % ch1_offsets.len();
+            let ch1 = if seq == 23 {
+                24.60
+            } else {
+                24.50 + ch1_offsets[idx]
+            };
+            let ch2 = if seq == 23 {
+                99.00
+            } else {
+                58.40 + ch2_offsets[idx]
+            };
+            let fault = if seq == 24 {
+                FaultInjection::CorruptChecksum
+            } else {
+                FaultInjection::None
+            };
+            let encoded = encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), ch2),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some((seq - 1) * INTERVAL_MS),
+                    fault,
+                    ..TemplateEncodeInput::default()
+                },
+            )?;
+            records.push(ReplayRecord {
+                offset_ns: (seq - 1) * INTERVAL_NS,
+                data: encoded.wire_bytes,
+            });
+        }
+        Ok(records)
     }
 
-    fn start_grainsilo_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
+    /// Launches the built-in generic binary telemetry example demonstration in offline replay mode
+    /// with zero temporary files.
+    pub fn start_example_demo(&mut self, ctx: &egui::Context) {
+        self.start_example_demo_with_speed(ctx, 1.0);
+    }
+
+    fn start_example_demo_with_speed(&mut self, ctx: &egui::Context, speed: f64) {
+        let records = match Self::build_generic_example_records() {
+            Ok(records) => records,
+            Err(err) => {
+                self.status_state.notice =
+                    Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
+                return;
+            }
+        };
         let cfg = ReplayConfig {
             speed,
             // Keep underlying transport non-looping so UI orchestrates atomic cycle resets at EOF.
             loop_enabled: false,
             ..ReplayConfig::default()
         };
-        let parts = match open_replay_from_records(build_grainsilo_demo_records(), &cfg) {
+        let parts = match open_replay_from_records(records, &cfg) {
             Ok(parts) => parts,
             Err(err) => {
                 self.status_state.notice =
-                    Some(StatusNotice::error(format!("启动粮仓探杆演示失败: {err}")));
+                    Some(StatusNotice::error(format!("启动通用示例演示失败: {err}")));
                 return;
             }
         };
 
         self.app_mode = AppTransportMode::Replay;
-        self.active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        self.active_template = ProtocolTemplate::generic_binary_example();
         self.frame_inspector_state
             .sync_from_template(&self.active_template);
         self.protocol_kind = ProtocolKind::CustomTemplate;
@@ -665,12 +730,7 @@ impl BaudCraftApp {
             self.apply_workspace_preset(WorkspacePreset::Workbench);
         }
 
-        self.activate_replay_session(
-            ctx,
-            "粮仓探杆演示 (AutoLink v2.2.0)".to_string(),
-            parts,
-            true,
-        );
+        self.activate_replay_session(ctx, "通用二进制帧演示".to_string(), parts, true);
     }
 
     fn seek_replay(&mut self, ratio: f64) -> bool {
@@ -873,8 +933,8 @@ impl BaudCraftApp {
                 FrameInspectorAction::ApplyTemplate(tpl) => {
                     self.apply_custom_template(tpl);
                 }
-                FrameInspectorAction::ResetBuiltinAutoLinkTemplate => {
-                    self.apply_custom_template(ProtocolTemplate::autolink_v22_grainsilo_probe());
+                FrameInspectorAction::ResetBuiltinDefaultTemplate => {
+                    self.apply_custom_template(ProtocolTemplate::generic_binary_example());
                 }
                 FrameInspectorAction::ImportTemplateJson(path) => {
                     self.import_template_json(path);
@@ -1257,8 +1317,8 @@ impl BaudCraftApp {
                 ToolbarAction::OpenReplayFile(path) => {
                     self.initiate_open_replay_file(ctx, path);
                 }
-                ToolbarAction::LoadGrainSiloDemo => {
-                    self.start_grainsilo_demo(ctx);
+                ToolbarAction::LoadExampleDemo => {
+                    self.start_example_demo(ctx);
                 }
                 ToolbarAction::ReplayPlay => {
                     self.replay_loop_eof_since = None;
@@ -1497,8 +1557,8 @@ impl BaudCraftApp {
                     self.status_state.notice =
                         Some(StatusNotice::info(format!("已定位帧 {detail}")));
                 }
-                OscilloscopeAction::LoadGrainSiloDemo => {
-                    self.start_grainsilo_demo(ctx);
+                OscilloscopeAction::LoadExampleDemo => {
+                    self.start_example_demo(ctx);
                 }
             }
         }
@@ -2229,7 +2289,7 @@ mod tests {
     use super::*;
 
     fn new_headless_app_with_session(session: SessionEngine) -> BaudCraftApp {
-        let active_template = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let active_template = ProtocolTemplate::generic_binary_example();
         let frame_inspector_state = FrameInspectorState::from_template(&active_template);
         BaudCraftApp {
             app_mode: AppTransportMode::Serial,
@@ -3136,8 +3196,8 @@ mod tests {
     }
 
     #[test]
-    fn test_autolink_v22_grainsilo_38_frames_end_to_end_gap_crc_and_click_traceback() {
-        use baudcraft_core::{ProtocolCodec, build_grainsilo_demo_records};
+    fn test_generic_binary_37_frames_end_to_end_gap_crc_and_click_traceback() {
+        use baudcraft_core::ProtocolCodec;
         use baudcraft_protocols::TemplateCodec;
 
         let (parts, _harness) = MockTransport::new_pair();
@@ -3145,9 +3205,9 @@ mod tests {
         let mut app = new_headless_app_with_session(session);
         app.protocol_kind = ProtocolKind::CustomTemplate;
 
-        let mut codec = TemplateCodec::autolink_v22_grainsilo();
-        let demo = build_grainsilo_demo_records();
-        assert_eq!(demo.len(), 38);
+        let mut codec = TemplateCodec::generic_binary_example();
+        let demo = BaudCraftApp::build_generic_example_records().expect("build generic demo");
+        assert_eq!(demo.len(), 37);
 
         let base_ts_ns: u64 = 1_700_000_000_000_000_000;
         let mut events = Vec::new();
@@ -3170,8 +3230,8 @@ mod tests {
             }
         }
 
-        // All 38 frames recorded in frame_history (including #24 bad CRC and #39 READ_INFO)
-        assert_eq!(app.frame_history.len(), 38);
+        // All 37 frames recorded in frame_history (including #24 bad CRC)
+        assert_eq!(app.frame_history.len(), 37);
         assert_eq!(app.frame_history.checksum_error_count(), 1);
         let bad_crc_frame = app
             .frame_history
@@ -3185,7 +3245,7 @@ mod tests {
         // Channel names updated from template
         assert_eq!(
             app.oscilloscope_state.channel_names,
-            vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
+            vec!["通道 1".to_string(), "通道 2".to_string()]
         );
 
         // WaveformStore recorded #12 -> #14 wire-loss gap AND #23 -> #25 CRC-excluded gap
@@ -3214,16 +3274,17 @@ mod tests {
             .find(|f| f.seq == Some(23))
             .expect("frame #23");
         let frame23_id = frame23.frame_id;
-        let frame23_rel_t = (frame23.host_rx_ns - app.waveform_origin_ns.unwrap()) as f64 / 1e9;
-        let snapped_rh = app
+        let frame23_rel_t =
+            (frame23.effective_timestamp_ns() - app.waveform_origin_ns.unwrap()) as f64 / 1e9;
+        let snapped_ch2 = app
             .waveform_store
             .snap_nearest_with_meta(1, frame23_rel_t)
-            .expect("snap #23 RH");
-        assert_eq!(snapped_rh.frame_id, Some(frame23_id));
-        assert!((snapped_rh.value - 99.0).abs() < 1e-9);
+            .expect("snap #23 CH2");
+        assert_eq!(snapped_ch2.frame_id, Some(frame23_id));
+        assert!((snapped_ch2.value - 99.0).abs() < 1e-9);
 
-        // Render waveform panel headlessly and click directly on the #23 99.00%RH spike on channel 1
-        // (even though primary_channel is channel 0 = 24.60°C!)
+        // Render waveform panel headlessly and click directly on the #23 99.00 spike on channel 1
+        // (even though primary_channel is channel 0 = 24.60!)
         app.oscilloscope_state.primary_channel = 0;
         app.oscilloscope_state.follow_latest = false;
         app.oscilloscope_state.y_auto_fit = false;
@@ -3307,12 +3368,12 @@ mod tests {
         assert_eq!(
             emitted,
             vec![OscilloscopeAction::SelectFrame(frame23_id)],
-            "clicking #23 99%RH spike must emit SelectFrame({frame23_id})"
+            "clicking #23 99.00 spike must emit SelectFrame({frame23_id})"
         );
         assert_eq!(
             app.oscilloscope_state.selected_sample.map(|(ch, _)| ch),
             Some(1),
-            "2D click pick must select channel 1 (RH) even when primary_channel == 0"
+            "2D click pick must select channel 1 (通道 2) even when primary_channel == 0"
         );
 
         // Feed SelectFrame back into BaudCraftApp controller
@@ -3331,7 +3392,7 @@ mod tests {
             .as_ref()
             .expect("status notice must summarize located frame");
         assert!(
-            notice.message.contains("#23") && notice.message.contains("99.00%RH"),
+            notice.message.contains("#23") && notice.message.contains("99.00"),
             "unexpected status notice: {}",
             notice.message
         );
@@ -3389,26 +3450,35 @@ mod tests {
             "bad-CRC frame must NEVER alias frame_id=23 as '🎯 帧 #23', got {bad_texts:?}"
         );
 
-        // Verify source frame lookup retrieves exact 99.00%RH + SENSOR_ERR fields
+        // Verify source frame lookup retrieves exact generic binary example fields for #23
         let source = app
             .frame_history
             .find_by_frame_id(frame23_id)
             .expect("source frame in frame_history");
         assert_eq!(source.seq, Some(23));
+        assert_eq!(source.node_id.as_deref(), Some("0x01"));
         assert!(
             source
                 .fields
                 .iter()
-                .any(|f| f.name.contains("粮湿") && f.value_display == "99.00"),
-            "expected 99.00%RH field in source frame: {:?}",
+                .any(|f| f.name == "设备时间" && f.value_display == "3300" && f.unit == "ms"),
+            "expected 3300 ms device timestamp field in source frame: {:?}",
             source.fields
         );
         assert!(
             source
                 .fields
                 .iter()
-                .any(|f| f.name.contains("状态") && f.value_display.contains("SENSOR_ERR")),
-            "expected SENSOR_ERR status in source frame: {:?}",
+                .any(|f| f.name == "通道 1" && f.value_display == "24.60" && f.plotted),
+            "expected 通道 1 = 24.60 field in source frame: {:?}",
+            source.fields
+        );
+        assert!(
+            source
+                .fields
+                .iter()
+                .any(|f| f.name == "通道 2" && f.value_display == "99.00" && f.plotted),
+            "expected 通道 2 = 99.00 field in source frame: {:?}",
             source.fields
         );
 
@@ -3612,7 +3682,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grainsilo_demo_end_to_end_replay_template_hotswitch_and_clean_seek() {
+    fn test_example_demo_end_to_end_replay_template_hotswitch_and_clean_seek() {
         let (parts, _harness) = MockTransport::new_pair();
         let session = SessionEngine::spawn_default(parts);
         let mut app = new_headless_app_with_session(session);
@@ -3624,38 +3694,38 @@ mod tests {
         ));
 
         let ctx = egui::Context::default();
-        // Run at 50x replay speed so all 38 frames (5.7s recording) complete in ~120ms deterministically
-        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+        // Run at 50x replay speed so all 37 frames (5.55s recording) complete in ~120ms deterministically
+        app.start_example_demo_with_speed(&ctx, 50.0);
 
         assert_eq!(app.app_mode, AppTransportMode::Replay);
         assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
         assert!(dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
         assert!(dock_contains_tab(&app.dock_state, PanelTab::FrameInspector));
 
-        // Drain all 38 frames from the live ReplayTransport + TemplateCodec pipeline
+        // Drain all 37 frames from the live ReplayTransport + TemplateCodec pipeline
         let deadline = Instant::now() + Duration::from_secs(3);
-        while app.frame_history.len() < 38 && Instant::now() < deadline {
+        while app.frame_history.len() < 37 && Instant::now() < deadline {
             app.poll_active_session_events();
             thread::sleep(Duration::from_millis(5));
         }
 
         assert_eq!(
             app.frame_history.len(),
-            38,
-            "all 38 GrainSilo frames must decode through ReplayTransport + TemplateCodec"
+            37,
+            "all 37 generic example frames must decode through ReplayTransport + TemplateCodec"
         );
         assert_eq!(app.frame_history.checksum_error_count(), 1);
         assert_eq!(app.waveform_store.channel_count(), 2);
         assert_eq!(
             app.oscilloscope_state.channel_names,
-            vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
+            vec!["通道 1".to_string(), "通道 2".to_string()]
         );
         assert!(
             app.waveform_store.total_missing_frames() >= 1,
             "missing #13 gap must be marked in waveform_store"
         );
 
-        // Select frame #23 (99.00%RH + SENSOR_ERR) via FrameInspectorAction and verify waveform highlight
+        // Select frame #23 (99.00 spike) via FrameInspectorAction and verify waveform highlight
         let frame23 = app
             .frame_history
             .iter()
@@ -3691,7 +3761,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            app.frame_history.len() >= 15 && app.frame_history.len() < 38,
+            app.frame_history.len() >= 15 && app.frame_history.len() < 37,
             "seeking to 50% should cleanly replay only the second half, got {} frames",
             app.frame_history.len()
         );
@@ -3707,12 +3777,12 @@ mod tests {
         );
 
         // Apply custom template hot-switch and verify template JSON export/import roundtrip
-        let mut custom_tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
-        custom_tpl.name = "自定义粮仓协议-测试".to_string();
+        let mut custom_tpl = ProtocolTemplate::generic_binary_example();
+        custom_tpl.name = "自定义协议-测试".to_string();
         app.handle_frame_inspector_actions(vec![FrameInspectorAction::ApplyTemplate(
             custom_tpl.clone(),
         )]);
-        assert_eq!(app.active_template.name, "自定义粮仓协议-测试");
+        assert_eq!(app.active_template.name, "自定义协议-测试");
         assert!(app.frame_history.is_empty());
 
         let nanos = SystemTime::now()
@@ -3727,10 +3797,8 @@ mod tests {
         app.handle_frame_inspector_actions(vec![FrameInspectorAction::ExportTemplateJson(
             tpl_path.clone(),
         )]);
-        app.handle_frame_inspector_actions(vec![
-            FrameInspectorAction::ResetBuiltinAutoLinkTemplate,
-        ]);
-        assert!(app.active_template.name.contains("AutoLink"));
+        app.handle_frame_inspector_actions(vec![FrameInspectorAction::ResetBuiltinDefaultTemplate]);
+        assert!(app.active_template.name.contains("通用二进制帧"));
 
         app.handle_frame_inspector_actions(vec![FrameInspectorAction::ImportTemplateJson(
             tpl_path.clone(),
@@ -3771,7 +3839,7 @@ mod tests {
         );
         assert!(app.cached_is_logging);
 
-        let demo = build_grainsilo_demo_records();
+        let demo = BaudCraftApp::build_generic_example_records().expect("build generic demo");
         harness.inject_rx(&demo[0].data);
         let deadline = Instant::now() + Duration::from_secs(2);
         while app.cached_stats.rx_bytes < demo[0].data.len() as u64 && Instant::now() < deadline {
@@ -3783,7 +3851,7 @@ mod tests {
 
         let content = std::fs::read_to_string(&bcrec_path).expect("captured .bcrec must exist");
         assert!(
-            content.contains("\"dir\":\"Rx\"") && content.contains("\"hex\":\"01010103"),
+            content.contains("\"dir\":\"Rx\"") && content.contains("\"hex\":\"AA550101"),
             "unexpected .bcrec content: {content}"
         );
 
@@ -3797,20 +3865,20 @@ mod tests {
         let mut app = new_headless_app_with_session(session);
         let ctx = egui::Context::default();
 
-        // Pass 1: Play GrainSilo 38 frames at 50x to natural EOF
-        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+        // Pass 1: Play 37 frames at 50x to natural EOF
+        app.start_example_demo_with_speed(&ctx, 50.0);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             app.poll_active_session_events();
             let at_eof = app
                 .cached_replay_progress
                 .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
-            if at_eof && app.frame_history.len() == 38 {
+            if at_eof && app.frame_history.len() == 37 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(app.frame_history.len(), 38);
+        assert_eq!(app.frame_history.len(), 37);
         assert_eq!(app.waveform_store.total_missing_frames(), 2);
 
         // Trigger Play from natural EOF: must atomically clear buffers & reset codec before replaying
@@ -3826,7 +3894,7 @@ mod tests {
             let at_eof = app
                 .cached_replay_progress
                 .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
-            if at_eof && app.frame_history.len() == 38 {
+            if at_eof && app.frame_history.len() == 37 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
@@ -3834,8 +3902,8 @@ mod tests {
 
         assert_eq!(
             app.frame_history.len(),
-            38,
-            "replaying after EOF must contain exactly 38 frames, never 76"
+            37,
+            "replaying after EOF must contain exactly 37 frames, never 74"
         );
         assert_eq!(
             app.waveform_store.total_missing_frames(),
@@ -3852,7 +3920,7 @@ mod tests {
         let mut app = new_headless_app_with_session(session);
         let ctx = egui::Context::default();
 
-        app.start_grainsilo_demo_with_speed(&ctx, 1.0);
+        app.start_example_demo_with_speed(&ctx, 1.0);
         app.poll_active_session_events();
         assert_eq!(app.transport_state, TransportState::Connected);
         assert!(
@@ -4007,7 +4075,7 @@ mod tests {
         app.protocol_kind = ProtocolKind::FireWater;
 
         let original_template = app.active_template.clone();
-        let mut candidate = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let mut candidate = ProtocolTemplate::generic_binary_example();
         candidate.name = "事务回滚测试模板".to_string();
 
         app.apply_custom_template(candidate);
@@ -4045,8 +4113,8 @@ mod tests {
         let mut app = new_headless_app_with_session(session);
         let ctx = egui::Context::default();
 
-        // Start GrainSilo 38-frame demo at 50x and enable UI-orchestrated replay looping
-        app.start_grainsilo_demo_with_speed(&ctx, 50.0);
+        // Start 37-frame example demo at 50x and enable UI-orchestrated replay looping
+        app.start_example_demo_with_speed(&ctx, 50.0);
         assert!(!app.replay_loop_enabled);
         app.handle_toolbar_actions(&ctx, vec![ToolbarAction::ReplaySetLoop(true)]);
         assert!(app.replay_loop_enabled);
@@ -4065,19 +4133,19 @@ mod tests {
             "underlying ReplayControl must keep loop_enabled == false for UI atomic cycle reset"
         );
 
-        // Cycle 1: wait for natural EOF with all 38 frames decoded and EOF dwell armed
+        // Cycle 1: wait for natural EOF with all 37 frames decoded and EOF dwell armed
         let deadline1 = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline1 {
             app.poll_session(&ctx);
             let at_eof = app
                 .cached_replay_progress
                 .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
-            if at_eof && app.frame_history.len() == 38 && app.replay_loop_eof_since.is_some() {
+            if at_eof && app.frame_history.len() == 37 && app.replay_loop_eof_since.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(app.frame_history.len(), 38);
+        assert_eq!(app.frame_history.len(), 37);
         assert_eq!(app.waveform_store.total_missing_frames(), 2);
         assert!(
             app.replay_loop_eof_since.is_some(),
@@ -4098,14 +4166,14 @@ mod tests {
             app.cached_replay_progress
         );
 
-        // Cycle 2: wait for natural EOF with all 38 frames cleanly re-decoded
+        // Cycle 2: wait for natural EOF with all 37 frames cleanly re-decoded
         let deadline2 = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline2 {
             app.poll_session(&ctx);
             let at_eof = app
                 .cached_replay_progress
                 .is_some_and(|p| !p.playing && p.current_index >= p.total_records);
-            if at_eof && app.frame_history.len() == 38 && app.replay_loop_eof_since.is_some() {
+            if at_eof && app.frame_history.len() == 37 && app.replay_loop_eof_since.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
@@ -4113,8 +4181,8 @@ mod tests {
 
         assert_eq!(
             app.frame_history.len(),
-            38,
-            "cycle 2 must contain exactly 38 frames with zero cross-cycle accumulation"
+            37,
+            "cycle 2 must contain exactly 37 frames with zero cross-cycle accumulation"
         );
         assert_eq!(
             app.waveform_store.total_missing_frames(),
@@ -4135,13 +4203,13 @@ mod tests {
     }
 
     #[test]
-    fn test_start_grainsilo_demo_failure_preserves_prior_state_and_session() {
+    fn test_start_example_demo_failure_preserves_prior_state_and_session() {
         let (parts, _harness) = MockTransport::new_pair();
         let session = SessionEngine::spawn_default(parts);
         let mut app = new_headless_app_with_session(session);
         app.apply_workspace_preset(WorkspacePreset::SerialOnly);
         app.protocol_kind = ProtocolKind::FireWater;
-        let mut custom_tpl = ProtocolTemplate::autolink_v22_grainsilo_probe();
+        let mut custom_tpl = ProtocolTemplate::generic_binary_example();
         custom_tpl.name = "保留原模板".to_string();
         app.active_template = custom_tpl.clone();
         app.frame_inspector_state
@@ -4149,7 +4217,7 @@ mod tests {
         let ctx = egui::Context::default();
 
         // Invalid speed (0.0) causes `open_replay_from_records` to fail before any state mutation
-        app.start_grainsilo_demo_with_speed(&ctx, 0.0);
+        app.start_example_demo_with_speed(&ctx, 0.0);
 
         assert_eq!(app.app_mode, AppTransportMode::Serial);
         assert_eq!(app.protocol_kind, ProtocolKind::FireWater);
@@ -4166,7 +4234,7 @@ mod tests {
         );
         assert!(app.status_state.notice.as_ref().is_some_and(|n| n.severity
             == crate::ui::status_bar::NoticeSeverity::Error
-            && n.message.contains("启动粮仓探杆演示失败")));
+            && n.message.contains("启动通用示例演示失败")));
     }
 
     #[test]

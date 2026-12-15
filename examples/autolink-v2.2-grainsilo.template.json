@@ -1,0 +1,229 @@
+{
+  "version": 1,
+  "name": "AutoLink v2.2.0 粮仓探杆 (SHT31)",
+  "description": "适配 sun2006-xin/autoLink v2.2.0 RS-485 帧格式与 GrainSilo-SmartProbe SHT31 粮情温湿度探杆（CRC16-Modbus 低字节在前）。",
+  "header": [
+    1
+  ],
+  "length_mode": {
+    "LengthField": {
+      "offset": 4,
+      "width": "U8",
+      "endian": "Big",
+      "extra_bytes": 7,
+      "max_payload": 247
+    }
+  },
+  "checksum": "Crc16ModbusLe",
+  "seq_modulus": 256,
+  "fields": [
+    {
+      "name": "节点地址",
+      "offset": 1,
+      "data_type": "U8",
+      "endian": "Big",
+      "scale": 1.0,
+      "bias": 0.0,
+      "unit": "",
+      "role": "NodeId",
+      "when_byte_eq": null,
+      "value_labels": [
+        [
+          0,
+          "广播"
+        ],
+        [
+          240,
+          "系统"
+        ],
+        [
+          248,
+          "未分配"
+        ]
+      ]
+    },
+    {
+      "name": "帧序号",
+      "offset": 2,
+      "data_type": "U8",
+      "endian": "Big",
+      "scale": 1.0,
+      "bias": 0.0,
+      "unit": "",
+      "role": "Sequence",
+      "when_byte_eq": null,
+      "value_labels": []
+    },
+    {
+      "name": "功能码",
+      "offset": 3,
+      "data_type": "U8",
+      "endian": "Big",
+      "scale": 1.0,
+      "bias": 0.0,
+      "unit": "",
+      "role": "MsgType",
+      "when_byte_eq": null,
+      "value_labels": [
+        [
+          3,
+          "READ_SAMPLE"
+        ],
+        [
+          4,
+          "READ_INFO"
+        ],
+        [
+          5,
+          "DISCOVER"
+        ],
+        [
+          6,
+          "WRITE_CFG"
+        ],
+        [
+          7,
+          "RECONCILE"
+        ],
+        [
+          8,
+          "DIAG_LOOP"
+        ],
+        [
+          16,
+          "REG_REQ"
+        ],
+        [
+          17,
+          "ASSIGN_ADDR"
+        ],
+        [
+          18,
+          "REG_CONFIRM"
+        ],
+        [
+          19,
+          "READ_ADDR"
+        ],
+        [
+          23,
+          "SLEEP"
+        ],
+        [
+          26,
+          "EVENT_PULL"
+        ],
+        [
+          28,
+          "NET_MGMT"
+        ],
+        [
+          29,
+          "READDRESS"
+        ],
+        [
+          30,
+          "RECOVER"
+        ],
+        [
+          131,
+          "ERR_READ_SAMPLE"
+        ],
+        [
+          132,
+          "ERR_READ_INFO"
+        ]
+      ]
+    },
+    {
+      "name": "传感器类型",
+      "offset": 5,
+      "data_type": "U8",
+      "endian": "Big",
+      "scale": 1.0,
+      "bias": 0.0,
+      "unit": "",
+      "role": "Field",
+      "when_byte_eq": [
+        3,
+        3
+      ],
+      "value_labels": [
+        [
+          0,
+          "Generic"
+        ],
+        [
+          1,
+          "SHT31"
+        ]
+      ]
+    },
+    {
+      "name": "粮温 (SHT31)",
+      "offset": 11,
+      "data_type": "I16",
+      "endian": "Big",
+      "scale": 0.01,
+      "bias": 0.0,
+      "unit": "°C",
+      "role": "PlotChannel",
+      "when_byte_eq": [
+        3,
+        3
+      ],
+      "value_labels": []
+    },
+    {
+      "name": "粮湿 (SHT31)",
+      "offset": 15,
+      "data_type": "I16",
+      "endian": "Big",
+      "scale": 0.01,
+      "bias": 0.0,
+      "unit": "%RH",
+      "role": "PlotChannel",
+      "when_byte_eq": [
+        3,
+        3
+      ],
+      "value_labels": []
+    },
+    {
+      "name": "状态标志",
+      "offset": 17,
+      "data_type": "U8",
+      "endian": "Big",
+      "scale": 1.0,
+      "bias": 0.0,
+      "unit": "",
+      "role": "Field",
+      "when_byte_eq": [
+        3,
+        3
+      ],
+      "value_labels": [
+        [
+          0,
+          "正常"
+        ],
+        [
+          1,
+          "SENSOR_ERR"
+        ],
+        [
+          2,
+          "LOW_BAT"
+        ],
+        [
+          3,
+          "SENSOR_ERR|LOW_BAT"
+        ],
+        [
+          4,
+          "CFG_ERR"
+        ]
+      ]
+    }
+  ]
+}

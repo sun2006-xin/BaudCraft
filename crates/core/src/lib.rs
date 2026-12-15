@@ -18,7 +18,6 @@ pub use template::{
     ByteEndian, ChecksumKind, FieldDataType, FieldRole, FrameLengthMode, LengthFieldWidth,
     MAX_TEMPLATE_FRAME_BYTES, MAX_TEMPLATE_HEADER_BYTES, MAX_TEMPLATE_JSON_BYTES,
     PROTOCOL_TEMPLATE_SCHEMA_VERSION, ProtocolTemplate, ReplayRecord, TemplateField,
-    build_grainsilo_demo_records,
 };
 pub use terminal_buf::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DisplayMode, MAX_LINE_BYTES, TerminalBuffer,

@@ -50,12 +50,12 @@ impl TemplateCodec {
         })
     }
 
-    /// Creates a `TemplateCodec` preconfigured with the built-in `AutoLink v2.2.0` GrainSilo
-    /// SHT31 probe protocol template.
+    /// Creates a `TemplateCodec` preconfigured with the built-in
+    /// [`ProtocolTemplate::generic_binary_example`] protocol template.
     #[must_use]
-    pub fn autolink_v22_grainsilo() -> Self {
+    pub fn generic_binary_example() -> Self {
         Self {
-            template: ProtocolTemplate::autolink_v22_grainsilo_probe(),
+            template: ProtocolTemplate::generic_binary_example(),
             remainder: Vec::new(),
             lookahead_checked_len: 0,
             next_frame_id: 1,
@@ -388,6 +388,12 @@ impl TemplateCodec {
     }
 }
 
+impl Default for TemplateCodec {
+    fn default() -> Self {
+        Self::generic_binary_example()
+    }
+}
+
 impl ProtocolCodec for TemplateCodec {
     fn decode(&mut self, data: &[u8], ts_ns: u64, out: &mut Vec<DecodedEvent>) {
         if data.is_empty() {
@@ -706,12 +712,13 @@ fn extract_device_timestamp_ns(
 mod tests {
     use baudcraft_core::{
         ByteEndian, ChecksumKind, DecodedFrameRecord, FieldDataType, FieldRole, FrameLengthMode,
-        PROTOCOL_TEMPLATE_SCHEMA_VERSION, TemplateField, TimeSource, build_grainsilo_demo_records,
+        PROTOCOL_TEMPLATE_SCHEMA_VERSION, ReplayRecord, TemplateField, TimeSource,
     };
 
     use super::*;
     use crate::MAX_REMAINDER_BYTES;
     use crate::checksum::crc16_ccitt;
+    use crate::frame_encoder::{FaultInjection, TemplateEncodeInput, encode_template_frame};
 
     fn extract_frames(events: &[DecodedEvent]) -> Vec<&DecodedFrameRecord> {
         events
@@ -723,21 +730,60 @@ mod tests {
             .collect()
     }
 
-    fn verify_grainsilo_38_frames(events: &[DecodedEvent]) {
-        let frames = extract_frames(events);
-        assert_eq!(frames.len(), 38, "expected all 38 demo frames");
+    fn build_generic_test_records() -> Vec<ReplayRecord> {
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let mut records = Vec::with_capacity(37);
+        for seq in 1u64..=38 {
+            if seq == 13 {
+                continue;
+            }
+            let offset_ns = (seq - 1) * 150_000_000;
+            let ch1 = 24.50 + ((seq % 12) as f64) * 0.05;
+            let ch2 = if seq == 23 {
+                99.00
+            } else {
+                58.00 + ((seq % 12) as f64) * 0.15
+            };
+            let fault = if seq == 24 {
+                FaultInjection::CorruptChecksum
+            } else {
+                FaultInjection::None
+            };
+            let encoded = encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), ch2),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some((seq - 1) * 150),
+                    fault,
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("encode generic test record");
+            records.push(ReplayRecord {
+                offset_ns,
+                data: encoded.wire_bytes,
+            });
+        }
+        records
+    }
 
-        // Monotonic frame IDs starting from 1
+    fn verify_generic_37_frames(events: &[DecodedEvent]) {
+        let frames = extract_frames(events);
+        assert_eq!(frames.len(), 37, "expected all 37 encoded frames");
+
         for (idx, frame) in frames.iter().enumerate() {
             assert_eq!(frame.frame_id, (idx as u64) + 1);
-            assert_eq!(frame.header_len, 1);
+            assert_eq!(frame.header_len, 2);
             assert_eq!(frame.checksum_len, 2);
             assert_eq!(frame.seq_modulus, Some(256));
             assert_eq!(frame.node_id.as_deref(), Some("0x01"));
-            assert_eq!(frame.time_source, TimeSource::HostRx);
         }
 
-        // ChannelTopologyChanged emitted exactly once for the 2 plot channels
         let topo_events: Vec<usize> = events
             .iter()
             .filter_map(|e| match e {
@@ -747,97 +793,24 @@ mod tests {
             .collect();
         assert_eq!(topo_events, vec![2]);
 
-        // Verify sequence numbers: 1..=12, gap at 13, 14..=38, trailing 39
         let seqs: Vec<u64> = frames.iter().filter_map(|f| f.seq).collect();
-        assert_eq!(seqs.len(), 38);
         assert!(seqs.contains(&12));
         assert!(!seqs.contains(&13));
         assert!(seqs.contains(&14));
-        assert_eq!(seqs.last(), Some(&39));
 
-        // 36 valid READ_SAMPLE frames
-        let valid_samples: Vec<_> = frames
-            .iter()
-            .filter(|f| {
-                f.checksum_ok == Some(true)
-                    && f.msg_type
-                        .as_deref()
-                        .is_some_and(|m| m.contains("READ_SAMPLE"))
-            })
-            .collect();
-        assert_eq!(valid_samples.len(), 36);
-
-        let temp_offsets: [i16; 12] = [0, 3, 6, 8, 9, 7, 4, 0, -4, -7, -6, -3];
-        let rh_offsets: [i16; 12] = [0, 18, 35, 52, 70, 88, 95, 82, 64, 45, 28, 12];
-
-        for frame in &valid_samples {
-            let seq = frame.seq.expect("seq") as usize;
-            assert_eq!(
-                frame.plot_channel_names,
-                vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
-            );
-            assert_eq!(frame.plot_values.len(), 2);
-
-            let (expected_temp, expected_rh) = if seq == 23 {
-                (24.60, 99.00)
-            } else {
-                let idx = (seq - 1) % temp_offsets.len();
-                (
-                    f64::from(2450 + temp_offsets[idx]) * 0.01,
-                    f64::from(5840 + rh_offsets[idx]) * 0.01,
-                )
-            };
-            assert!(
-                (frame.plot_values[0] - expected_temp).abs() < 1e-9,
-                "seq #{seq} temp mismatch: got {}, expected {expected_temp}",
-                frame.plot_values[0]
-            );
-            assert!(
-                (frame.plot_values[1] - expected_rh).abs() < 1e-9,
-                "seq #{seq} rh mismatch: got {}, expected {expected_rh}",
-                frame.plot_values[1]
-            );
-        }
-
-        // Frame #23: valid CRC, 99.00 %RH, status = SENSOR_ERR, clean summary without duplicate units
+        // Frame #23: valid CRC, ch2 = 99.00, DeviceSample timestamp
         let f23 = frames
             .iter()
             .find(|f| f.seq == Some(23))
             .expect("frame #23");
         assert_eq!(f23.checksum_ok, Some(true));
-        let rh23 = f23
-            .fields
-            .iter()
-            .find(|f| f.name.contains("粮湿"))
-            .expect("rh field");
-        assert_eq!(rh23.value_display, "99.00");
-        assert_eq!(rh23.unit, "%RH");
-        let temp23 = f23
-            .fields
-            .iter()
-            .find(|f| f.name.contains("粮温"))
-            .expect("temp field");
-        assert_eq!(temp23.value_display, "24.60");
-        assert_eq!(temp23.unit, "°C");
-        let f23_summary = f23.summary();
-        assert!(
-            f23_summary.contains("99.00%RH"),
-            "expected summary to contain 99.00%RH, got: {f23_summary}"
+        assert_eq!(f23.time_source, TimeSource::DeviceSample);
+        assert_eq!(f23.device_ts_ns, Some(22 * 150_000_000));
+        assert_eq!(
+            f23.plot_channel_names,
+            vec!["通道 1".to_string(), "通道 2".to_string()]
         );
-        assert!(
-            !f23_summary.contains("%RH%RH") && !f23_summary.contains("°C°C"),
-            "summary must not duplicate units: {f23_summary}"
-        );
-        let status23 = f23
-            .fields
-            .iter()
-            .find(|f| f.name.contains("状态"))
-            .expect("status field");
-        assert!(
-            status23.value_display.contains("SENSOR_ERR"),
-            "unexpected status23 display: {}",
-            status23.value_display
-        );
+        assert!((f23.plot_values[1] - 99.00).abs() < 1e-9);
 
         // Frame #24: bad CRC, empty plot_values (zero waveform pollution), plus CodecWarning
         let f24 = frames
@@ -854,39 +827,22 @@ mod tests {
             ),
             "expected CodecWarning for bad CRC frame #24"
         );
-
-        // Trailing #39: 0x04 READ_INFO, valid CRC, empty plot_values
-        let f39 = frames
-            .iter()
-            .find(|f| f.seq == Some(39))
-            .expect("frame #39");
-        assert_eq!(f39.checksum_ok, Some(true));
-        assert!(
-            f39.msg_type
-                .as_deref()
-                .is_some_and(|m| m.contains("READ_INFO")),
-            "unexpected msg_type: {:?}",
-            f39.msg_type
-        );
-        assert!(f39.plot_values.is_empty());
-        assert!(f39.plot_channel_names.is_empty());
     }
 
     #[test]
-    fn test_autolink_v22_grainsilo_demo_all_38_frames_whole_and_byte_by_byte() {
-        let records = build_grainsilo_demo_records();
-        assert_eq!(records.len(), 38);
+    fn test_generic_binary_example_whole_and_byte_by_byte() {
+        let records = build_generic_test_records();
+        assert_eq!(records.len(), 37);
 
         // Mode 1: whole-record delivery preserving original timestamps
-        let mut codec = TemplateCodec::autolink_v22_grainsilo();
+        let mut codec = TemplateCodec::default();
         let mut out = Vec::new();
         for rec in &records {
             codec.decode(&rec.data, rec.offset_ns, &mut out);
         }
         assert_eq!(codec.remainder_len(), 0);
-        verify_grainsilo_38_frames(&out);
+        verify_generic_37_frames(&out);
 
-        // Verify exact host_rx_ns propagation in Mode 1
         let frames = extract_frames(&out);
         for (frame, rec) in frames.iter().zip(records.iter()) {
             assert_eq!(frame.host_rx_ns, rec.offset_ns);
@@ -894,7 +850,7 @@ mod tests {
         }
 
         // Mode 2: concatenated stream fed strictly 1 byte at a time
-        let mut byte_codec = TemplateCodec::autolink_v22_grainsilo();
+        let mut byte_codec = TemplateCodec::generic_binary_example();
         let mut byte_out = Vec::new();
         for rec in &records {
             for &b in &rec.data {
@@ -902,37 +858,46 @@ mod tests {
             }
         }
         assert_eq!(byte_codec.remainder_len(), 0);
-        verify_grainsilo_38_frames(&byte_out);
+        verify_generic_37_frames(&byte_out);
     }
 
     #[test]
     fn test_lookahead_recovers_from_fake_header_with_huge_len_and_short_bad_crc_prefix() {
-        let records = build_grainsilo_demo_records();
-        let valid_frame = &records[0].data;
-        assert_eq!(valid_frame.len(), 20);
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let valid_frame = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("节点地址".to_string(), 1.0), ("通道 1".to_string(), 12.34)],
+                seq: Some(1),
+                device_ts_ms: Some(100),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode valid generic frame")
+        .wire_bytes;
+        assert_eq!(valid_frame.len(), 15);
 
-        // Case A: Noise contains fake header 0x01 + huge LEN=200 (would claim 207 bytes!)
-        // followed immediately by a real 20-byte valid AutoLink frame.
-        let mut stream_huge = vec![0x01, 0xAA, 0xBB, 0xCC, 200];
-        stream_huge.extend_from_slice(valid_frame);
+        // Case A: Noise contains fake header AA 55 + huge LEN=200 (would claim 207 bytes!)
+        // followed immediately by a real 15-byte valid frame.
+        let mut stream_huge = vec![0xAA, 0x55, 0xCC, 0xDD, 200];
+        stream_huge.extend_from_slice(&valid_frame);
 
-        // Single chunk
-        let mut codec = TemplateCodec::autolink_v22_grainsilo();
+        let mut codec = TemplateCodec::generic_binary_example();
         let mut out = Vec::new();
         codec.decode(&stream_huge, 1_000, &mut out);
         let frames = extract_frames(&out);
         assert_eq!(frames.len(), 1, "must immediately recover real frame");
         assert_eq!(frames[0].checksum_ok, Some(true));
         assert_eq!(frames[0].seq, Some(1));
-        assert_eq!(frames[0].raw_bytes, *valid_frame);
+        assert_eq!(frames[0].raw_bytes, valid_frame);
         assert!(
             out.iter()
                 .any(|e| matches!(e, DecodedEvent::CodecWarning(_)))
         );
         assert_eq!(codec.remainder_len(), 0);
 
-        // Byte-by-byte feeding must ALSO recover immediately when byte 20 of real frame arrives
-        let mut byte_codec = TemplateCodec::autolink_v22_grainsilo();
+        // Byte-by-byte feeding must ALSO recover immediately when byte 15 of real frame arrives
+        let mut byte_codec = TemplateCodec::generic_binary_example();
         let mut byte_out = Vec::new();
         for &b in &stream_huge {
             byte_codec.decode(&[b], 2_000, &mut byte_out);
@@ -940,21 +905,21 @@ mod tests {
         let byte_frames = extract_frames(&byte_out);
         assert_eq!(byte_frames.len(), 1);
         assert_eq!(byte_frames[0].checksum_ok, Some(true));
-        assert_eq!(byte_frames[0].raw_bytes, *valid_frame);
+        assert_eq!(byte_frames[0].raw_bytes, valid_frame);
         assert_eq!(byte_codec.remainder_len(), 0);
 
-        // Case B: Noise contains fake header 0x01 + short LEN=5 (claims 12 bytes, fails CRC)
-        // with a real 20-byte valid frame starting at offset 5 (inside 1..12).
-        let mut stream_short = vec![0x01, 0xAA, 0xBB, 0xCC, 5];
-        stream_short.extend_from_slice(valid_frame);
+        // Case B: Noise contains fake header AA 55 + short LEN=5 (claims 12 bytes, fails CRC)
+        // with a real 15-byte valid frame starting at offset 5 (inside 1..12).
+        let mut stream_short = vec![0xAA, 0x55, 0xCC, 0xDD, 5];
+        stream_short.extend_from_slice(&valid_frame);
 
-        let mut codec_b = TemplateCodec::autolink_v22_grainsilo();
+        let mut codec_b = TemplateCodec::generic_binary_example();
         let mut out_b = Vec::new();
         codec_b.decode(&stream_short, 3_000, &mut out_b);
         let frames_b = extract_frames(&out_b);
         assert_eq!(frames_b.len(), 1, "must skip fake short header noise");
         assert_eq!(frames_b[0].checksum_ok, Some(true));
-        assert_eq!(frames_b[0].raw_bytes, *valid_frame);
+        assert_eq!(frames_b[0].raw_bytes, valid_frame);
         assert!(
             out_b
                 .iter()
@@ -1280,33 +1245,43 @@ mod tests {
 
         use crate::checksum::crc16_modbus;
 
-        // (a) 64 KiB of repeated [0x01, 0x01, 0x01, 0x01, 247, 247, 247, 247] fed in one chunk
-        //     to AutoLink decoder, followed by a valid AutoLink frame.
-        let pattern = [0x01u8, 0x01, 0x01, 0x01, 247, 247, 247, 247];
-        let mut adversarial_64k = Vec::with_capacity(64 * 1024 + 20);
+        // (a) 64 KiB of repeated [0xAA, 0x55, 0x01, 0x01, 240, 240, 240, 240] fed in one chunk
+        //     to generic binary decoder, followed by a valid frame.
+        let pattern = [0xAAu8, 0x55, 0x01, 0x01, 240, 240, 240, 240];
+        let mut adversarial_64k = Vec::with_capacity(64 * 1024 + 15);
         for _ in 0..(64 * 1024 / pattern.len()) {
             adversarial_64k.extend_from_slice(&pattern);
         }
-        let valid_autolink = build_grainsilo_demo_records()[0].data.clone();
+        let valid_generic = encode_template_frame(
+            &ProtocolTemplate::generic_binary_example(),
+            &TemplateEncodeInput {
+                field_values: vec![("节点地址".to_string(), 1.0), ("通道 1".to_string(), 24.5)],
+                seq: Some(1),
+                device_ts_ms: Some(100),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode valid generic frame")
+        .wire_bytes;
 
-        let mut codec = TemplateCodec::autolink_v22_grainsilo();
+        let mut codec = TemplateCodec::generic_binary_example();
         let mut out = Vec::new();
         let started = Instant::now();
         codec.decode(&adversarial_64k, 1_000, &mut out);
-        // Feed valid AutoLink frame right after the 64 KiB adversarial burst
+        // Feed valid frame right after the 64 KiB adversarial burst
         out.clear();
-        codec.decode(&valid_autolink, 2_000, &mut out);
+        codec.decode(&valid_generic, 2_000, &mut out);
         let elapsed_a = started.elapsed();
         assert!(
             elapsed_a.as_millis() < 500,
-            "64 KiB adversarial AutoLink decode took too long: {elapsed_a:?}"
+            "64 KiB adversarial decode took too long: {elapsed_a:?}"
         );
         let recovered_a: Vec<_> = extract_frames(&out)
             .into_iter()
             .filter(|f| f.checksum_ok == Some(true))
             .collect();
-        assert_eq!(recovered_a.len(), 1, "must recover valid AutoLink frame");
-        assert_eq!(recovered_a[0].raw_bytes, valid_autolink);
+        assert_eq!(recovered_a.len(), 1, "must recover valid frame");
+        assert_eq!(recovered_a[0].raw_bytes, valid_generic);
         assert_eq!(recovered_a[0].seq, Some(1));
 
         // (b) U16 length-field template with L_max = 4096 fed byte-by-byte with ~4 KiB of fake

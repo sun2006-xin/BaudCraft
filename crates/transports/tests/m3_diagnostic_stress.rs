@@ -9,10 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baudcraft_core::{
     DEFAULT_MAX_FRAME_HISTORY, DEFAULT_MAX_WAVEFORM_POINTS, DecodedEvent, DecodedFrameRecord,
-    FrameHistoryStore, ProtocolKind, ReplayConfig, TimeSource, TransportState, WaveformStore,
-    build_grainsilo_demo_records,
+    FrameHistoryStore, ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayRecord,
+    TimeSource, TransportState, WaveformStore,
 };
-use baudcraft_protocols::{TemplateCodec, crc16_modbus};
+use baudcraft_protocols::{
+    FaultInjection, TemplateCodec, TemplateEncodeInput, encode_template_frame,
+};
 use baudcraft_transports::{
     LogSinkConfig, MockTransport, SessionCapacities, SessionEngine, open_replay_from_records,
     open_replay_transport,
@@ -20,9 +22,7 @@ use baudcraft_transports::{
 
 const STRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const UI_DRAIN_BUDGET: Duration = Duration::from_millis(4);
-const AUTOLINK_PROBE_ADDR: u8 = 0x01;
-const AUTOLINK_FUNC_READ_SAMPLE: u8 = 0x03;
-const AUTOLINK_SAMPLE_FRAME_BYTES: usize = 20;
+const GENERIC_FRAME_BYTES: usize = 15;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -130,38 +130,71 @@ fn percentile_duration(sorted: &[Duration], percentile: usize) -> Duration {
     sorted[idx]
 }
 
-fn build_autolink_sht31_sample_frame(
+fn build_generic_sample_frame(
+    tpl: &ProtocolTemplate,
     addr: u8,
-    seq: u8,
-    temp_centi_c: i16,
-    rh_centi_pct: i16,
-    status: u8,
-) -> [u8; AUTOLINK_SAMPLE_FRAME_BYTES] {
-    let temp_be = temp_centi_c.to_be_bytes();
-    let rh_be = rh_centi_pct.to_be_bytes();
-    let mut frame = [0u8; AUTOLINK_SAMPLE_FRAME_BYTES];
-    frame[0] = 0x01; // GS_WIRE_VER = 0x01
-    frame[1] = addr;
-    frame[2] = seq;
-    frame[3] = AUTOLINK_FUNC_READ_SAMPLE;
-    frame[4] = 13; // SHT31 READ_SAMPLE payload length
-    frame[5] = 0x01; // sensor_type = SHT31
-    frame[6] = 0x02; // ch_count = 2
-    frame[7] = 0x00; // schema_rev hi
-    frame[8] = 0x01; // schema_rev lo = 1
-    frame[9] = 0x01; // ch1 tag
-    frame[10] = 0x02; // ch1 len
-    frame[11] = temp_be[0];
-    frame[12] = temp_be[1];
-    frame[13] = 0x02; // ch2 tag
-    frame[14] = 0x02; // ch2 len
-    frame[15] = rh_be[0];
-    frame[16] = rh_be[1];
-    frame[17] = status;
-    let crc = crc16_modbus(&frame[..18]).to_le_bytes();
-    frame[18] = crc[0];
-    frame[19] = crc[1];
-    frame
+    seq: u64,
+    device_ts_ms: u64,
+    ch1: f64,
+    ch2: f64,
+    fault: FaultInjection,
+) -> Vec<u8> {
+    encode_template_frame(
+        tpl,
+        &TemplateEncodeInput {
+            field_values: vec![
+                ("节点地址".to_string(), f64::from(addr)),
+                ("通道 1".to_string(), ch1),
+                ("通道 2".to_string(), ch2),
+            ],
+            seq: Some(seq),
+            device_ts_ms: Some(device_ts_ms),
+            fault,
+            ..TemplateEncodeInput::default()
+        },
+    )
+    .expect("encode generic binary example frame")
+    .wire_bytes
+}
+
+fn build_generic_diagnostic_records() -> Vec<ReplayRecord> {
+    const INTERVAL_MS: u64 = 150;
+    const INTERVAL_NS: u64 = INTERVAL_MS * 1_000_000;
+    let tpl = ProtocolTemplate::generic_binary_example();
+    let ch1_offsets: [f64; 12] = [
+        0.00, 0.03, 0.06, 0.08, 0.09, 0.07, 0.04, 0.00, -0.04, -0.07, -0.06, -0.03,
+    ];
+    let ch2_offsets: [f64; 12] = [
+        0.00, 0.18, 0.35, 0.52, 0.70, 0.88, 0.95, 0.82, 0.64, 0.45, 0.28, 0.12,
+    ];
+
+    let mut records = Vec::with_capacity(37);
+    for seq in 1u64..=38 {
+        if seq == 13 {
+            continue;
+        }
+        let offset_ns = (seq - 1) * INTERVAL_NS;
+        let device_ts_ms = (seq - 1) * INTERVAL_MS;
+        let idx = ((seq - 1) as usize) % ch1_offsets.len();
+        let ch1 = if seq == 23 {
+            24.60
+        } else {
+            24.50 + ch1_offsets[idx]
+        };
+        let ch2 = if seq == 23 {
+            99.00
+        } else {
+            58.40 + ch2_offsets[idx]
+        };
+        let fault = if seq == 24 {
+            FaultInjection::CorruptChecksum
+        } else {
+            FaultInjection::None
+        };
+        let data = build_generic_sample_frame(&tpl, 0x01, seq, device_ts_ms, ch1, ch2, fault);
+        records.push(ReplayRecord { offset_ns, data });
+    }
+    records
 }
 
 fn write_compact_hex_upper(writer: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
@@ -228,7 +261,7 @@ struct DiagnosticPassOutput {
     raw_bytes_drained: u64,
 }
 
-fn run_grainsilo_replay_pass(
+fn run_generic_replay_pass(
     session: &SessionEngine,
     expected_frames: usize,
     expected_bytes: u64,
@@ -237,9 +270,9 @@ fn run_grainsilo_replay_pass(
     session
         .set_codec(
             ProtocolKind::CustomTemplate,
-            Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            Some(Box::new(TemplateCodec::generic_binary_example())),
         )
-        .expect("switch SessionEngine to AutoLink v2.2.0 TemplateCodec");
+        .expect("switch SessionEngine to generic binary TemplateCodec");
 
     let ui_wake = Arc::new(WakeSignal::new());
     let ui_wake_hook = Arc::clone(&ui_wake);
@@ -345,7 +378,7 @@ fn run_grainsilo_replay_pass(
     }
 }
 
-fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str) {
+fn verify_generic_diagnostic_stores(output: &DiagnosticPassOutput, label: &str) {
     assert_eq!(
         output.topology_events,
         vec![2],
@@ -353,8 +386,8 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
     );
     assert_eq!(
         output.history.len(),
-        38,
-        "{label}: expected 38 decoded frames"
+        37,
+        "{label}: expected 37 decoded frames"
     );
     assert_eq!(
         output.history.checksum_error_count(),
@@ -368,7 +401,7 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
         .find(|rec| rec.seq == Some(24))
         .expect("frame #24 must be retained in FrameHistoryStore");
     assert_eq!(bad_frame.checksum_ok, Some(false));
-    assert_eq!(bad_frame.raw_bytes.len(), AUTOLINK_SAMPLE_FRAME_BYTES);
+    assert_eq!(bad_frame.raw_bytes.len(), GENERIC_FRAME_BYTES);
     assert!(
         bad_frame.plot_values.is_empty(),
         "{label}: bad CRC frame #24 must not carry plot values"
@@ -377,7 +410,7 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
     assert_eq!(
         output.waveform.channel_count(),
         2,
-        "{label}: WaveformStore must contain 2 channels (temp/rh)"
+        "{label}: WaveformStore must contain 2 channels"
     );
     assert_eq!(
         output.waveform.total_missing_frames(),
@@ -402,7 +435,7 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
         "{label}: second gap must be #23->#25 (excluding corrupted #24)"
     );
 
-    // 36 valid READ_SAMPLE frames + 2 NaN gap sentinels = 38 slots (#24 excluded, #39 READ_INFO non-plot).
+    // 36 valid frames + 2 NaN gap sentinels = 38 slots (#24 excluded).
     assert_eq!(
         output.waveform.len(),
         38,
@@ -412,19 +445,19 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
         .waveform
         .time_bounds()
         .expect("WaveformStore must have time bounds");
-    let mut raw_rh = Vec::new();
+    let mut raw_ch2 = Vec::new();
     output
         .waveform
-        .downsample_minmax(1, t_min - 1.0, t_max + 1.0, usize::MAX, &mut raw_rh);
-    let finite_rh_count = raw_rh.iter().filter(|p| p[1].is_finite()).count();
-    let nan_rh_count = raw_rh.iter().filter(|p| p[1].is_nan()).count();
+        .downsample_minmax(1, t_min - 1.0, t_max + 1.0, usize::MAX, &mut raw_ch2);
+    let finite_ch2_count = raw_ch2.iter().filter(|p| p[1].is_finite()).count();
+    let nan_ch2_count = raw_ch2.iter().filter(|p| p[1].is_nan()).count();
     assert_eq!(
-        finite_rh_count, 36,
-        "{label}: expected 36 finite RH samples (corrupted #24 excluded)"
+        finite_ch2_count, 36,
+        "{label}: expected 36 finite CH2 samples (corrupted #24 excluded)"
     );
     assert_eq!(
-        nan_rh_count, 2,
-        "{label}: expected 2 NaN gap break sentinels in RH channel"
+        nan_ch2_count, 2,
+        "{label}: expected 2 NaN gap break sentinels in CH2"
     );
 
     // Verify snapping around #24's slot (3.450 s) never returns #24.
@@ -443,11 +476,11 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
         "{label}: corrupted frame #24 frame_id must not appear in WaveformStore"
     );
 
-    // Snap #23 (99.00%RH spike at offset 22 * 150ms = 3.300s) and cross-link back to FrameHistoryStore.
+    // Snap #23 (99.00 spike at offset 22 * 150ms = 3.300s) and cross-link back to FrameHistoryStore.
     let snapped_23 = output
         .waveform
         .snap_nearest_with_meta(1, 3.305)
-        .expect("snap_nearest_with_meta must hit #23 humidity spike");
+        .expect("snap_nearest_with_meta must hit #23 spike");
     assert!(
         (snapped_23.time_s - 3.300).abs() < 1e-6,
         "{label}: expected #23 timestamp 3.300s, got {}",
@@ -455,7 +488,7 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
     );
     assert!(
         (snapped_23.value - 99.00).abs() < 1e-9,
-        "{label}: expected #23 humidity 99.00%RH, got {}",
+        "{label}: expected #23 CH2 99.00, got {}",
         snapped_23.value
     );
     assert_eq!(snapped_23.seq, Some(23));
@@ -469,59 +502,52 @@ fn verify_grainsilo_diagnostic_stores(output: &DiagnosticPassOutput, label: &str
         .expect("FrameHistoryStore must locate #23 by frame_id");
     assert_eq!(rec_23.frame_id, frame_23_id);
     assert_eq!(rec_23.seq, Some(23));
-    assert_eq!(rec_23.raw_bytes.len(), AUTOLINK_SAMPLE_FRAME_BYTES);
+    assert_eq!(rec_23.raw_bytes.len(), GENERIC_FRAME_BYTES);
     assert_eq!(rec_23.checksum_ok, Some(true));
     assert_eq!(
         rec_23.plot_channel_names,
-        vec!["粮温 (SHT31)".to_string(), "粮湿 (SHT31)".to_string()]
+        vec!["通道 1".to_string(), "通道 2".to_string()]
     );
 
-    let status_field = rec_23
+    let ch1_field = rec_23
         .fields
         .iter()
-        .find(|f| f.name == "状态标志")
-        .expect("frame #23 must contain 状态标志 field");
-    assert_eq!(status_field.value_display, "SENSOR_ERR (1)");
-
-    let temp_field = rec_23
-        .fields
-        .iter()
-        .find(|f| f.name.contains("粮温"))
-        .expect("frame #23 must contain 粮温 field");
-    assert_eq!(temp_field.value_display, "24.60");
+        .find(|f| f.name == "通道 1")
+        .expect("frame #23 must contain 通道 1 field");
+    assert_eq!(ch1_field.value_display, "24.60");
     assert!(
-        (temp_field.numeric_value.expect("temp numeric") - 24.60).abs() < 1e-9,
-        "{label}: frame #23 temperature mismatch"
+        (ch1_field.numeric_value.expect("ch1 numeric") - 24.60).abs() < 1e-9,
+        "{label}: frame #23 CH1 mismatch"
     );
 
-    let rh_field = rec_23
+    let ch2_field = rec_23
         .fields
         .iter()
-        .find(|f| f.name.contains("粮湿"))
-        .expect("frame #23 must contain 粮湿 field");
-    assert_eq!(rh_field.value_display, "99.00");
+        .find(|f| f.name == "通道 2")
+        .expect("frame #23 must contain 通道 2 field");
+    assert_eq!(ch2_field.value_display, "99.00");
     assert!(
-        (rh_field.numeric_value.expect("rh numeric") - 99.00).abs() < 1e-9,
-        "{label}: frame #23 humidity mismatch"
+        (ch2_field.numeric_value.expect("ch2 numeric") - 99.00).abs() < 1e-9,
+        "{label}: frame #23 CH2 mismatch"
     );
 }
 
 #[test]
-fn test_m3_autolink_v22_grainsilo_full_diagnostic_loop() {
-    let demo_records = build_grainsilo_demo_records();
-    assert_eq!(demo_records.len(), 38);
+fn test_m3_generic_binary_full_diagnostic_loop() {
+    let demo_records = build_generic_diagnostic_records();
+    assert_eq!(demo_records.len(), 37);
     let expected_bytes: u64 = demo_records.iter().map(|r| r.data.len() as u64).sum();
 
-    let temp_bcrec = TempFileGuard::new("grainsilo_roundtrip", "bcrec");
+    let temp_bcrec = TempFileGuard::new("generic_roundtrip", "bcrec");
 
-    // Pass 1: Replay built-in 38-frame AutoLink v2.2.0 GrainSilo demo at 50x while recording .bcrec.
+    // Pass 1: Replay 37-frame generic binary recording at 50x while recording .bcrec.
     let pass1_cfg = ReplayConfig {
         speed: 50.0,
         loop_enabled: false,
         ..ReplayConfig::default()
     };
     let pass1_parts = open_replay_from_records(demo_records.clone(), &pass1_cfg)
-        .expect("open in-memory GrainSilo demo replay transport");
+        .expect("open in-memory generic replay transport");
     let pass1_session = SessionEngine::spawn_with_controls_and_log(
         pass1_parts,
         SessionCapacities::default(),
@@ -529,11 +555,11 @@ fn test_m3_autolink_v22_grainsilo_full_diagnostic_loop() {
             temp_bcrec.path().to_path_buf(),
         )),
     );
-    let pass1 = run_grainsilo_replay_pass(
+    let pass1 = run_generic_replay_pass(
         &pass1_session,
         demo_records.len(),
         expected_bytes,
-        "M3 Pass 1 (in-memory demo -> .bcrec)",
+        "M3 Pass 1 (in-memory generic -> .bcrec)",
     );
     assert_eq!(
         pass1_session.log_errors(),
@@ -556,15 +582,15 @@ fn test_m3_autolink_v22_grainsilo_full_diagnostic_loop() {
     let pass2_parts = open_replay_transport(&pass2_cfg)
         .expect("reload recorded .bcrec via open_replay_transport");
     let pass2_session = SessionEngine::spawn_with_controls_default(pass2_parts);
-    let pass2 = run_grainsilo_replay_pass(
+    let pass2 = run_generic_replay_pass(
         &pass2_session,
         demo_records.len(),
         expected_bytes,
         "M3 Pass 2 (reloaded .bcrec)",
     );
 
-    verify_grainsilo_diagnostic_stores(&pass1, "M3 Pass 1");
-    verify_grainsilo_diagnostic_stores(&pass2, "M3 Pass 2");
+    verify_generic_diagnostic_stores(&pass1, "M3 Pass 1");
+    verify_generic_diagnostic_stores(&pass2, "M3 Pass 2");
 
     // Byte-for-byte and decoded-record identity between Pass 1 and Pass 2.
     assert_eq!(pass1.raw_bytes_drained, pass2.raw_bytes_drained);
@@ -585,11 +611,137 @@ fn test_m3_autolink_v22_grainsilo_full_diagnostic_loop() {
     temp_bcrec.cleanup();
 
     println!(
-        "[M3 Stress 1] AutoLink v2.2.0 GrainSilo 2-pass .bcrec roundtrip: frames={}/38, crc_err={}, gaps={}, #23 snap=99.00%RH SENSOR_ERR (1), 100% byte-identical",
+        "[M3 Stress 1] Generic binary 2-pass .bcrec roundtrip: frames={}/37, crc_err={}, gaps={}, #23 snap=99.00, 100% byte-identical",
         pass2.history.len(),
         pass2.history.checksum_error_count(),
         pass2.waveform.total_missing_frames(),
     );
+}
+
+#[test]
+fn test_m3_external_autolink_v22_template_json_encode_decode_roundtrip() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/autolink-v2.2-grainsilo.template.json");
+    let json = std::fs::read_to_string(&example_path).unwrap_or_else(|err| {
+        panic!(
+            "failed to read external example template '{}': {err}",
+            example_path.display()
+        )
+    });
+    let tpl = ProtocolTemplate::from_json_str(&json)
+        .expect("external AutoLink v2.2.0 template JSON must parse and validate");
+
+    // Encode realistic AutoLink v2.2.0 frames using the generic symmetric encoder:
+    // #1 nominal SHT31 READ_SAMPLE, #23 spike + SENSOR_ERR, #24 corrupted CRC, #39 0x04 READ_INFO
+    let f1 = encode_template_frame(
+        &tpl,
+        &TemplateEncodeInput {
+            field_values: vec![
+                ("节点地址".to_string(), 1.0),
+                ("传感器类型".to_string(), 1.0),
+                ("粮温 (SHT31)".to_string(), 24.50),
+                ("粮湿 (SHT31)".to_string(), 58.40),
+                ("状态标志".to_string(), 0.0),
+            ],
+            seq: Some(1),
+            ..TemplateEncodeInput::default()
+        },
+    )
+    .expect("encode AutoLink #1");
+    let f23 = encode_template_frame(
+        &tpl,
+        &TemplateEncodeInput {
+            field_values: vec![
+                ("节点地址".to_string(), 1.0),
+                ("传感器类型".to_string(), 1.0),
+                ("粮温 (SHT31)".to_string(), 24.60),
+                ("粮湿 (SHT31)".to_string(), 99.00),
+                ("状态标志".to_string(), 1.0),
+            ],
+            seq: Some(23),
+            ..TemplateEncodeInput::default()
+        },
+    )
+    .expect("encode AutoLink #23");
+    let f24 = encode_template_frame(
+        &tpl,
+        &TemplateEncodeInput {
+            field_values: vec![
+                ("节点地址".to_string(), 1.0),
+                ("传感器类型".to_string(), 1.0),
+                ("粮温 (SHT31)".to_string(), 24.55),
+                ("粮湿 (SHT31)".to_string(), 59.00),
+                ("状态标志".to_string(), 0.0),
+            ],
+            seq: Some(24),
+            fault: FaultInjection::CorruptChecksum,
+            ..TemplateEncodeInput::default()
+        },
+    )
+    .expect("encode AutoLink #24 bad CRC");
+    let info_bytes = b"GS-SHT31-v2.2.0";
+    let f39 = encode_template_frame(
+        &tpl,
+        &TemplateEncodeInput {
+            field_values: vec![("节点地址".to_string(), 1.0), ("功能码".to_string(), 4.0)],
+            raw_byte_overrides: info_bytes
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| (5 + i, b))
+                .collect(),
+            seq: Some(39),
+            ..TemplateEncodeInput::default()
+        },
+    )
+    .expect("encode AutoLink #39 READ_INFO");
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&f1.wire_bytes);
+    stream.extend_from_slice(&f23.wire_bytes);
+    stream.extend_from_slice(&f24.wire_bytes);
+    stream.extend_from_slice(&f39.wire_bytes);
+
+    let mut codec = TemplateCodec::new(tpl).expect("build TemplateCodec from external JSON");
+    let mut events = Vec::new();
+    for &b in &stream {
+        codec.decode(&[b], 1_000_000, &mut events);
+    }
+    assert_eq!(codec.remainder_len(), 0);
+
+    let frames: Vec<&DecodedFrameRecord> = events
+        .iter()
+        .filter_map(|e| match e {
+            DecodedEvent::StructuredFrame(rec) => Some(rec.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 4);
+
+    assert_eq!(frames[0].checksum_ok, Some(true));
+    assert_eq!(frames[0].seq, Some(1));
+    assert_eq!(frames[0].plot_values, vec![24.50, 58.40]);
+
+    assert_eq!(frames[1].checksum_ok, Some(true));
+    assert_eq!(frames[1].seq, Some(23));
+    assert_eq!(frames[1].plot_values, vec![24.60, 99.00]);
+    assert_eq!(
+        frames[1]
+            .fields
+            .iter()
+            .find(|f| f.name == "状态标志")
+            .expect("status field")
+            .value_display,
+        "SENSOR_ERR (1)"
+    );
+
+    assert_eq!(frames[2].checksum_ok, Some(false));
+    assert_eq!(frames[2].seq, Some(24));
+    assert!(frames[2].plot_values.is_empty());
+
+    assert_eq!(frames[3].checksum_ok, Some(true));
+    assert_eq!(frames[3].seq, Some(39));
+    assert_eq!(frames[3].msg_type.as_deref(), Some("0x04 READ_INFO"));
+    assert!(frames[3].plot_values.is_empty());
 }
 
 struct PacingPassResult {
@@ -610,9 +762,9 @@ fn run_pacing_pass(bcrec_path: &Path, speed: f64, expected_frames: usize) -> Pac
     session
         .set_codec(
             ProtocolKind::CustomTemplate,
-            Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            Some(Box::new(TemplateCodec::generic_binary_example())),
         )
-        .expect("attach AutoLink v2.2.0 TemplateCodec for pacing test");
+        .expect("attach generic binary TemplateCodec for pacing test");
 
     let ui_wake = Arc::new(WakeSignal::new());
     let ui_wake_hook = Arc::clone(&ui_wake);
@@ -700,13 +852,22 @@ fn test_m3_replay_transport_pacing_under_two_percent_error_and_controls() {
     const TARGET_2X_SEC: f64 = 0.480;
     const MAX_REL_ERROR: f64 = 0.02;
 
-    // Construct 25 real AutoLink v2.2.0 frames spaced strictly 40 ms apart (0 ms .. 960 ms).
-    let frames: Vec<[u8; AUTOLINK_SAMPLE_FRAME_BYTES]> = (0..FRAME_COUNT)
+    // Construct 25 generic binary example frames spaced strictly 40 ms apart (0 ms .. 960 ms).
+    let tpl = ProtocolTemplate::generic_binary_example();
+    let frames: Vec<Vec<u8>> = (0..FRAME_COUNT)
         .map(|i| {
-            let seq = (i as u8) + 1;
-            let temp = 2450 + (i as i16) * 2;
-            let rh = 5800 + (i as i16) * 5;
-            build_autolink_sht31_sample_frame(AUTOLINK_PROBE_ADDR, seq, temp, rh, 0x00)
+            let seq = (i as u64) + 1;
+            let ch1 = 24.50 + (i as f64) * 0.02;
+            let ch2 = 58.00 + (i as f64) * 0.05;
+            build_generic_sample_frame(
+                &tpl,
+                0x01,
+                seq,
+                (i as u64) * INTERVAL_MS,
+                ch1,
+                ch2,
+                FaultInjection::None,
+            )
         })
         .collect();
     let record_refs: Vec<(u64, &[u8])> = frames
@@ -781,7 +942,7 @@ fn test_m3_replay_transport_pacing_under_two_percent_error_and_controls() {
     ctrl_session
         .set_codec(
             ProtocolKind::CustomTemplate,
-            Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            Some(Box::new(TemplateCodec::generic_binary_example())),
         )
         .expect("attach TemplateCodec for controls test");
 
@@ -938,11 +1099,11 @@ fn test_m3_replay_transport_pacing_under_two_percent_error_and_controls() {
 #[test]
 fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
     // =========================================================================
-    // Part A: 10,000 valid 20B AutoLink v2.2.0 frames (200 KB) with non-aligned
+    // Part A: 10,000 valid 15B generic binary frames (150 KB) with non-aligned
     // cross-frame chunk splits and 20 intentional sequence jumps (every 500 frames).
     // =========================================================================
     const TOTAL_FRAMES: usize = 10_000;
-    const EXPECTED_BYTES: u64 = (TOTAL_FRAMES * AUTOLINK_SAMPLE_FRAME_BYTES) as u64;
+    const EXPECTED_BYTES: u64 = (TOTAL_FRAMES * GENERIC_FRAME_BYTES) as u64;
     const EXPECTED_GAPS: u64 = 20;
     const MAX_IN_FLIGHT_FRAMES: usize = 1_024;
 
@@ -951,9 +1112,9 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
     session
         .set_codec(
             ProtocolKind::CustomTemplate,
-            Some(Box::new(TemplateCodec::autolink_v22_grainsilo())),
+            Some(Box::new(TemplateCodec::generic_binary_example())),
         )
-        .expect("switch SessionEngine to AutoLink v2.2.0 TemplateCodec");
+        .expect("switch SessionEngine to generic binary TemplateCodec");
 
     let ui_wake = Arc::new(WakeSignal::new());
     let ui_wake_hook = Arc::clone(&ui_wake);
@@ -961,19 +1122,28 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
         ui_wake_hook.notify();
     })));
 
-    // Build 200 KB wire stream upfront; skip 1 sequence number at i = 250, 750, ..., 9750
+    // Build 150 KB wire stream upfront; skip 1 sequence number at i = 250, 750, ..., 9750
     // (exactly 20 gaps spaced 500 frames apart, exercising u8 mod-256 wraparound).
-    let mut wire_stream = Vec::with_capacity(TOTAL_FRAMES * AUTOLINK_SAMPLE_FRAME_BYTES);
-    let mut seq: u8 = 0;
+    let tpl = ProtocolTemplate::generic_binary_example();
+    let mut wire_stream = Vec::with_capacity(TOTAL_FRAMES * GENERIC_FRAME_BYTES);
+    let mut seq: u64 = 0;
     for i in 0..TOTAL_FRAMES {
         if i % 500 == 250 {
-            seq = seq.wrapping_add(1);
+            seq = (seq + 1) % 256;
         }
-        let temp = 2400 + ((i % 200) as i16) - 100;
-        let rh = 5500 + ((i % 300) as i16);
-        let frame = build_autolink_sht31_sample_frame(AUTOLINK_PROBE_ADDR, seq, temp, rh, 0x00);
+        let ch1 = 24.00 + ((i % 200) as f64 - 100.0) * 0.01;
+        let ch2 = 55.00 + ((i % 300) as f64) * 0.01;
+        let frame = build_generic_sample_frame(
+            &tpl,
+            0x01,
+            seq,
+            (i as u64) * 10,
+            ch1,
+            ch2,
+            FaultInjection::None,
+        );
         wire_stream.extend_from_slice(&frame);
-        seq = seq.wrapping_add(1);
+        seq = (seq + 1) % 256;
     }
     assert_eq!(wire_stream.len() as u64, EXPECTED_BYTES);
 
@@ -987,14 +1157,14 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
     let ui_wake_for_producer = Arc::clone(&ui_wake);
 
     let producer = std::thread::spawn(move || {
-        // Non-20B-aligned chunk sizes split headers, length fields, payloads, and CRCs across chunks.
+        // Non-15B-aligned chunk sizes split headers, length fields, payloads, and CRCs across chunks.
         const CHUNK_SIZES: [usize; 4] = [317, 523, 731, 419];
         let mut offset = 0usize;
         let mut step = 0usize;
         let deadline = Instant::now() + STRESS_TIMEOUT;
 
         while offset < wire_stream.len() {
-            let sent_frames_upper = offset.div_ceil(AUTOLINK_SAMPLE_FRAME_BYTES);
+            let sent_frames_upper = offset.div_ceil(GENERIC_FRAME_BYTES);
             while sent_frames_upper.saturating_sub(consumed_for_producer.load(Ordering::Acquire))
                 >= MAX_IN_FLIGHT_FRAMES
             {
@@ -1029,7 +1199,7 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
     {
         assert!(
             Instant::now() < deadline,
-            "Part A 10k AutoLink stress timed out (frames={}/{TOTAL_FRAMES}, rx_bytes={}/{EXPECTED_BYTES}, stats={:?})",
+            "Part A 10k generic binary stress timed out (frames={}/{TOTAL_FRAMES}, rx_bytes={}/{EXPECTED_BYTES}, stats={:?})",
             frame_history.len(),
             session.stats().rx_bytes,
             session.stats()
@@ -1046,7 +1216,7 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
                 panic!("Part A: unexpected WaveformBatch during CustomTemplate stream");
             }
             DecodedEvent::CodecWarning(msg) => {
-                panic!("Part A: unexpected CodecWarning during clean AutoLink stream: {msg}");
+                panic!("Part A: unexpected CodecWarning during clean generic binary stream: {msg}");
             }
         });
 
@@ -1087,10 +1257,10 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
     assert_eq!(waveform_store.channel_count(), 2);
     assert_eq!(waveform_store.total_missing_frames(), EXPECTED_GAPS);
     assert_eq!(waveform_store.gaps().len(), EXPECTED_GAPS as usize);
-    assert_no_transport_errors(&session, "M3 Part A (10k AutoLink)");
+    assert_no_transport_errors(&session, "M3 Part A (10k generic binary)");
 
     println!(
-        "[M3 Stress 3A] 10,000 AutoLink frames ({EXPECTED_BYTES} B, non-aligned chunks): decode_errors={}, waveform_dropped={}, rx_dropped={}, history={}, missing_frames={}",
+        "[M3 Stress 3A] 10,000 generic binary frames ({EXPECTED_BYTES} B, non-aligned chunks): decode_errors={}, waveform_dropped={}, rx_dropped={}, history={}, missing_frames={}",
         stats.decode_errors,
         stats.waveform_dropped,
         stats.rx_dropped,
