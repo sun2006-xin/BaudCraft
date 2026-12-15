@@ -4,15 +4,21 @@
 //! wire-format streams from any user-defined [`ProtocolTemplate`] without duplicating framing or
 //! checksum logic.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use baudcraft_core::{
     ByteEndian, ChecksumKind, FieldDataType, FieldRole, FrameLengthMode, LengthFieldWidth,
     MAX_WAVEFORM_CHANNELS, ProtocolTemplate, TemplateField,
 };
 
+use crate::MAX_REMAINDER_BYTES;
 use crate::checksum::{crc16_ccitt, crc16_modbus, sum8, xor8};
 use crate::justfloat::JUSTFLOAT_TAIL;
+
+/// Exact IEEE 754 `f64` value equal to `2^64` (`u64::MAX as f64` rounds up to this value).
+const U64_MAX_PLUS_ONE_F64: f64 = 18_446_744_073_709_551_616.0;
 
 /// Fault injection mode applied when generating simulated wire bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -60,13 +66,50 @@ pub struct EncodedFramePreview {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ResolvedFieldValue {
+    /// Physical value inverse-scaled via `(phys - bias) / scale`.
+    Physical(f64),
+    /// Raw non-negative integer sequence value written directly (bypassing scale/bias) to stay
+    /// 100% symmetric with [`crate::TemplateCodec`]'s integer sequence extraction.
+    RawSequence(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldProtection {
+    Allowed,
+    OverlapsHeader,
+    OverlapsLengthField,
+}
+
+struct PreparedField {
+    explicit_value: Option<ResolvedFieldValue>,
+    resolve_warnings: Vec<String>,
+    protection: FieldProtection,
+    field_end: usize,
+}
+
+#[inline]
+fn ranges_overlap(a_start: usize, a_end: usize, b: &Range<usize>) -> bool {
+    a_start < b.end && b.start < a_end
+}
+
 /// Encodes a single binary protocol frame matching `template` and applies any requested
 /// [`FaultInjection`].
 ///
 /// # Sequence & Fault Conventions
 /// - For fields with [`FieldRole::Sequence`], `input.seq` takes precedence over `field_values`.
-/// - [`FaultInjection::SkipSequence(k)`] adds `k` to the base sequence value and applies
-///   `template.seq_modulus` (if configured) before writing the wire bytes.
+/// - [`FaultInjection::SkipSequence(k)`] adds `k` to the base sequence value using overflow-safe
+///   `u128` modular arithmetic under `template.seq_modulus` (if configured) before writing wire
+///   bytes.
+///
+/// # Precedence & Protected Regions
+/// - Frame header (`0..header.len()`) and variable length field (`LengthField`) bytes are strictly
+///   protected: any overlapping `raw_byte_overrides` or `TemplateField` writes are skipped with a
+///   clear warning.
+/// - Valid `raw_byte_overrides` deterministically take precedence over `field_values` at the same
+///   byte offset, and conditional fields (`when_byte_eq`) resolve to a fixed point over the single
+///   staging buffer.
 pub fn encode_template_frame(
     template: &ProtocolTemplate,
     input: &TemplateEncodeInput,
@@ -78,18 +121,9 @@ pub fn encode_template_frame(
     let max_frame_len = template.max_frame_len();
     let max_data_end = max_frame_len.saturating_sub(checksum_len);
     let min_data_end = min_frame_len.saturating_sub(checksum_len);
-
-    let mut warnings = Vec::new();
-    let mut staging = vec![0u8; max_data_end];
-    let mut explicit = vec![false; max_data_end];
-    let mut raw_override_mask = vec![false; max_data_end];
-    let mut auto_cond_mask = vec![false; max_data_end];
-
-    // Seed header into staging buffer.
     let header_len = template.header.len();
-    staging[..header_len].copy_from_slice(&template.header);
+    let header_range = 0..header_len;
 
-    // Track length-field byte range (if any) so auto-condition population never corrupts it.
     let len_range = match template.length_mode {
         FrameLengthMode::Fixed { .. } => None,
         FrameLengthMode::LengthField { offset, width, .. } => {
@@ -97,88 +131,269 @@ pub fn encode_template_frame(
         }
     };
 
-    // Pass 1: Apply explicit raw byte overrides within the maximum non-checksum region.
-    let mut required_data_end = min_data_end;
+    let mut warnings = Vec::new();
+
+    // Step 1: Validate & deduplicate `raw_byte_overrides` (last override wins per offset).
+    // Strictly reject overrides hitting frame header, LengthField, or checksum/out-of-bounds area.
+    let mut valid_overrides: BTreeMap<usize, u8> = BTreeMap::new();
     for &(offset, val) in &input.raw_byte_overrides {
+        if offset < header_len {
+            warnings.push(format!(
+                "原始字节覆盖 offset={offset} 命中帧头区域 (0..{header_len})，已跳过"
+            ));
+            continue;
+        }
+        if let Some(ref lr) = len_range
+            && lr.contains(&offset)
+        {
+            warnings.push(format!(
+                "原始字节覆盖 offset={offset} 命中长度字段区域 ({}..{})，已跳过",
+                lr.start, lr.end
+            ));
+            continue;
+        }
         if offset >= max_data_end {
             warnings.push(format!(
                 "忽略越界或落入校验区的原始字节覆盖：偏移 {offset} >= 非校验区上限 {max_data_end}"
             ));
             continue;
         }
-        staging[offset] = val;
-        explicit[offset] = true;
-        raw_override_mask[offset] = true;
-        required_data_end = required_data_end.max(offset.saturating_add(1));
+        valid_overrides.insert(offset, val);
     }
 
-    // Pass 2: Pre-evaluate unconditional fields that have explicit inputs so condition bytes
-    // driven by fields like `功能码` (MsgType) are visible before resolving conditional fields.
+    // Pre-resolve explicit field values and classify protected-region overlaps once.
+    let mut prepared = Vec::with_capacity(template.fields.len());
     for field in &template.fields {
-        if field.when_byte_eq.is_some() {
-            continue;
+        let field_end = field.offset.saturating_add(field.data_type.byte_len());
+        let protection = if ranges_overlap(field.offset, field_end, &header_range) {
+            FieldProtection::OverlapsHeader
+        } else if len_range
+            .as_ref()
+            .is_some_and(|lr| ranges_overlap(field.offset, field_end, lr))
+        {
+            FieldProtection::OverlapsLengthField
+        } else {
+            FieldProtection::Allowed
+        };
+
+        let mut resolve_warnings = Vec::new();
+        let explicit_value =
+            resolve_explicit_field_value(field, template, input, &mut resolve_warnings)?;
+        prepared.push(PreparedField {
+            explicit_value,
+            resolve_warnings,
+            protection,
+            field_end,
+        });
+    }
+
+    // Step 2: Single-truth fixed-point staging resolution.
+    // Conditional fields react to both earlier/chained field writes and `valid_overrides`,
+    // while `valid_overrides` deterministically win over field values on every iteration.
+    let mut staging = vec![0u8; max_data_end];
+    staging[..header_len].copy_from_slice(&template.header);
+    for (&off, &val) in &valid_overrides {
+        staging[off] = val;
+    }
+
+    let mut auto_cond: BTreeMap<usize, u8> = BTreeMap::new();
+    let max_iters = template.fields.len().saturating_add(2);
+    let mut final_field_warnings = Vec::new();
+
+    for _ in 0..max_iters {
+        let mut next_staging = vec![0u8; max_data_end];
+        let mut explicit_written = vec![false; max_data_end];
+        let mut iter_field_warnings = Vec::new();
+
+        next_staging[..header_len].copy_from_slice(&template.header);
+        for (&off, &val) in &auto_cond {
+            next_staging[off] = val;
         }
-        if let Some(phys) = resolve_explicit_field_phys(field, template, input)? {
-            let mut tmp_warnings = Vec::new();
-            let encoded_bytes = encode_field_bytes(field, phys, &mut tmp_warnings)?;
-            let end = field.offset.saturating_add(encoded_bytes.len());
-            if end <= max_data_end {
-                staging[field.offset..end].copy_from_slice(&encoded_bytes);
-                for flag in &mut explicit[field.offset..end] {
+
+        let cond_matched: Vec<bool> = template
+            .fields
+            .iter()
+            .map(|field| match field.when_byte_eq {
+                None => true,
+                Some((cond_off, cond_val)) => {
+                    cond_off < max_data_end && staging[cond_off] == cond_val
+                }
+            })
+            .collect();
+
+        // Sub-pass A: Write active allowed fields with explicit inputs.
+        for ((field, prep), &matched) in template
+            .fields
+            .iter()
+            .zip(prepared.iter())
+            .zip(cond_matched.iter())
+        {
+            if !matched
+                || prep.protection != FieldProtection::Allowed
+                || prep.field_end > max_data_end
+            {
+                continue;
+            }
+            if let Some(val) = prep.explicit_value {
+                let encoded = encode_resolved_field_bytes(field, val, &mut iter_field_warnings)?;
+                next_staging[field.offset..prep.field_end].copy_from_slice(&encoded);
+                for flag in &mut explicit_written[field.offset..prep.field_end] {
                     *flag = true;
                 }
             }
         }
+
+        // Sub-pass B: Write active allowed fields without explicit inputs, preserving bytes
+        // controlled by `valid_overrides`, `auto_cond`, or explicit field writes.
+        for ((field, prep), &matched) in template
+            .fields
+            .iter()
+            .zip(prepared.iter())
+            .zip(cond_matched.iter())
+        {
+            if !matched
+                || prep.protection != FieldProtection::Allowed
+                || prep.field_end > max_data_end
+                || prep.explicit_value.is_some()
+            {
+                continue;
+            }
+            let protected = (field.offset..prep.field_end).any(|idx| {
+                valid_overrides.contains_key(&idx)
+                    || auto_cond.contains_key(&idx)
+                    || explicit_written[idx]
+            });
+            if protected {
+                continue;
+            }
+            let encoded = encode_resolved_field_bytes(
+                field,
+                default_field_value(field),
+                &mut iter_field_warnings,
+            )?;
+            next_staging[field.offset..prep.field_end].copy_from_slice(&encoded);
+        }
+
+        // Sub-pass C: Apply valid raw byte overrides ON TOP so raw overrides always win over
+        // field values deterministically.
+        for (&off, &val) in &valid_overrides {
+            next_staging[off] = val;
+        }
+
+        // Sub-pass D: Auto-populate condition bytes for explicitly supplied conditional fields
+        // whose condition byte is not protected, not owned by an inactive or explicitly supplied
+        // field, and not already explicitly controlled.
+        let mut added_auto_cond = false;
+        for (field, prep) in template.fields.iter().zip(prepared.iter()) {
+            let Some((cond_off, cond_val)) = field.when_byte_eq else {
+                continue;
+            };
+            if prep.explicit_value.is_none() || prep.protection != FieldProtection::Allowed {
+                continue;
+            }
+            if cond_off >= max_data_end || next_staging[cond_off] == cond_val {
+                continue;
+            }
+            let overlaps_len = len_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&cond_off));
+            let blocked_by_field = template
+                .fields
+                .iter()
+                .zip(prepared.iter())
+                .zip(cond_matched.iter())
+                .any(|((f, p), &matched)| {
+                    cond_off >= f.offset
+                        && cond_off < p.field_end
+                        && (!matched || p.explicit_value.is_some())
+                });
+            if cond_off >= header_len
+                && !overlaps_len
+                && !blocked_by_field
+                && !valid_overrides.contains_key(&cond_off)
+                && !explicit_written[cond_off]
+                && !auto_cond.contains_key(&cond_off)
+            {
+                auto_cond.insert(cond_off, cond_val);
+                next_staging[cond_off] = cond_val;
+                added_auto_cond = true;
+            }
+        }
+
+        final_field_warnings = iter_field_warnings;
+        if next_staging == staging && !added_auto_cond {
+            break;
+        }
+        staging = next_staging;
     }
 
-    // Pass 3: Auto-populate condition bytes for explicitly supplied conditional fields whenever
-    // the condition byte has not already been explicitly fixed by overrides or earlier fields.
-    for field in &template.fields {
-        let Some((cond_off, cond_val)) = field.when_byte_eq else {
-            continue;
-        };
-        if resolve_explicit_field_phys(field, template, input)?.is_none() {
+    // Step 3: Compute final `required_data_end` and emit per-field diagnostic warnings once.
+    let mut required_data_end = min_data_end;
+    for &off in valid_overrides.keys() {
+        required_data_end = required_data_end.max(off.saturating_add(1));
+    }
+    for &off in auto_cond.keys() {
+        required_data_end = required_data_end.max(off.saturating_add(1));
+    }
+
+    for (field, prep) in template.fields.iter().zip(prepared.iter()) {
+        if let Some((cond_off, cond_val)) = field.when_byte_eq {
+            if cond_off >= max_data_end {
+                warnings.push(format!(
+                    "跳过条件字段 '{}'：条件字节偏移 {cond_off} 超出非校验区上限 {max_data_end}",
+                    field.name
+                ));
+                continue;
+            }
+            if staging[cond_off] != cond_val {
+                if prep.explicit_value.is_some() {
+                    let actual = staging[cond_off];
+                    warnings.push(format!(
+                        "跳过条件字段 '{}'：条件字节 [{cond_off}] = 0x{actual:02X} != 0x{cond_val:02X}",
+                        field.name
+                    ));
+                }
+                continue;
+            }
+        }
+
+        match prep.protection {
+            FieldProtection::OverlapsHeader => {
+                warnings.push(format!(
+                    "跳过与帧头区域 (0..{header_len}) 重叠的字段 '{}' ({}..{})",
+                    field.name, field.offset, prep.field_end
+                ));
+                continue;
+            }
+            FieldProtection::OverlapsLengthField => {
+                if let Some(ref lr) = len_range {
+                    warnings.push(format!(
+                        "跳过与长度字段区域 ({}..{}) 重叠的字段 '{}' ({}..{})",
+                        lr.start, lr.end, field.name, field.offset, prep.field_end
+                    ));
+                }
+                continue;
+            }
+            FieldProtection::Allowed => {}
+        }
+
+        if prep.field_end > max_data_end {
+            warnings.push(format!(
+                "跳过越界字段 '{}' ({}..{} 超出数据区 {max_data_end})",
+                field.name, field.offset, prep.field_end
+            ));
             continue;
         }
-        if cond_off >= max_data_end {
-            continue;
-        }
-        if staging[cond_off] == cond_val {
-            continue;
-        }
-        let overlaps_len = len_range
-            .as_ref()
-            .is_some_and(|range| range.contains(&cond_off));
-        if !explicit[cond_off] && cond_off >= header_len && !overlaps_len {
-            staging[cond_off] = cond_val;
-            explicit[cond_off] = true;
-            auto_cond_mask[cond_off] = true;
+
+        warnings.extend(prep.resolve_warnings.iter().cloned());
+        required_data_end = required_data_end.max(prep.field_end);
+        if let Some((cond_off, _)) = field.when_byte_eq {
             required_data_end = required_data_end.max(cond_off.saturating_add(1));
         }
     }
+    warnings.extend(final_field_warnings);
 
-    // Pass 4: Determine active fields and compute required non-checksum frame end.
-    let mut active_fields = Vec::with_capacity(template.fields.len());
-    for field in &template.fields {
-        if let Some((cond_off, cond_val)) = field.when_byte_eq
-            && (cond_off >= max_data_end || staging[cond_off] != cond_val)
-        {
-            if resolve_explicit_field_phys(field, template, input)?.is_some() {
-                let actual = staging.get(cond_off).copied().unwrap_or(0);
-                warnings.push(format!(
-                    "跳过条件字段 '{}'：条件字节 [{cond_off}] = 0x{actual:02X} != 0x{cond_val:02X}",
-                    field.name
-                ));
-            }
-            active_fields.push(false);
-            continue;
-        }
-        let field_end = field.offset.saturating_add(field.data_type.byte_len());
-        required_data_end = required_data_end.max(field_end);
-        active_fields.push(true);
-    }
-
-    // Determine final frame length and payload length.
+    // Step 4: Determine final frame length and construct `clean_bytes` directly from `staging`.
     let (total_len, payload_len_opt) = match template.length_mode {
         FrameLengthMode::Fixed { total_bytes } => (total_bytes, None),
         FrameLengthMode::LengthField {
@@ -207,58 +422,8 @@ pub fn encode_template_frame(
 
     let data_end = total_len.saturating_sub(checksum_len);
     let mut buf = vec![0u8; total_len];
-
-    // Write header.
+    buf[..data_end].copy_from_slice(&staging[..data_end]);
     buf[..header_len].copy_from_slice(&template.header);
-
-    // Apply raw byte overrides inside final non-checksum region.
-    for &(offset, val) in &input.raw_byte_overrides {
-        if offset < data_end {
-            buf[offset] = val;
-        }
-    }
-
-    // Apply any auto-populated condition bytes.
-    for offset in 0..data_end {
-        if auto_cond_mask[offset] {
-            buf[offset] = staging[offset];
-        }
-    }
-
-    // Write active fields.
-    for (field, &is_active) in template.fields.iter().zip(active_fields.iter()) {
-        if !is_active {
-            continue;
-        }
-        let field_len = field.data_type.byte_len();
-        let field_end = field.offset.saturating_add(field_len);
-        if field_end > data_end {
-            warnings.push(format!(
-                "跳过越界字段 '{}' ({}..{} 超出数据区 {data_end})",
-                field.name, field.offset, field_end
-            ));
-            continue;
-        }
-
-        let explicit_phys = resolve_explicit_field_phys(field, template, input)?;
-        let phys = match explicit_phys {
-            Some(v) => v,
-            None => {
-                // If caller set raw byte overrides or an auto-populated condition byte inside
-                // this field's byte range without supplying a field value, preserve those bytes
-                // instead of clobbering them with default 0.0.
-                let protected = (field.offset..field_end)
-                    .any(|idx| raw_override_mask[idx] || auto_cond_mask[idx]);
-                if protected {
-                    continue;
-                }
-                0.0
-            }
-        };
-
-        let encoded_bytes = encode_field_bytes(field, phys, &mut warnings)?;
-        buf[field.offset..field_end].copy_from_slice(&encoded_bytes);
-    }
 
     // Backfill variable length field automatically.
     if let (
@@ -333,16 +498,67 @@ fn find_field_value(field_values: &[(String, f64)], name: &str) -> Option<f64> {
         .find_map(|(k, v)| (k == name).then_some(*v))
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn resolve_explicit_field_phys(
+fn default_field_value(field: &TemplateField) -> ResolvedFieldValue {
+    if field.role == FieldRole::Sequence
+        && !matches!(field.data_type, FieldDataType::F32 | FieldDataType::F64)
+    {
+        ResolvedFieldValue::RawSequence(0)
+    } else {
+        ResolvedFieldValue::Physical(0.0)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn clamp_sequence_f64(field: &TemplateField, v: f64, warnings: &mut Vec<String>) -> u64 {
+    if !v.is_finite() {
+        if v.is_infinite() && v.is_sign_positive() {
+            warnings.push(format!(
+                "序号字段 '{}' 的输入值 {v} 非有限数值，已钳位至 {}",
+                field.name,
+                u64::MAX
+            ));
+            return u64::MAX;
+        }
+        warnings.push(format!(
+            "序号字段 '{}' 的输入值 {v} 非有限数值，已钳位至 0",
+            field.name
+        ));
+        return 0;
+    }
+    if v < 0.0 {
+        warnings.push(format!(
+            "序号字段 '{}' 的输入值 {v} 小于 0，已钳位至 0",
+            field.name
+        ));
+        return 0;
+    }
+    if v >= U64_MAX_PLUS_ONE_F64 {
+        warnings.push(format!(
+            "序号字段 '{}' 的输入值 {v} 超出 u64 上限，已钳位至 {}",
+            field.name,
+            u64::MAX
+        ));
+        return u64::MAX;
+    }
+    let rounded = v.round();
+    if rounded >= U64_MAX_PLUS_ONE_F64 {
+        warnings.push(format!(
+            "序号字段 '{}' 的输入值 {v} 超出 u64 上限，已钳位至 {}",
+            field.name,
+            u64::MAX
+        ));
+        return u64::MAX;
+    }
+    rounded as u64
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn resolve_explicit_field_value(
     field: &TemplateField,
     template: &ProtocolTemplate,
     input: &TemplateEncodeInput,
-) -> Result<Option<f64>, String> {
+    warnings: &mut Vec<String>,
+) -> Result<Option<ResolvedFieldValue>, String> {
     match field.role {
         FieldRole::Sequence => {
             let skip = match input.fault {
@@ -352,14 +568,7 @@ fn resolve_explicit_field_phys(
             let base_opt = if let Some(seq) = input.seq {
                 Some(seq)
             } else if let Some(v) = find_field_value(&input.field_values, &field.name) {
-                if !v.is_finite() {
-                    return Err(format!("序号字段 '{}' 的输入值 {v} 非有限数值", field.name));
-                }
-                if v >= 0.0 && v <= (u64::MAX as f64) {
-                    Some(v.round() as u64)
-                } else {
-                    return Ok(Some(v + (skip as f64)));
-                }
+                Some(clamp_sequence_f64(field, v, warnings))
             } else if skip > 0 {
                 Some(0)
             } else {
@@ -369,16 +578,23 @@ fn resolve_explicit_field_phys(
             let Some(base) = base_opt else {
                 return Ok(None);
             };
-            let effective = if let Some(modulus) = template.seq_modulus {
-                ((base % modulus).saturating_add(skip % modulus)) % modulus
-            } else {
-                base.saturating_add(skip)
+            let effective = match template.seq_modulus {
+                Some(modulus) if modulus > 0 => {
+                    let m = u128::from(modulus);
+                    let sum = u128::from(base % modulus) + u128::from(skip % modulus);
+                    (sum % m) as u64
+                }
+                _ => base.saturating_add(skip),
             };
-            Ok(Some(effective as f64))
+            if matches!(field.data_type, FieldDataType::F32 | FieldDataType::F64) {
+                Ok(Some(ResolvedFieldValue::Physical(effective as f64)))
+            } else {
+                Ok(Some(ResolvedFieldValue::RawSequence(effective)))
+            }
         }
         FieldRole::DeviceTimestampMs => {
             if let Some(ts_ms) = input.device_ts_ms {
-                return Ok(Some(ts_ms as f64));
+                return Ok(Some(ResolvedFieldValue::Physical(ts_ms as f64)));
             }
             if let Some(v) = find_field_value(&input.field_values, &field.name) {
                 if !v.is_finite() {
@@ -387,7 +603,7 @@ fn resolve_explicit_field_phys(
                         field.name
                     ));
                 }
-                return Ok(Some(v));
+                return Ok(Some(ResolvedFieldValue::Physical(v)));
             }
             Ok(None)
         }
@@ -396,9 +612,89 @@ fn resolve_explicit_field_phys(
                 if !v.is_finite() {
                     return Err(format!("字段 '{}' 的物理值 {v} 非有限数值", field.name));
                 }
-                return Ok(Some(v));
+                return Ok(Some(ResolvedFieldValue::Physical(v)));
             }
             Ok(None)
+        }
+    }
+}
+
+fn encode_resolved_field_bytes(
+    field: &TemplateField,
+    value: ResolvedFieldValue,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u8>, String> {
+    match value {
+        ResolvedFieldValue::Physical(phys) => encode_field_bytes(field, phys, warnings),
+        ResolvedFieldValue::RawSequence(seq) => Ok(encode_raw_sequence_bytes(field, seq, warnings)),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn encode_raw_sequence_bytes(
+    field: &TemplateField,
+    seq: u64,
+    warnings: &mut Vec<String>,
+) -> Vec<u8> {
+    let clamp_u64 = |max_val: u64, warnings: &mut Vec<String>| -> u64 {
+        if seq > max_val {
+            warnings.push(format!(
+                "字段 '{}' 原始序号值 {seq} 高于 {:?} 上限 {max_val}，已钳位",
+                field.name, field.data_type
+            ));
+            max_val
+        } else {
+            seq
+        }
+    };
+
+    match field.data_type {
+        FieldDataType::U8 => vec![clamp_u64(u64::from(u8::MAX), warnings) as u8],
+        FieldDataType::I8 => {
+            let v = clamp_u64(i8::MAX as u64, warnings) as i8;
+            v.to_be_bytes().to_vec()
+        }
+        FieldDataType::U16 => {
+            let v = clamp_u64(u64::from(u16::MAX), warnings) as u16;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
+        }
+        FieldDataType::I16 => {
+            let v = clamp_u64(i16::MAX as u64, warnings) as i16;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
+        }
+        FieldDataType::U32 => {
+            let v = clamp_u64(u64::from(u32::MAX), warnings) as u32;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
+        }
+        FieldDataType::I32 => {
+            let v = clamp_u64(i32::MAX as u64, warnings) as i32;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
+        }
+        FieldDataType::F32 => {
+            let v = seq as f32;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
+        }
+        FieldDataType::F64 => {
+            let v = seq as f64;
+            match field.endian {
+                ByteEndian::Big => v.to_be_bytes().to_vec(),
+                ByteEndian::Little => v.to_le_bytes().to_vec(),
+            }
         }
     }
 }
@@ -585,18 +881,34 @@ pub fn encode_firewater_line(channels: &[f64], prefix: Option<&str>) -> Result<V
         ));
     }
 
-    let mut line = String::with_capacity(channels.len().saturating_mul(10).saturating_add(16));
-    if let Some(raw_prefix) = prefix {
-        let trimmed = raw_prefix.trim();
-        if !trimmed.is_empty() {
-            if trimmed.contains([':', '\n', '\r']) {
-                return Err(format!(
-                    "FireWater 编码失败：前缀 \"{trimmed}\" 不能包含 ':' 或换行符"
-                ));
-            }
-            line.push_str(trimmed);
-            line.push(':');
+    let sanitized_prefix = if let Some(raw_prefix) = prefix {
+        if raw_prefix
+            .chars()
+            .any(|c| matches!(c, ':' | ',' | '\n' | '\r') || c.is_control())
+        {
+            return Err("FireWater 编码失败：前缀不能包含 ':'、','、换行符或控制字符".to_string());
         }
+        let trimmed = raw_prefix.trim_matches([' ', '\t']);
+        if trimmed.len() >= MAX_REMAINDER_BYTES {
+            return Err(format!(
+                "FireWater 编码失败：前缀长度 {} 字节超过解码器行上限 {MAX_REMAINDER_BYTES} 字节",
+                trimmed.len()
+            ));
+        }
+        (!trimmed.is_empty()).then_some(trimmed)
+    } else {
+        None
+    };
+
+    let mut line = String::with_capacity(
+        sanitized_prefix
+            .map_or(0, |p| p.len().saturating_add(1))
+            .saturating_add(channels.len().saturating_mul(10))
+            .saturating_add(16),
+    );
+    if let Some(p) = sanitized_prefix {
+        line.push_str(p);
+        line.push(':');
     }
 
     for (idx, &v) in channels.iter().enumerate() {
@@ -612,8 +924,19 @@ pub fn encode_firewater_line(channels: &[f64], prefix: Option<&str>) -> Result<V
         let normalized = if v == 0.0 { 0.0 } else { v };
         write!(&mut line, "{normalized}")
             .map_err(|err| format!("FireWater 格式化通道数值失败: {err}"))?;
+        if line.len() >= MAX_REMAINDER_BYTES {
+            return Err(format!(
+                "FireWater 编码失败：输出行长度超过解码器上限 {MAX_REMAINDER_BYTES} 字节"
+            ));
+        }
     }
     line.push('\n');
+    if line.len() > MAX_REMAINDER_BYTES {
+        return Err(format!(
+            "FireWater 编码失败：输出行长度 {} 字节超过解码器上限 {MAX_REMAINDER_BYTES} 字节",
+            line.len()
+        ));
+    }
     Ok(line.into_bytes())
 }
 
@@ -1256,5 +1579,568 @@ mod tests {
         assert!(encode_justfloat_frame(&[f64::NAN]).is_err());
         assert!(encode_justfloat_frame(&[f64::MAX]).is_err());
         assert!(encode_justfloat_frame(&vec![1.0; MAX_WAVEFORM_CHANNELS + 1]).is_err());
+    }
+
+    #[test]
+    fn test_protected_header_and_length_field_guards_for_overrides_and_fields() {
+        // 1. raw_byte_overrides targeting header (0..2) and LengthField (4..5) must be skipped
+        //    with warnings while preserving header and length integrity.
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let encoded = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("节点地址".to_string(), 7.0), ("通道 1".to_string(), 12.50)],
+                raw_byte_overrides: vec![(0, 0x00), (1, 0xFF), (4, 0x99)],
+                seq: Some(9),
+                device_ts_ms: Some(500),
+                fault: FaultInjection::None,
+            },
+        )
+        .expect("encode with protected overrides");
+
+        assert!(
+            encoded
+                .warnings
+                .iter()
+                .any(|w| w.contains("offset=0") && w.contains("帧头区域")),
+            "expected header warning for offset=0, got: {:?}",
+            encoded.warnings
+        );
+        assert!(
+            encoded
+                .warnings
+                .iter()
+                .any(|w| w.contains("offset=1") && w.contains("帧头区域")),
+            "expected header warning for offset=1, got: {:?}",
+            encoded.warnings
+        );
+        assert!(
+            encoded
+                .warnings
+                .iter()
+                .any(|w| w.contains("offset=4") && w.contains("长度字段区域")),
+            "expected length-field warning for offset=4, got: {:?}",
+            encoded.warnings
+        );
+        assert_eq!(&encoded.clean_bytes[0..2], &[0xAA, 0x55]);
+        assert_eq!(encoded.clean_bytes[4], 8);
+
+        let (_ev, rec) = decode_single_frame(&tpl, &encoded.wire_bytes);
+        let rec = rec.expect("decoded intact frame");
+        assert_eq!(rec.checksum_ok, Some(true));
+        assert_eq!(rec.node_id.as_deref(), Some("0x07"));
+        assert_eq!(rec.seq, Some(9));
+        assert!((rec.plot_values[0] - 12.50).abs() < 1e-9);
+
+        // 2. Template fields overlapping header (0..2) or LengthField (4..5) must be skipped
+        //    with warnings without corrupting frame framing.
+        let overlap_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "ProtectedFieldOverlap".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 4,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 7, // header(2) + pad(2) + len(1) + crc(2)
+                max_payload: 32,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![
+                TemplateField {
+                    name: "bad_header_field".to_string(),
+                    offset: 1, // 1..3 overlaps header 0..2
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "bad_len_field".to_string(),
+                    offset: 3, // 3..5 overlaps LengthField 4..5
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "good_val".to_string(),
+                    offset: 5,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        let overlap_encoded = encode_template_frame(
+            &overlap_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("bad_header_field".to_string(), 0x1122 as f64),
+                    ("bad_len_field".to_string(), 0x3344 as f64),
+                    ("good_val".to_string(), 0x0567 as f64),
+                ],
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode with overlapping fields");
+
+        assert!(
+            overlap_encoded
+                .warnings
+                .iter()
+                .any(|w| w.contains("bad_header_field") && w.contains("帧头区域")),
+            "expected header-overlap field warning, got: {:?}",
+            overlap_encoded.warnings
+        );
+        assert!(
+            overlap_encoded
+                .warnings
+                .iter()
+                .any(|w| w.contains("bad_len_field") && w.contains("长度字段区域")),
+            "expected length-overlap field warning, got: {:?}",
+            overlap_encoded.warnings
+        );
+        assert_eq!(&overlap_encoded.clean_bytes[0..2], &[0xAA, 0x55]);
+        assert_eq!(overlap_encoded.clean_bytes[4], 2); // only good_val (2B) in payload
+        let (_ev2, rec2) = decode_single_frame(&overlap_tpl, &overlap_encoded.wire_bytes);
+        let rec2 = rec2.expect("decoded overlap-guarded frame");
+        assert_eq!(rec2.checksum_ok, Some(true));
+        assert_eq!(rec2.plot_values, vec![f64::from(0x0567u16)]);
+    }
+
+    #[test]
+    fn test_when_byte_eq_zero_past_min_and_field_end_extends_frame_for_symmetric_decode() {
+        let tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "CondZeroExtend".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 5, // header(2) + len(1) + crc(2) => min_data_end = 3
+                max_payload: 32,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![TemplateField {
+                name: "cond_zero_field".to_string(),
+                offset: 3, // field_end = 4
+                data_type: FieldDataType::U8,
+                endian: ByteEndian::Big,
+                scale: 1.0,
+                bias: 0.0,
+                unit: String::new(),
+                role: FieldRole::PlotChannel,
+                // cond_off = 10 is strictly past both min_data_end (3) and field_end (4),
+                // and matches default zero byte 0x00.
+                when_byte_eq: Some((10, 0x00)),
+                value_labels: Vec::new(),
+            }],
+        };
+
+        let encoded = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("cond_zero_field".to_string(), 77.0)],
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode cond_zero_field");
+
+        assert!(
+            encoded.warnings.is_empty(),
+            "warnings: {:?}",
+            encoded.warnings
+        );
+        // data_end must be at least cond_off + 1 = 11 => payload_len = 11 - 3 = 8, total = 13
+        assert_eq!(encoded.clean_bytes.len(), 13);
+        assert_eq!(encoded.clean_bytes[2], 8);
+        assert_eq!(encoded.clean_bytes[3], 77);
+        assert_eq!(encoded.clean_bytes[10], 0x00);
+
+        let (_ev, rec) = decode_single_frame(&tpl, &encoded.wire_bytes);
+        let rec = rec.expect("decoded cond_zero frame");
+        assert_eq!(rec.checksum_ok, Some(true));
+        assert_eq!(rec.plot_values, vec![77.0]);
+        assert_eq!(rec.fields.len(), 1);
+        assert_eq!(rec.fields[0].name, "cond_zero_field");
+        assert_eq!(rec.fields[0].numeric_value, Some(77.0));
+    }
+
+    #[test]
+    fn test_raw_byte_override_precedence_and_chained_conditional_fixed_point() {
+        // Fields listed in reverse dependency order [C, B, A] to prove order-independent
+        // fixed-point convergence.
+        let tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "ChainedCondAndPrecedence".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 5, // header(2) + len(1) + crc(2)
+                max_payload: 32,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![
+                TemplateField {
+                    name: "field_c".to_string(),
+                    offset: 5,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: Some((4, 0x09)),
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "field_b".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: Some((3, 0x02)),
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "field_a".to_string(),
+                    offset: 3,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "word_val".to_string(),
+                    offset: 6,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        // Case 1: Chained activation A(3)=0x02 -> B(4)=0x09 -> C(5)=0x77, PLUS raw_byte_override
+        // winning over explicit `word_val` on byte 6 (duplicate override keeps last value 0xAB).
+        let enc1 = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("field_a".to_string(), 2.0),
+                    ("field_b".to_string(), 9.0),
+                    ("field_c".to_string(), 119.0),
+                    ("word_val".to_string(), f64::from(0x1234u16)),
+                ],
+                raw_byte_overrides: vec![(6, 0x99), (6, 0xAB)],
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode chained + override precedence");
+        assert!(enc1.warnings.is_empty(), "warnings: {:?}", enc1.warnings);
+        assert_eq!(&enc1.clean_bytes[3..8], &[0x02, 0x09, 0x77, 0xAB, 0x34]);
+
+        let (_ev1, rec1) = decode_single_frame(&tpl, &enc1.wire_bytes);
+        let rec1 = rec1.expect("decoded chained frame");
+        assert_eq!(rec1.checksum_ok, Some(true));
+        assert_eq!(rec1.plot_values, vec![119.0]);
+        let word = rec1
+            .fields
+            .iter()
+            .find(|f| f.name == "word_val")
+            .expect("word_val decoded");
+        assert_eq!(word.numeric_value, Some(f64::from(0xAB34u16)));
+
+        // Case 2: raw_byte_override at offset 3 overrides `field_a = 2.0` to 0x05, disabling
+        // downstream chained fields `field_b` and `field_c` deterministically.
+        let enc2 = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("field_a".to_string(), 2.0),
+                    ("field_b".to_string(), 9.0),
+                    ("field_c".to_string(), 119.0),
+                ],
+                raw_byte_overrides: vec![(3, 0x05)],
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode override breaking chain");
+        assert_eq!(enc2.clean_bytes[3], 0x05);
+        assert!(
+            enc2.warnings
+                .iter()
+                .any(|w| w.contains("field_b") && w.contains("跳过条件字段")),
+            "expected field_b skipped warning, got: {:?}",
+            enc2.warnings
+        );
+        assert!(
+            enc2.warnings
+                .iter()
+                .any(|w| w.contains("field_c") && w.contains("跳过条件字段")),
+            "expected field_c skipped warning, got: {:?}",
+            enc2.warnings
+        );
+        let (_ev2, rec2) = decode_single_frame(&tpl, &enc2.wire_bytes);
+        let rec2 = rec2.expect("decoded broken-chain frame");
+        assert_eq!(rec2.checksum_ok, Some(true));
+        assert!(rec2.plot_values.is_empty());
+    }
+
+    #[test]
+    fn test_skip_sequence_u128_modular_wrap_and_sequence_clamping() {
+        let big_mod_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "BigSeqMod".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 8 }, // 2 hdr + 4 u32 + 2 crc
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(u64::MAX),
+            fields: vec![TemplateField {
+                name: "seq".to_string(),
+                offset: 2,
+                data_type: FieldDataType::U32,
+                endian: ByteEndian::Big,
+                scale: 1.0,
+                bias: 0.0,
+                unit: String::new(),
+                role: FieldRole::Sequence,
+                when_byte_eq: None,
+                value_labels: Vec::new(),
+            }],
+        };
+
+        // ((u64::MAX - 2) + 5) % u64::MAX == 3 (would saturate/break under u64::saturating_add)
+        let wrapped = encode_template_frame(
+            &big_mod_tpl,
+            &TemplateEncodeInput {
+                seq: Some(u64::MAX - 2),
+                fault: FaultInjection::SkipSequence(5),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode u128 wrap");
+        assert!(
+            wrapped.warnings.is_empty(),
+            "warnings: {:?}",
+            wrapped.warnings
+        );
+        let (_ev, rec) = decode_single_frame(&big_mod_tpl, &wrapped.wire_bytes);
+        let rec = rec.expect("decoded u128 wrap");
+        assert_eq!(rec.seq, Some(3));
+
+        // Negative, overflowing (> u64::MAX), and non-finite sequence values via field_values
+        // must warn and clamp to [0, u64::MAX] before applying seq_modulus + SkipSequence.
+        let mod256_tpl = ProtocolTemplate::generic_binary_example();
+
+        let neg_seq = encode_template_frame(
+            &mod256_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("帧序号".to_string(), -5.0)],
+                fault: FaultInjection::SkipSequence(3),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("negative seq clamped");
+        assert!(
+            neg_seq.warnings.iter().any(|w| w.contains("小于 0")),
+            "expected negative seq warning, got: {:?}",
+            neg_seq.warnings
+        );
+        let (_e1, r1) = decode_single_frame(&mod256_tpl, &neg_seq.wire_bytes);
+        assert_eq!(r1.expect("decoded neg seq").seq, Some(3));
+
+        let huge_seq = encode_template_frame(
+            &mod256_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("帧序号".to_string(), 1e25)],
+                fault: FaultInjection::SkipSequence(2),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("huge seq clamped");
+        assert!(
+            huge_seq
+                .warnings
+                .iter()
+                .any(|w| w.contains("超出 u64 上限")),
+            "expected overflow seq warning, got: {:?}",
+            huge_seq.warnings
+        );
+        // u64::MAX % 256 == 255; (255 + 2) % 256 == 1
+        let (_e2, r2) = decode_single_frame(&mod256_tpl, &huge_seq.wire_bytes);
+        assert_eq!(r2.expect("decoded huge seq").seq, Some(1));
+
+        let nan_seq = encode_template_frame(
+            &mod256_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("帧序号".to_string(), f64::NAN)],
+                fault: FaultInjection::SkipSequence(4),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("NaN seq clamped");
+        assert!(
+            nan_seq.warnings.iter().any(|w| w.contains("非有限数值")),
+            "expected non-finite seq warning, got: {:?}",
+            nan_seq.warnings
+        );
+        let (_e3, r3) = decode_single_frame(&mod256_tpl, &nan_seq.wire_bytes);
+        assert_eq!(r3.expect("decoded nan seq").seq, Some(4));
+    }
+
+    #[test]
+    fn test_sequence_field_with_non_unit_scale_and_bias_roundtrip_symmetry() {
+        // Integer sequence field with scale != 1.0 and bias != 0.0:
+        // TemplateCodec::extract_sequence reads the raw integer directly, so encoder must match.
+        let int_seq_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "ScaledIntSeq".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 6 }, // 2 hdr + 2 u16 + 2 crc
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(65536),
+            fields: vec![TemplateField {
+                name: "seq".to_string(),
+                offset: 2,
+                data_type: FieldDataType::U16,
+                endian: ByteEndian::Big,
+                scale: 2.0,
+                bias: 10.0,
+                unit: String::new(),
+                role: FieldRole::Sequence,
+                when_byte_eq: None,
+                value_labels: Vec::new(),
+            }],
+        };
+
+        let int_enc = encode_template_frame(
+            &int_seq_tpl,
+            &TemplateEncodeInput {
+                seq: Some(42),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode scaled int seq");
+        assert!(int_enc.warnings.is_empty());
+        assert_eq!(&int_enc.clean_bytes[2..4], &42u16.to_be_bytes());
+        let (_ev, rec) = decode_single_frame(&int_seq_tpl, &int_enc.wire_bytes);
+        assert_eq!(rec.expect("decoded scaled int seq").seq, Some(42));
+
+        // Float sequence field with scale != 1.0 and bias != 0.0:
+        // TemplateCodec::extract_sequence falls back to phys = raw * scale + bias.
+        let float_seq_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "ScaledFloatSeq".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 8 }, // 2 hdr + 4 f32 + 2 crc
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![TemplateField {
+                name: "seq".to_string(),
+                offset: 2,
+                data_type: FieldDataType::F32,
+                endian: ByteEndian::Little,
+                scale: 2.0,
+                bias: 10.0,
+                unit: String::new(),
+                role: FieldRole::Sequence,
+                when_byte_eq: None,
+                value_labels: Vec::new(),
+            }],
+        };
+
+        let float_enc = encode_template_frame(
+            &float_seq_tpl,
+            &TemplateEncodeInput {
+                seq: Some(42),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode scaled float seq");
+        assert!(float_enc.warnings.is_empty());
+        let (_ev2, rec2) = decode_single_frame(&float_seq_tpl, &float_enc.wire_bytes);
+        assert_eq!(rec2.expect("decoded scaled float seq").seq, Some(42));
+    }
+
+    #[test]
+    fn test_firewater_prefix_strict_validation_and_max_length_guard() {
+        // Must inspect raw prefix BEFORE trimming and reject ':', ',', '\n', '\r', and control chars.
+        assert!(encode_firewater_line(&[1.0], Some("imu\n")).is_err());
+        assert!(encode_firewater_line(&[1.0], Some("\r\n")).is_err());
+        assert!(encode_firewater_line(&[1.0], Some("a,b")).is_err());
+        assert!(encode_firewater_line(&[1.0], Some("a:b")).is_err());
+        assert!(encode_firewater_line(&[1.0], Some("a\x07b")).is_err());
+        assert!(encode_firewater_line(&[1.0], Some("a\u{0000}b")).is_err());
+
+        // Horizontal spaces around valid prefix are trimmed cleanly.
+        let trimmed_line =
+            encode_firewater_line(&[1.5, -2.5], Some(" imu ")).expect("spaces trimmed");
+        assert_eq!(trimmed_line, b"imu:1.5,-2.5\n");
+
+        let spaces_only = encode_firewater_line(&[3.0], Some("   ")).expect("spaces-only prefix");
+        assert_eq!(spaces_only, b"3\n");
+
+        let mut codec = FireWaterCodec::default();
+        let mut out = Vec::new();
+        codec.decode(&trimmed_line, 100, &mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            DecodedEvent::WaveformBatch { channels, .. } if channels == &vec![1.5, -2.5]
+        )));
+
+        // Output line exceeding MAX_REMAINDER_BYTES must fail cleanly.
+        let too_long_prefix = "p".repeat(MAX_REMAINDER_BYTES - 2);
+        assert!(encode_firewater_line(&[1.0], Some(&too_long_prefix)).is_err());
+
+        // Exact boundary: prefix + ":" + "1" + "\n" == MAX_REMAINDER_BYTES succeeds and decodes back.
+        let exact_prefix = "p".repeat(MAX_REMAINDER_BYTES - 3);
+        let boundary_line =
+            encode_firewater_line(&[1.0], Some(&exact_prefix)).expect("exact boundary succeeds");
+        assert_eq!(boundary_line.len(), MAX_REMAINDER_BYTES);
+        out.clear();
+        codec.decode(&boundary_line, 200, &mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            DecodedEvent::WaveformBatch { channels, .. } if channels == &vec![1.0]
+        )));
     }
 }
