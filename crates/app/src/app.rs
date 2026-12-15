@@ -1216,8 +1216,10 @@ impl BaudCraftApp {
         if let Some(ref session) = self.session
             && let Err(err) = session.set_codec(ProtocolKind::CustomTemplate, codec)
         {
-            let _ = self.restart_simulator_stream_after_swap(was_sim_streaming);
-            let msg = format!("热切换模板「{template_name}」失败: {err}");
+            let mut msg = format!("热切换模板「{template_name}」失败: {err}");
+            if let Err(stream_err) = self.restart_simulator_stream_after_swap(was_sim_streaming) {
+                msg.push_str(&format!("（且恢复连续仿真失败：{stream_err}）"));
+            }
             self.frame_inspector_state.draft_error = Some(msg.clone());
             self.status_state.notice = Some(StatusNotice::error(msg));
             return;
@@ -1918,38 +1920,44 @@ impl BaudCraftApp {
             match self.build_codec_for(kind) {
                 Ok(codec) => {
                     let was_sim_streaming = self.pause_simulator_stream_for_swap();
-                    let set_res = self
+                    if let Some(set_res) = self
                         .session
                         .as_ref()
-                        .expect("session presence verified above")
-                        .set_codec(kind, codec);
-                    match set_res {
-                        Ok(()) => {
-                            self.protocol_kind = kind;
-                            if should_clear_waveform {
-                                self.clear_waveform();
+                        .map(|session| session.set_codec(kind, codec))
+                    {
+                        match set_res {
+                            Ok(()) => {
+                                self.protocol_kind = kind;
+                                if should_clear_waveform {
+                                    self.clear_waveform();
+                                }
+                                let stream_restart_res =
+                                    self.restart_simulator_stream_after_swap(was_sim_streaming);
+                                let proto_label = protocol_kind_label(kind);
+                                self.status_state.notice = match stream_restart_res {
+                                    Ok(()) => Some(StatusNotice::info(format!(
+                                        "解码协议已热切换为 {proto_label}"
+                                    ))),
+                                    Err(stream_err) => Some(StatusNotice::warning(format!(
+                                        "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
+                                    ))),
+                                };
                             }
-                            let stream_restart_res =
-                                self.restart_simulator_stream_after_swap(was_sim_streaming);
-                            let proto_label = protocol_kind_label(kind);
-                            self.status_state.notice = match stream_restart_res {
-                                Ok(()) => Some(StatusNotice::info(format!(
-                                    "解码协议已热切换为 {proto_label}"
-                                ))),
-                                Err(stream_err) => Some(StatusNotice::warning(format!(
-                                    "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
-                                ))),
-                            };
-                        }
-                        Err(err) => {
-                            if let Some(ref session) = self.session {
-                                self.protocol_kind = session.active_protocol();
+                            Err(err) => {
+                                if let Some(ref session) = self.session {
+                                    self.protocol_kind = session.active_protocol();
+                                }
+                                let mut msg = format!(
+                                    "切换解码协议至 {} 失败: {err}",
+                                    protocol_kind_label(kind)
+                                );
+                                if let Err(stream_err) =
+                                    self.restart_simulator_stream_after_swap(was_sim_streaming)
+                                {
+                                    msg.push_str(&format!("（且恢复连续仿真失败：{stream_err}）"));
+                                }
+                                self.status_state.notice = Some(StatusNotice::error(msg));
                             }
-                            let _ = self.restart_simulator_stream_after_swap(was_sim_streaming);
-                            self.status_state.notice = Some(StatusNotice::error(format!(
-                                "切换解码协议至 {} 失败: {err}",
-                                protocol_kind_label(kind)
-                            )));
                         }
                     }
                 }
