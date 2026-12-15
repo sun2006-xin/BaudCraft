@@ -4,6 +4,7 @@ pub mod enumerate;
 pub mod mock;
 pub mod replay;
 pub mod session;
+pub mod simulator;
 pub mod win_serial;
 
 use std::sync::Arc;
@@ -22,6 +23,10 @@ pub use session::{
     DEFAULT_DECODER_IN_CAP, DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, DEFAULT_WAVEFORM_CAP,
     LogSinkConfig, MAX_PERIODIC_TX_INTERVAL, MIN_PERIODIC_TX_INTERVAL, RepaintHook,
     SessionCapacities, SessionEngine, SessionStatsSnapshot, TxTimerHandle,
+};
+pub use simulator::{
+    MAX_SIM_RX_QUEUE_BYTES, MAX_SIM_STREAM_INTERVAL, MAX_SIM_TX_CAPTURE_BYTES,
+    MIN_SIM_STREAM_INTERVAL, SimHandle, open_simulator_transport,
 };
 pub use win_serial::{classify_win32_serial_error, normalize_com_path};
 
