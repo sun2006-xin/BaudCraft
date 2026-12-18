@@ -164,7 +164,12 @@ impl SimShared {
         Ok(data.len())
     }
 
-    fn push_chunks_iter<I>(&self, total_bytes: usize, chunks: I) -> Result<usize, TransportError>
+    fn push_chunks_iter<I>(
+        &self,
+        total_bytes: usize,
+        chunks: I,
+        count_stream_frame: bool,
+    ) -> Result<usize, TransportError>
     where
         I: IntoIterator<Item = Vec<u8>>,
     {
@@ -191,6 +196,11 @@ impl SimShared {
                 }
             }
             rx.queued_bytes = rx.queued_bytes.saturating_add(total_bytes);
+            // Count the stream frame inside the RX critical section so any reader that observes
+            // these bytes is guaranteed to also observe the incremented counter.
+            if count_stream_frame {
+                self.stream_frame_count.fetch_add(1, Ordering::Release);
+            }
         }
         self.rx_cv.notify_all();
         Ok(total_bytes)
@@ -201,15 +211,15 @@ impl SimShared {
             .iter()
             .map(Vec::len)
             .fold(0usize, usize::saturating_add);
-        self.push_chunks_iter(total_bytes, chunks.iter().cloned())
+        self.push_chunks_iter(total_bytes, chunks.iter().cloned(), false)
     }
 
-    fn push_owned_chunks(&self, chunks: Vec<Vec<u8>>) -> Result<usize, TransportError> {
+    fn push_stream_chunks(&self, chunks: Vec<Vec<u8>>) -> Result<usize, TransportError> {
         let total_bytes = chunks
             .iter()
             .map(Vec::len)
             .fold(0usize, usize::saturating_add);
-        self.push_chunks_iter(total_bytes, chunks)
+        self.push_chunks_iter(total_bytes, chunks, true)
     }
 }
 
@@ -330,12 +340,7 @@ impl StreamWorkerGuard {
                     tick = tick.wrapping_add(1);
 
                     if !chunks.is_empty() {
-                        match shared_for_thread.push_owned_chunks(chunks) {
-                            Ok(bytes) if bytes > 0 => {
-                                shared_for_thread
-                                    .stream_frame_count
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
+                        match shared_for_thread.push_stream_chunks(chunks) {
                             Ok(_) => {}
                             Err(TransportError::Disconnected(_)) => break,
                             Err(_) => {
@@ -627,7 +632,7 @@ impl SimHandle {
     /// Returns the cumulative number of non-empty stream ticks successfully enqueued.
     #[must_use]
     pub fn stream_frame_count(&self) -> u64 {
-        self.shared.stream_frame_count.load(Ordering::Relaxed)
+        self.shared.stream_frame_count.load(Ordering::Acquire)
     }
 
     /// Returns the cumulative number of stream ticks dropped due to RX queue backpressure.
