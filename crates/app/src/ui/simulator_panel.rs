@@ -704,6 +704,7 @@ pub enum SimulatorAction {
     StartStream,
     StopStream,
     SyncLiveStreamConfig,
+    SetNextSequence(u64),
     TriggerOneShotFault(SimOneShotFault),
     TriggerDisconnect,
     SetTxLoopback(bool),
@@ -3021,6 +3022,7 @@ fn render_simulator_panel_inner(
                                 egui::DragValue::new(&mut state.next_sequence).speed(1.0),
                             );
                             if seq_drag.changed() {
+                                actions.push(SimulatorAction::SetNextSequence(state.next_sequence));
                                 config_changed = true;
                             }
                             #[cfg(test)]
@@ -4002,6 +4004,15 @@ mod tests {
         assert_eq!(fw_scenario.prng_seed, 2026);
         assert_eq!(fw_scenario.interval_ms, 50);
         assert!(!fw_scenario.responder_rules.is_empty());
+        assert!(
+            !fw_scenario.responder_rules[0].reply_payload.contains('\r')
+                && !fw_scenario.responder_rules[0].reply_payload.contains('\n'),
+            "example reply_payload must use printable \\r\\n escape for singleline TextEdit"
+        );
+        assert_eq!(
+            unescape_responder_text(&fw_scenario.responder_rules[0].reply_payload),
+            b"PONG\r\n"
+        );
 
         // 3. generic-sensor-faults.bcsim.json
         let sensor_path = examples_dir.join("generic-sensor-faults.bcsim.json");

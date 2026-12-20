@@ -58,7 +58,7 @@
       "pattern": "PING",
       "delay_ms": 10,
       "reply_kind": "static_text",
-      "reply_payload": "PONG\r\n"
+      "reply_payload": "PONG\\r\\n"
     }
   ]
 }

@@ -201,6 +201,7 @@ pub struct BaudCraftApp {
     sim_live_stream_config: Option<Arc<Mutex<SimStreamConfig>>>,
     sim_responder_config: Arc<Mutex<SimStreamConfig>>,
     sim_stream_limit_reached: Arc<AtomicU64>,
+    sim_repaint_hook: Option<RepaintHook>,
     pending_open: Option<PendingOpen>,
     pending_replay_open: Option<PendingReplayOpen>,
     next_open_attempt_id: u64,
@@ -339,6 +340,7 @@ impl BaudCraftApp {
             sim_live_stream_config: None,
             sim_responder_config,
             sim_stream_limit_reached: Arc::new(AtomicU64::new(0)),
+            sim_repaint_hook: None,
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -685,6 +687,22 @@ impl BaudCraftApp {
         *guard = snapshot;
     }
 
+    fn clear_simulator_one_shot(&self) {
+        let mut guard = self
+            .sim_pending_one_shot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
+    }
+
+    fn purge_simulator_responder_for_swap(&self) {
+        if let Some(ref sim) = self.sim_handle
+            && !sim.is_closed()
+        {
+            sim.clear_responder_rules();
+        }
+    }
+
     fn sync_simulator_responder_rules(&mut self) {
         self.refresh_simulator_responder_config();
         let responder_cfg = Arc::clone(&self.sim_responder_config);
@@ -716,6 +734,11 @@ impl BaudCraftApp {
             }
             Err(err) => {
                 self.simulator_state.responder_error = Some(err);
+                if let Some(ref sim) = self.sim_handle
+                    && !sim.is_closed()
+                {
+                    sim.clear_responder_rules();
+                }
             }
         }
     }
@@ -777,7 +800,9 @@ impl BaudCraftApp {
             None,
             DataSource::Simulator,
         );
-        session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+        let repaint_hook = self.build_repaint_hook(ctx);
+        session.set_repaint_hook(Some(Arc::clone(&repaint_hook)));
+        self.sim_repaint_hook = Some(repaint_hook);
 
         let mut protocol_apply_err: Option<String> = None;
         if self.protocol_kind != ProtocolKind::Raw {
@@ -928,6 +953,68 @@ impl BaudCraftApp {
         }
     }
 
+    fn launch_simulator_chunk_stream(
+        &mut self,
+        snapshot: SimStreamConfig,
+        wakeup: Option<RepaintHook>,
+    ) -> Result<(), TransportError> {
+        let Some(ref sim) = self.sim_handle else {
+            return Err(TransportError::Disconnected(
+                "simulator transport not started".to_string(),
+            ));
+        };
+        let interval_ms = snapshot.interval_ms;
+        let shared_cfg = Arc::new(Mutex::new(snapshot));
+        let worker_cfg = Arc::clone(&shared_cfg);
+        self.refresh_simulator_responder_config();
+        self.sim_shared_seq
+            .store(self.simulator_state.next_sequence, Ordering::Release);
+        self.sim_stream_limit_reached.store(0, Ordering::Release);
+        self.clear_simulator_one_shot();
+
+        let shared_seq = Arc::clone(&self.sim_shared_seq);
+        let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
+        let limit_reached = Arc::clone(&self.sim_stream_limit_reached);
+        let sim_start = self.simulator_state.sim_start_instant;
+        let mut emitted_in_run: u64 = 0;
+
+        sim.start_chunk_stream(
+            Duration::from_millis(interval_ms),
+            Box::new(move |tick| {
+                let cfg = worker_cfg
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let max_frames = cfg.max_stream_frames;
+                if max_frames > 0 && emitted_in_run >= max_frames {
+                    limit_reached.store(max_frames, Ordering::Release);
+                    if let Some(ref hook) = wakeup {
+                        hook();
+                    }
+                    return Vec::new();
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let elapsed_ms = sim_start.elapsed().as_millis() as u64;
+                let chunks =
+                    cfg.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms);
+                if !chunks.is_empty() {
+                    emitted_in_run = emitted_in_run.saturating_add(1);
+                    if max_frames > 0 && emitted_in_run >= max_frames {
+                        limit_reached.store(max_frames, Ordering::Release);
+                        if let Some(ref hook) = wakeup {
+                            hook();
+                        }
+                    }
+                }
+                chunks
+            }),
+        )?;
+
+        self.sim_live_stream_config = Some(shared_cfg);
+        self.simulator_state.last_error = None;
+        Ok(())
+    }
+
     fn start_simulator_stream(&mut self, ctx: &egui::Context) {
         let Some(ref sim) = self.sim_handle else {
             let msg = "启动连续仿真失败：模拟串口尚未启动";
@@ -957,57 +1044,11 @@ impl BaudCraftApp {
 
         let interval_ms = snapshot.interval_ms;
         let max_frames_label = snapshot.max_stream_frames;
-        let shared_cfg = Arc::new(Mutex::new(snapshot));
-        let worker_cfg = Arc::clone(&shared_cfg);
-        self.refresh_simulator_responder_config();
-        self.sim_shared_seq
-            .store(self.simulator_state.next_sequence, Ordering::Release);
-        self.sim_stream_limit_reached.store(0, Ordering::Release);
-        {
-            let mut guard = self
-                .sim_pending_one_shot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *guard = None;
-        }
-
-        let shared_seq = Arc::clone(&self.sim_shared_seq);
-        let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
-        let limit_reached = Arc::clone(&self.sim_stream_limit_reached);
         let wakeup = self.build_repaint_hook(ctx);
-        let sim_start = self.simulator_state.sim_start_instant;
-        let mut emitted_in_run: u64 = 0;
+        self.sim_repaint_hook = Some(Arc::clone(&wakeup));
 
-        match sim.start_chunk_stream(
-            Duration::from_millis(interval_ms),
-            Box::new(move |tick| {
-                let cfg = worker_cfg
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let max_frames = cfg.max_stream_frames;
-                if max_frames > 0 && emitted_in_run >= max_frames {
-                    limit_reached.store(max_frames, Ordering::Release);
-                    wakeup();
-                    return Vec::new();
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let elapsed_ms = sim_start.elapsed().as_millis() as u64;
-                let chunks =
-                    cfg.generate_tick_chunks(tick, &shared_seq, &pending_one_shot, elapsed_ms);
-                if !chunks.is_empty() {
-                    emitted_in_run = emitted_in_run.saturating_add(1);
-                    if max_frames > 0 && emitted_in_run >= max_frames {
-                        limit_reached.store(max_frames, Ordering::Release);
-                        wakeup();
-                    }
-                }
-                chunks
-            }),
-        ) {
+        match self.launch_simulator_chunk_stream(snapshot, Some(wakeup)) {
             Ok(()) => {
-                self.sim_live_stream_config = Some(shared_cfg);
-                self.simulator_state.last_error = None;
                 let limit_suffix = if max_frames_label > 0 {
                     format!("，上限 {max_frames_label} 帧")
                 } else {
@@ -1033,10 +1074,11 @@ impl BaudCraftApp {
     }
 
     fn stop_simulator_stream_with_notice(&mut self, custom_notice: Option<String>) {
-        self.sim_stream_limit_reached.store(0, Ordering::Release);
         if let Some(ref sim) = self.sim_handle {
             sim.stop_stream();
         }
+        // Clear limit flag strictly AFTER joining the stream worker thread.
+        self.sim_stream_limit_reached.store(0, Ordering::Release);
         self.sim_live_stream_config = None;
         self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         self.status_state.notice = Some(StatusNotice::info(
@@ -1051,8 +1093,9 @@ impl BaudCraftApp {
         if !sim.is_streaming() || sim.is_closed() {
             return false;
         }
-        self.sim_stream_limit_reached.store(0, Ordering::Release);
         sim.stop_stream();
+        // Clear limit flag strictly AFTER joining the stream worker thread.
+        self.sim_stream_limit_reached.store(0, Ordering::Release);
         self.sim_live_stream_config = None;
         self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         true
@@ -1069,59 +1112,19 @@ impl BaudCraftApp {
             return Ok(());
         }
 
-        self.refresh_simulator_responder_config();
-        self.sim_shared_seq
-            .store(self.simulator_state.next_sequence, Ordering::Release);
-        self.sim_stream_limit_reached.store(0, Ordering::Release);
         match self
             .simulator_state
             .create_stream_snapshot(self.protocol_kind, &self.active_template)
         {
             Ok(snapshot) => {
-                let interval_ms = snapshot.interval_ms;
-                let shared_cfg = Arc::new(Mutex::new(snapshot));
-                let worker_cfg = Arc::clone(&shared_cfg);
-                let shared_seq = Arc::clone(&self.sim_shared_seq);
-                let pending_one_shot = Arc::clone(&self.sim_pending_one_shot);
-                let limit_reached = Arc::clone(&self.sim_stream_limit_reached);
-                let sim_start = self.simulator_state.sim_start_instant;
-                let mut emitted_in_run: u64 = 0;
-                match sim.start_chunk_stream(
-                    Duration::from_millis(interval_ms),
-                    Box::new(move |tick| {
-                        let cfg = worker_cfg
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone();
-                        let max_frames = cfg.max_stream_frames;
-                        if max_frames > 0 && emitted_in_run >= max_frames {
-                            limit_reached.store(max_frames, Ordering::Release);
-                            return Vec::new();
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        let elapsed_ms = sim_start.elapsed().as_millis() as u64;
-                        let chunks = cfg.generate_tick_chunks(
-                            tick,
-                            &shared_seq,
-                            &pending_one_shot,
-                            elapsed_ms,
-                        );
-                        if !chunks.is_empty() {
-                            emitted_in_run = emitted_in_run.saturating_add(1);
-                            if max_frames > 0 && emitted_in_run >= max_frames {
-                                limit_reached.store(max_frames, Ordering::Release);
-                            }
-                        }
-                        chunks
-                    }),
-                ) {
-                    Ok(()) => {
-                        self.sim_live_stream_config = Some(shared_cfg);
-                        self.simulator_state.last_error = None;
-                        Ok(())
-                    }
+                let wakeup = self.sim_repaint_hook.clone();
+                match self.launch_simulator_chunk_stream(snapshot, wakeup) {
+                    Ok(()) => Ok(()),
                     Err(err) => {
-                        sim.stop_stream();
+                        if let Some(ref sim) = self.sim_handle {
+                            sim.stop_stream();
+                        }
+                        self.sim_stream_limit_reached.store(0, Ordering::Release);
                         self.sim_live_stream_config = None;
                         let msg = format!("按新协议热重启连续仿真失败: {err}");
                         self.simulator_state.last_error = Some(msg.clone());
@@ -1131,6 +1134,7 @@ impl BaudCraftApp {
             }
             Err(err) => {
                 sim.stop_stream();
+                self.sim_stream_limit_reached.store(0, Ordering::Release);
                 self.sim_live_stream_config = None;
                 self.simulator_state.last_error = Some(err.clone());
                 Err(err)
@@ -1202,9 +1206,11 @@ impl BaudCraftApp {
             };
 
         let was_sim_streaming = self.pause_simulator_stream_for_swap();
+        self.purge_simulator_responder_for_swap();
         if let Some(ref session) = self.session
             && let Err(err) = session.set_codec(target_protocol, codec)
         {
+            self.sync_simulator_responder_rules();
             let mut msg = format!("导入仿真场景「{}」切换解码器失败: {err}", scenario.name);
             if let Err(stream_err) = self.restart_simulator_stream_after_swap(was_sim_streaming) {
                 msg.push_str(&format!("（且恢复连续仿真失败：{stream_err}）"));
@@ -1222,6 +1228,7 @@ impl BaudCraftApp {
         self.simulator_state
             .apply_scenario(&scenario, &self.active_template);
         self.clear_waveform();
+        self.clear_simulator_one_shot();
 
         if let Some(ref sim) = self.sim_handle
             && !sim.is_closed()
@@ -1229,13 +1236,6 @@ impl BaudCraftApp {
             sim.set_tx_loopback(self.simulator_state.tx_loopback);
             self.sim_shared_seq
                 .store(self.simulator_state.next_sequence, Ordering::Release);
-            {
-                let mut guard = self
-                    .sim_pending_one_shot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                *guard = None;
-            }
         }
         self.sync_simulator_responder_rules();
 
@@ -1252,6 +1252,8 @@ impl BaudCraftApp {
                 scenario.name
             ))),
         };
+        self.settings_dirty = true;
+        self.persist_settings_if_configured();
         self.request_repaint_all_viewports(ctx);
     }
 
@@ -1318,6 +1320,17 @@ impl BaudCraftApp {
                                     Some(format!("实时参数暂未生效（保持上次有效配置）：{err}"));
                             }
                         }
+                    }
+                }
+                SimulatorAction::SetNextSequence(seq) => {
+                    self.simulator_state.next_sequence = seq;
+                    if !self
+                        .sim_handle
+                        .as_ref()
+                        .is_some_and(SimHandle::is_streaming)
+                    {
+                        self.sim_shared_seq.store(seq, Ordering::Release);
+                        self.refresh_simulator_responder_config();
                     }
                 }
                 SimulatorAction::TriggerOneShotFault(fault) => {
@@ -1526,7 +1539,9 @@ impl BaudCraftApp {
             None,
             DataSource::Replay,
         );
-        session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+        let repaint_hook = self.build_repaint_hook(ctx);
+        session.set_repaint_hook(Some(Arc::clone(&repaint_hook)));
+        self.sim_repaint_hook = Some(repaint_hook);
 
         let mut protocol_apply_err: Option<String> = None;
         if self.protocol_kind != ProtocolKind::Raw {
@@ -1657,12 +1672,14 @@ impl BaudCraftApp {
             }
         };
 
-        // Stop any running simulator stream BEFORE installing the new codec so no old-template
-        // frame can be enqueued into the session after the new TemplateCodec takes effect.
+        // Stop any running simulator stream and purge pending delayed responder replies BEFORE
+        // installing the new codec so no old-template frame can leak into the new TemplateCodec.
         let was_sim_streaming = self.pause_simulator_stream_for_swap();
+        self.purge_simulator_responder_for_swap();
         if let Some(ref session) = self.session
             && let Err(err) = session.set_codec(ProtocolKind::CustomTemplate, codec)
         {
+            self.sync_simulator_responder_rules();
             let mut msg = format!("热切换模板「{template_name}」失败: {err}");
             if let Err(stream_err) = self.restart_simulator_stream_after_swap(was_sim_streaming) {
                 msg.push_str(&format!("（且恢复连续仿真失败：{stream_err}）"));
@@ -1678,7 +1695,8 @@ impl BaudCraftApp {
             .sync_from_template(&self.active_template);
         self.simulator_state
             .sync_with_template(&self.active_template);
-        self.refresh_simulator_responder_config();
+        self.clear_simulator_one_shot();
+        self.sync_simulator_responder_rules();
         self.clear_waveform();
         let stream_restart_res = self.restart_simulator_stream_after_swap(was_sim_streaming);
         let base_notice = if self.session.is_some() {
@@ -1807,11 +1825,12 @@ impl BaudCraftApp {
     }
 
     fn shutdown_active_session(&mut self) {
-        self.sim_stream_limit_reached.store(0, Ordering::Release);
         if let Some(sim) = self.sim_handle.take() {
             sim.shutdown();
             self.simulator_state.next_sequence = self.sim_shared_seq.load(Ordering::Acquire);
         }
+        // Clear limit flag strictly AFTER joining the stream worker thread.
+        self.sim_stream_limit_reached.store(0, Ordering::Release);
         self.sim_live_stream_config = None;
         if let Some(session) = self.session.take() {
             session.shutdown_and_flush();
@@ -1951,10 +1970,18 @@ impl BaudCraftApp {
 
         let reached_limit = self.sim_stream_limit_reached.swap(0, Ordering::AcqRel);
         if reached_limit > 0 && fatal_error.is_none() {
-            self.stop_simulator_stream_with_notice(Some(format!(
-                "连续仿真已达设定帧数上限（{reached_limit} 帧），已自动停止"
-            )));
-            needs_immediate_repaint = true;
+            if self
+                .sim_handle
+                .as_ref()
+                .is_some_and(|h| !h.is_closed() && h.is_streaming())
+            {
+                self.stop_simulator_stream_with_notice(Some(format!(
+                    "连续仿真已达设定帧数上限（{reached_limit} 帧），已自动停止"
+                )));
+                needs_immediate_repaint = true;
+            } else {
+                self.sim_stream_limit_reached.store(0, Ordering::Release);
+            }
         }
 
         if let Some(err) = fatal_error {
@@ -1963,10 +1990,11 @@ impl BaudCraftApp {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.replay_control().is_some());
-            self.sim_stream_limit_reached.store(0, Ordering::Release);
             if let Some(sim) = self.sim_handle.take() {
                 sim.shutdown();
             }
+            // Clear limit flag strictly AFTER joining the stream worker thread.
+            self.sim_stream_limit_reached.store(0, Ordering::Release);
             self.sim_live_stream_config = None;
             // Take and shut down the old session FIRST so Reader/Writer threads are cancelled and
             // joined and the disk logger BufWriter is flushed before draining finite residual RX.
@@ -2026,7 +2054,9 @@ impl BaudCraftApp {
                         None,
                         DataSource::Serial,
                     );
-                    session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
+                    let repaint_hook = self.build_repaint_hook(ctx);
+                    session.set_repaint_hook(Some(Arc::clone(&repaint_hook)));
+                    self.sim_repaint_hook = Some(repaint_hook);
                     let mut protocol_apply_err: Option<String> = None;
                     if self.protocol_kind != ProtocolKind::Raw {
                         match self.build_codec_for(self.protocol_kind) {
@@ -2390,6 +2420,7 @@ impl BaudCraftApp {
             match self.build_codec_for(kind) {
                 Ok(codec) => {
                     let was_sim_streaming = self.pause_simulator_stream_for_swap();
+                    self.purge_simulator_responder_for_swap();
                     if let Some(set_res) = self
                         .session
                         .as_ref()
@@ -2398,7 +2429,8 @@ impl BaudCraftApp {
                         match set_res {
                             Ok(()) => {
                                 self.protocol_kind = kind;
-                                self.refresh_simulator_responder_config();
+                                self.clear_simulator_one_shot();
+                                self.sync_simulator_responder_rules();
                                 if should_clear_waveform {
                                     self.clear_waveform();
                                 }
@@ -2420,6 +2452,7 @@ impl BaudCraftApp {
                                 if let Some(ref session) = self.session {
                                     self.protocol_kind = session.active_protocol();
                                 }
+                                self.sync_simulator_responder_rules();
                                 let mut msg = format!(
                                     "切换解码协议至 {} 失败: {err}",
                                     protocol_kind_label(kind)
@@ -2443,7 +2476,8 @@ impl BaudCraftApp {
             }
         } else {
             self.protocol_kind = kind;
-            self.refresh_simulator_responder_config();
+            self.clear_simulator_one_shot();
+            self.sync_simulator_responder_rules();
             if should_clear_waveform {
                 self.clear_waveform();
             }
@@ -3580,6 +3614,7 @@ mod tests {
             sim_live_stream_config: None,
             sim_responder_config,
             sim_stream_limit_reached: Arc::new(AtomicU64::new(0)),
+            sim_repaint_hook: None,
             pending_open: None,
             pending_replay_open: None,
             next_open_attempt_id: 1,
@@ -6958,18 +6993,26 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&temp_dir).expect("create temp scenario dir");
+        let isolated_settings_path = temp_dir.join("settings.json");
 
         let ctx = egui::Context::default();
-        let mut app =
-            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+        let mut app = BaudCraftApp::from_loaded_settings(
+            AppSettings::default(),
+            Some(isolated_settings_path.clone()),
+            None,
+            None,
+            0,
+        );
         app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
         app.simulator_state.prng_seed = 7777;
         app.simulator_state.interval_ms = 250;
         app.simulator_state.scenario_name = "保留原场景".to_string();
+        app.settings_dirty = true;
+        app.persist_settings_if_configured();
         let original_template = app.active_template.clone();
         let original_protocol = app.protocol_kind;
 
-        // 1. Corrupt JSON file -> rejected, prior state untouched
+        // 1. Corrupt JSON file -> rejected, prior state & persisted settings untouched
         let corrupt_path = temp_dir.join("corrupt.bcsim.json");
         std::fs::write(&corrupt_path, "{ not valid json !!!").expect("write corrupt scenario");
         app.handle_simulator_actions(&ctx, vec![SimulatorAction::ImportScenario(corrupt_path)]);
@@ -6982,8 +7025,14 @@ mod tests {
             app.status_state.notice.as_ref().map(|n| n.severity),
             Some(NoticeSeverity::Error)
         );
+        let after_corrupt = match load_settings(&isolated_settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected persisted settings after corrupt import, got {other:?}"),
+        };
+        assert_eq!(after_corrupt.protocol_kind, original_protocol);
+        assert_eq!(after_corrupt.active_template, original_template);
 
-        // 2. Oversized file (> MAX_SIM_SCENARIO_BYTES) -> rejected, prior state untouched
+        // 2. Oversized file (> MAX_SIM_SCENARIO_BYTES) -> rejected, prior state & persisted settings untouched
         let oversized_path = temp_dir.join("oversized.bcsim.json");
         let huge_buf = vec![b' '; (MAX_SIM_SCENARIO_BYTES as usize) + 32];
         std::fs::write(&oversized_path, huge_buf).expect("write oversized scenario");
@@ -6999,25 +7048,271 @@ mod tests {
             .expect("oversized import must emit error notice");
         assert_eq!(err_notice.severity, NoticeSeverity::Error);
         assert!(err_notice.message.contains("超出最大限制"));
+        let after_oversized = match load_settings(&isolated_settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected persisted settings after oversized import, got {other:?}"),
+        };
+        assert_eq!(after_oversized.protocol_kind, original_protocol);
+        assert_eq!(after_oversized.active_template, original_template);
 
-        // 3. Valid export + import roundtrip updates state cleanly
+        // 3. Valid export + import roundtrip updates state AND persists protocol/template to isolated settings
+        let mut imported_tpl = ProtocolTemplate::generic_binary_example();
+        imported_tpl.name = "场景持久化验证模板".to_string();
+        imported_tpl.header = vec![0x5A, 0xA5];
+        let mut custom_scenario = app
+            .simulator_state
+            .to_scenario(ProtocolKind::CustomTemplate, &imported_tpl);
+        custom_scenario.name = "导入持久场景".to_string();
+        custom_scenario.prng_seed = 9001;
+        custom_scenario.interval_ms = 120;
         let export_path = temp_dir.join("valid_roundtrip.bcsim.json");
-        app.handle_simulator_actions(
-            &ctx,
-            vec![SimulatorAction::ExportScenario(export_path.clone())],
-        );
-        assert!(export_path.exists());
-        app.simulator_state.prng_seed = 1;
-        app.simulator_state.interval_ms = 20;
+        std::fs::write(
+            &export_path,
+            custom_scenario
+                .to_json_pretty()
+                .expect("serialize custom scenario"),
+        )
+        .expect("write custom scenario");
+
         app.handle_simulator_actions(&ctx, vec![SimulatorAction::ImportScenario(export_path)]);
-        assert_eq!(app.simulator_state.prng_seed, 7777);
-        assert_eq!(app.simulator_state.interval_ms, 250);
+        assert_eq!(app.simulator_state.prng_seed, 9001);
+        assert_eq!(app.simulator_state.interval_ms, 120);
+        assert_eq!(app.active_template, imported_tpl);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
         assert_eq!(
             app.status_state.notice.as_ref().map(|n| n.severity),
             Some(NoticeSeverity::Info)
         );
+        let persisted_after_custom = match load_settings(&isolated_settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected persisted settings after valid import, got {other:?}"),
+        };
+        assert_eq!(
+            persisted_after_custom.protocol_kind,
+            ProtocolKind::CustomTemplate
+        );
+        assert_eq!(persisted_after_custom.active_template, imported_tpl);
+
+        // Also import a FireWater scenario and verify persisted protocol_kind updates to FireWater
+        let fw_scenario = app
+            .simulator_state
+            .to_scenario(ProtocolKind::FireWater, &imported_tpl);
+        let fw_path = temp_dir.join("fw_persist.bcsim.json");
+        std::fs::write(
+            &fw_path,
+            fw_scenario.to_json_pretty().expect("serialize fw scenario"),
+        )
+        .expect("write fw scenario");
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::ImportScenario(fw_path)]);
+        assert_eq!(app.protocol_kind, ProtocolKind::FireWater);
+        let persisted_after_fw = match load_settings(&isolated_settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected persisted settings after fw import, got {other:?}"),
+        };
+        assert_eq!(persisted_after_fw.protocol_kind, ProtocolKind::FireWater);
 
         app.stop_simulator_session();
+        drop(app);
         std::fs::remove_dir_all(&temp_dir).expect("clean up temp scenario dir");
+    }
+
+    #[test]
+    fn test_simulator_edit_next_sequence_while_active_survives_poll_and_governs_next_frame() {
+        use crate::ui::simulator_panel::{
+            SimMatchModeDraft, SimReplyKindDraft, SimResponderRuleDraft,
+        };
+
+        let ctx = egui::Context::default();
+        let mut app =
+            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+
+        // User edits next_sequence to 77 while simulator is active (idle, not streaming)
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::SetNextSequence(77)]);
+        // Polling active session events MUST NOT clobber next_sequence back to 0!
+        app.poll_active_session_events();
+        assert_eq!(
+            app.simulator_state.next_sequence, 77,
+            "manual next_sequence edit while active must survive poll_active_session_events"
+        );
+        assert_eq!(app.sim_shared_seq.load(Ordering::Acquire), 77);
+
+        // Single-frame inject must encode seq=77 and advance to 78
+        app.handle_simulator_actions(&ctx, vec![SimulatorAction::InjectCurrentFrame]);
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.is_empty() && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let first = app
+            .frame_history
+            .iter()
+            .next()
+            .expect("injected frame must decode");
+        assert_eq!(first.seq, Some(77));
+        assert_eq!(app.simulator_state.next_sequence, 78);
+
+        // Manual edit to 120 must also govern the next CurrentTemplateFrame responder reply
+        app.simulator_state.responder_rules = vec![SimResponderRuleDraft {
+            id: "seq-check".to_string(),
+            name: "SeqCheck".to_string(),
+            enabled: true,
+            match_mode: SimMatchModeDraft::HexPrefix,
+            pattern: "01 03".to_string(),
+            delay_ms: 0,
+            reply_kind: SimReplyKindDraft::CurrentTemplateFrame,
+            reply_payload: String::new(),
+        }];
+        app.handle_simulator_actions(
+            &ctx,
+            vec![
+                SimulatorAction::SetNextSequence(120),
+                SimulatorAction::SyncResponderRules,
+            ],
+        );
+        app.poll_active_session_events();
+        assert_eq!(app.simulator_state.next_sequence, 120);
+
+        app.handle_send_actions(vec![SendAction::SendOnce {
+            payload: vec![0x01, 0x03, 0x00, 0x01],
+            raw_input: "01 03 00 01".to_string(),
+        }]);
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 2 && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let second = app
+            .frame_history
+            .iter()
+            .nth(1)
+            .expect("responder template reply must decode");
+        assert_eq!(
+            second.seq,
+            Some(120),
+            "CurrentTemplateFrame responder reply must use updated manual sequence 120"
+        );
+        assert_eq!(app.simulator_state.next_sequence, 121);
+
+        app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_protocol_or_template_hot_swap_cancels_pending_delayed_responder_reply() {
+        use crate::ui::simulator_panel::{
+            SimMatchModeDraft, SimReplyKindDraft, SimResponderRuleDraft,
+        };
+
+        let ctx = egui::Context::default();
+        let mut app =
+            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+
+        // --- Part A: Protocol hot-swap cancels pending delayed responder reply & stale one-shot ---
+        app.simulator_state.responder_rules = vec![SimResponderRuleDraft {
+            id: "delayed-fw".to_string(),
+            name: "DelayedCsv".to_string(),
+            enabled: true,
+            match_mode: SimMatchModeDraft::TextExact,
+            pattern: "PING".to_string(),
+            delay_ms: 140,
+            reply_kind: SimReplyKindDraft::StaticText,
+            reply_payload: r"12.5,34.5\n".to_string(),
+        }];
+        app.handle_simulator_actions(
+            &ctx,
+            vec![
+                SimulatorAction::SyncResponderRules,
+                SimulatorAction::TriggerOneShotFault(SimOneShotFault::CorruptChecksum),
+            ],
+        );
+
+        // Queue a 140ms delayed reply from CustomTemplate session
+        app.handle_send_actions(vec![SendAction::SendOnce {
+            payload: b"PING\r\n".to_vec(),
+            raw_input: "PING".to_string(),
+        }]);
+        // Give writer thread time to process PING and enqueue the delayed reply
+        thread::sleep(Duration::from_millis(25));
+
+        // Hot-swap protocol to FireWater BEFORE the 140ms delay elapses
+        app.apply_protocol_selection(ProtocolKind::FireWater);
+        assert_eq!(app.protocol_kind, ProtocolKind::FireWater);
+        assert!(
+            app.sim_pending_one_shot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "protocol hot-swap must clear stale sim_pending_one_shot"
+        );
+
+        // Wait well past 140ms while polling -> ZERO stale bytes may leak into FireWater codec
+        let wait_a = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < wait_a {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.waveform_store.is_empty(),
+            "delayed reply from prior protocol must be purged on protocol hot-swap"
+        );
+        assert_eq!(
+            app.simulator_panel_view().responder_hits,
+            0,
+            "cancelled delayed reply must not deliver any hit"
+        );
+
+        // --- Part B: Template hot-swap cancels pending delayed CurrentTemplateFrame reply ---
+        app.apply_protocol_selection(ProtocolKind::CustomTemplate);
+        app.simulator_state.responder_rules = vec![SimResponderRuleDraft {
+            id: "delayed-tpl".to_string(),
+            name: "DelayedTemplate".to_string(),
+            enabled: true,
+            match_mode: SimMatchModeDraft::HexPrefix,
+            pattern: "01 03".to_string(),
+            delay_ms: 140,
+            reply_kind: SimReplyKindDraft::CurrentTemplateFrame,
+            reply_payload: String::new(),
+        }];
+        app.handle_simulator_actions(
+            &ctx,
+            vec![
+                SimulatorAction::SyncResponderRules,
+                SimulatorAction::TriggerOneShotFault(SimOneShotFault::DuplicateFrame),
+            ],
+        );
+
+        app.handle_send_actions(vec![SendAction::SendOnce {
+            payload: vec![0x01, 0x03, 0x00, 0x00],
+            raw_input: "01 03 00 00".to_string(),
+        }]);
+        thread::sleep(Duration::from_millis(25));
+
+        let mut next_tpl = ProtocolTemplate::generic_binary_example();
+        next_tpl.name = "热切换新模板".to_string();
+        next_tpl.header = vec![0x5A, 0xA5];
+        app.apply_custom_template(next_tpl);
+        assert!(
+            app.sim_pending_one_shot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "template hot-swap must clear stale sim_pending_one_shot"
+        );
+
+        let wait_b = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < wait_b {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.frame_history.is_empty() && app.waveform_store.is_empty(),
+            "delayed reply from prior template must be purged on template hot-swap"
+        );
+        assert_eq!(app.simulator_panel_view().responder_hits, 0);
+
+        app.stop_simulator_session();
     }
 }
