@@ -80,6 +80,24 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
     crc
 }
 
+/// Computes the wire checksum bytes for `data` according to `kind`.
+///
+/// - [`ChecksumKind::None`] returns an empty `Vec`
+/// - [`ChecksumKind::Sum8`] and [`ChecksumKind::Xor8`] return 1 byte
+/// - [`ChecksumKind::Crc16ModbusLe`], [`ChecksumKind::Crc16ModbusBe`], and
+///   [`ChecksumKind::Crc16CcittBe`] return 2 bytes in the configured endianness
+#[must_use]
+pub fn compute_checksum(kind: ChecksumKind, data: &[u8]) -> Vec<u8> {
+    match kind {
+        ChecksumKind::None => Vec::new(),
+        ChecksumKind::Sum8 => vec![sum8(data)],
+        ChecksumKind::Xor8 => vec![xor8(data)],
+        ChecksumKind::Crc16ModbusLe => crc16_modbus(data).to_le_bytes().to_vec(),
+        ChecksumKind::Crc16ModbusBe => crc16_modbus(data).to_be_bytes().to_vec(),
+        ChecksumKind::Crc16CcittBe => crc16_ccitt(data).to_be_bytes().to_vec(),
+    }
+}
+
 /// Zero-allocation fast checksum predicate for streaming hot paths and lookahead scanning.
 ///
 /// Returns:
@@ -278,6 +296,30 @@ mod tests {
             assert_eq!(crc16_modbus(slice), bit_by_bit_crc16_modbus(slice));
             assert_eq!(crc16_ccitt(slice), bit_by_bit_crc16_ccitt(slice));
         }
+
+        // Verify compute_checksum wire bytes for all variants (including Modbus RTU 01 03 00 00 00 02)
+        let modbus_req = [0x01u8, 0x03, 0x00, 0x00, 0x00, 0x02];
+        assert!(compute_checksum(ChecksumKind::None, &modbus_req).is_empty());
+        assert_eq!(
+            compute_checksum(ChecksumKind::Sum8, &modbus_req),
+            vec![0x06]
+        );
+        assert_eq!(
+            compute_checksum(ChecksumKind::Xor8, &modbus_req),
+            vec![0x00]
+        );
+        assert_eq!(
+            compute_checksum(ChecksumKind::Crc16ModbusLe, &modbus_req),
+            vec![0xC4, 0x0B]
+        );
+        assert_eq!(
+            compute_checksum(ChecksumKind::Crc16ModbusBe, &modbus_req),
+            vec![0x0B, 0xC4]
+        );
+        assert_eq!(
+            compute_checksum(ChecksumKind::Crc16CcittBe, b"123456789"),
+            vec![0x29, 0xB1]
+        );
     }
 
     #[test]

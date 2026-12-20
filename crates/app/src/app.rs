@@ -11,9 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use baudcraft_core::{
-    DataSource, DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES,
-    PortInfo, ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress,
-    SerialConfig, TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
+    DataSource, DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_MACRO_IMPORT_BYTES,
+    MAX_TEMPLATE_JSON_BYTES, MacroLibrary, PortInfo, ProtocolCodec, ProtocolKind, ProtocolTemplate,
+    ReplayConfig, ReplayProgress, SerialConfig, TerminalBuffer, TimeSource, TransportError,
+    TransportState, WaveformStore,
 };
 use baudcraft_protocols::try_create_codec_with_template;
 use baudcraft_transports::{
@@ -2205,6 +2206,18 @@ impl BaudCraftApp {
                 OscilloscopeAction::OpenSimulator => {
                     self.switch_transport_mode(ctx, AppTransportMode::Simulator);
                 }
+                OscilloscopeAction::StartSimulatorStream => {
+                    if self.sim_handle.as_ref().is_none_or(SimHandle::is_closed) {
+                        self.start_simulator_session(ctx);
+                    }
+                    self.start_simulator_stream(ctx);
+                }
+                OscilloscopeAction::InjectOneSimFrame => {
+                    if self.sim_handle.as_ref().is_none_or(SimHandle::is_closed) {
+                        self.start_simulator_session(ctx);
+                    }
+                    self.inject_current_simulator_frame(ctx);
+                }
             }
         }
     }
@@ -2225,19 +2238,127 @@ impl BaudCraftApp {
         }
     }
 
+    fn import_macros_file(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入快捷指令库失败：无法打开文件 {display_path} ({err})"
+                )));
+                return;
+            }
+        };
+        let mut raw = Vec::new();
+        let limit = (MAX_MACRO_IMPORT_BYTES as u64).saturating_add(1);
+        if let Err(err) = file.take(limit).read_to_end(&mut raw) {
+            self.status_state.notice = Some(StatusNotice::error(format!(
+                "导入快捷指令库失败：读取文件 {display_path} 出错 ({err})"
+            )));
+            return;
+        }
+        if raw.len() > MAX_MACRO_IMPORT_BYTES {
+            self.status_state.notice = Some(StatusNotice::error(format!(
+                "导入快捷指令库失败：文件 {display_path} 超出最大限制 ({MAX_MACRO_IMPORT_BYTES} 字节)"
+            )));
+            return;
+        }
+        let text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入快捷指令库失败：{display_path} 不是有效的 UTF-8 文本 ({err})"
+                )));
+                return;
+            }
+        };
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        let parsed = if is_yaml {
+            MacroLibrary::from_yaml_str(&text)
+        } else {
+            MacroLibrary::from_json_str(&text)
+        };
+        match parsed {
+            Ok(library) => {
+                let group_count = library.groups.len();
+                let cmd_count: usize = library.groups.iter().map(|g| g.commands.len()).sum();
+                self.send_state.macro_library = library;
+                self.send_state.clamp_selected_group();
+                self.send_state.macro_error = None;
+                self.settings_dirty = true;
+                self.persist_settings_if_configured();
+                self.status_state.notice = Some(StatusNotice::info(format!(
+                    "已导入快捷指令库（{group_count} 个分组，{cmd_count} 条指令）"
+                )));
+            }
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导入快捷指令库失败 ({display_path}): {err}"
+                )));
+            }
+        }
+    }
+
+    fn export_macros_file(&mut self, path: PathBuf) {
+        let display_path = path.display().to_string();
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        let serialized = if is_yaml {
+            self.send_state.macro_library.to_yaml_string()
+        } else {
+            self.send_state.macro_library.to_json_pretty()
+        };
+        match serialized {
+            Ok(content) => match std::fs::write(&path, content) {
+                Ok(()) => {
+                    let total = self.send_state.total_macro_count();
+                    self.status_state.notice = Some(StatusNotice::info(format!(
+                        "已导出快捷指令库（{total} 条指令）至 {display_path}"
+                    )));
+                }
+                Err(err) => {
+                    self.status_state.notice = Some(StatusNotice::error(format!(
+                        "导出快捷指令库至 {display_path} 失败: {err}"
+                    )));
+                }
+            },
+            Err(err) => {
+                self.status_state.notice = Some(StatusNotice::error(format!(
+                    "导出快捷指令库失败（当前指令库校验未通过）: {err}"
+                )));
+            }
+        }
+    }
+
     fn handle_send_actions(&mut self, actions: Vec<SendAction>) {
         if actions.is_empty() {
             return;
         }
-        if self.is_replay_read_only() {
-            self.status_state.notice = Some(StatusNotice::warning(
-                "离线回放模式为只读，无法发送串口数据",
-            ));
-            return;
-        }
+        let read_only = self.is_replay_read_only();
         for action in actions {
             match action {
+                SendAction::ImportMacros(path) => {
+                    self.import_macros_file(path);
+                }
+                SendAction::ExportMacros(path) => {
+                    self.export_macros_file(path);
+                }
+                SendAction::MacroLibraryChanged => {
+                    self.settings_dirty = true;
+                    self.persist_settings_if_configured();
+                }
                 SendAction::SendOnce { payload, raw_input } => {
+                    if read_only {
+                        self.status_state.notice = Some(StatusNotice::warning(
+                            "离线回放模式为只读，无法发送串口数据",
+                        ));
+                        continue;
+                    }
                     if let Some(ref session) = self.session {
                         if session.send_bytes(payload) {
                             record_history(
@@ -2262,6 +2383,12 @@ impl BaudCraftApp {
                     payload,
                     raw_input,
                 } => {
+                    if read_only {
+                        self.status_state.notice = Some(StatusNotice::warning(
+                            "离线回放模式为只读，无法发送串口数据",
+                        ));
+                        continue;
+                    }
                     if let Some(ref session) = self.session {
                         match session.start_periodic_tx(Duration::from_millis(interval_ms), payload)
                         {
@@ -2289,6 +2416,12 @@ impl BaudCraftApp {
                     }
                 }
                 SendAction::StopPeriodic => {
+                    if read_only {
+                        self.status_state.notice = Some(StatusNotice::warning(
+                            "离线回放模式为只读，无法发送串口数据",
+                        ));
+                        continue;
+                    }
                     if let Some(ref session) = self.session {
                         session.stop_periodic_tx();
                         self.cached_periodic_running = false;
@@ -2456,6 +2589,8 @@ impl BaudCraftApp {
                                 &self.waveform_store,
                                 self.protocol_kind,
                                 highlighted,
+                                self.app_mode == AppTransportMode::Simulator,
+                                sim_panel_view.streaming,
                                 palette,
                             ));
                         }
@@ -2648,6 +2783,7 @@ impl eframe::App for BaudCraftApp {
                     frame_inspector_state: &mut self.frame_inspector_state,
                     protocol_kind: self.protocol_kind,
                     highlighted_frame,
+                    in_simulator_mode: self.app_mode == AppTransportMode::Simulator,
                     transport_state: &self.transport_state,
                     available_port_count: self.toolbar_state.ports.len(),
                     is_periodic_running: self.cached_periodic_running,
@@ -2703,6 +2839,7 @@ struct WorkbenchTabViewer<'a> {
     frame_inspector_state: &'a mut FrameInspectorState,
     protocol_kind: ProtocolKind,
     highlighted_frame: Option<HighlightedFrame>,
+    in_simulator_mode: bool,
     transport_state: &'a TransportState,
     available_port_count: usize,
     is_periodic_running: bool,
@@ -2783,6 +2920,8 @@ impl TabViewer for WorkbenchTabViewer<'_> {
                     self.waveform_store,
                     self.protocol_kind,
                     self.highlighted_frame,
+                    self.in_simulator_mode,
+                    self.sim_panel_view.streaming,
                     self.palette,
                 ));
             }
@@ -2817,7 +2956,7 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
             let surface = dock_state.main_surface_mut();
             surface.split_below(
                 NodeIndex::root(),
-                0.68,
+                0.52,
                 vec![PanelTab::SendControl, PanelTab::Simulator],
             );
             dock_state
@@ -2833,16 +2972,18 @@ pub fn build_dock_preset(preset: WorkspacePreset) -> DockState<PanelTab> {
             dock_state
         }
         WorkspacePreset::Workbench => {
-            let mut dock_state = DockState::new(vec![PanelTab::Terminal]);
+            // Left-Watch (58%): Waveform Plotter (62%) over Frame Inspector (38%)
+            // Right-Write (42%): Terminal (45%) over [SendControl, Simulator] (55%)
+            let mut dock_state = DockState::new(vec![PanelTab::Oscilloscope]);
             let surface = dock_state.main_surface_mut();
             let [left_node, right_node] =
-                surface.split_right(NodeIndex::root(), 0.46, vec![PanelTab::Oscilloscope]);
+                surface.split_right(NodeIndex::root(), 0.58, vec![PanelTab::Terminal]);
+            surface.split_below(left_node, 0.62, vec![PanelTab::FrameInspector]);
             surface.split_below(
-                left_node,
-                0.68,
+                right_node,
+                0.45,
                 vec![PanelTab::SendControl, PanelTab::Simulator],
             );
-            surface.split_below(right_node, 0.62, vec![PanelTab::FrameInspector]);
             dock_state
         }
     }
@@ -3275,23 +3416,114 @@ mod tests {
 
     #[test]
     fn test_layout_presets_construct_expected_dock_tabs() {
+        use egui_dock::Node;
+
         let serial_only = build_dock_preset(WorkspacePreset::SerialOnly);
         let scope_only = build_dock_preset(WorkspacePreset::Oscilloscope);
         let all_in_one = build_dock_preset(WorkspacePreset::Workbench);
+
+        // 1. Tab membership checks
         assert!(dock_contains_tab(&serial_only, PanelTab::Terminal));
         assert!(dock_contains_tab(&serial_only, PanelTab::SendControl));
         assert!(dock_contains_tab(&serial_only, PanelTab::Simulator));
         assert!(!dock_contains_tab(&serial_only, PanelTab::Oscilloscope));
         assert!(!dock_contains_tab(&serial_only, PanelTab::FrameInspector));
+
         assert!(dock_contains_tab(&scope_only, PanelTab::Oscilloscope));
         assert!(dock_contains_tab(&scope_only, PanelTab::FrameInspector));
         assert!(dock_contains_tab(&scope_only, PanelTab::Simulator));
         assert!(!dock_contains_tab(&scope_only, PanelTab::Terminal));
+
         assert!(dock_contains_tab(&all_in_one, PanelTab::Terminal));
         assert!(dock_contains_tab(&all_in_one, PanelTab::SendControl));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Simulator));
         assert!(dock_contains_tab(&all_in_one, PanelTab::Oscilloscope));
         assert!(dock_contains_tab(&all_in_one, PanelTab::FrameInspector));
+
+        // 2. Verify Workbench Left-Watch (58% -> Oscilloscope 62% / FrameInspector 38%) +
+        //    Right-Write (42% -> Terminal 45% / [SendControl, Simulator] 55%) geometry
+        let wb_tree = all_in_one.main_surface();
+        match &wb_tree[NodeIndex::root()] {
+            Node::Horizontal(split) => assert!(
+                (split.fraction - 0.58).abs() < 1e-4,
+                "Workbench left/right split must be 0.58, got {}",
+                split.fraction
+            ),
+            other => panic!("Workbench root must be Horizontal split, got {other:?}"),
+        }
+        let left_idx = NodeIndex::root().left();
+        let right_idx = NodeIndex::root().right();
+        match &wb_tree[left_idx] {
+            Node::Vertical(split) => assert!(
+                (split.fraction - 0.62).abs() < 1e-4,
+                "Workbench left vertical split must be 0.62, got {}",
+                split.fraction
+            ),
+            other => panic!("Workbench left column must be Vertical split, got {other:?}"),
+        }
+        assert_eq!(
+            wb_tree[left_idx.left()].tabs(),
+            Some(&[PanelTab::Oscilloscope][..])
+        );
+        assert_eq!(
+            wb_tree[left_idx.right()].tabs(),
+            Some(&[PanelTab::FrameInspector][..])
+        );
+
+        match &wb_tree[right_idx] {
+            Node::Vertical(split) => assert!(
+                (split.fraction - 0.45).abs() < 1e-4,
+                "Workbench right vertical split must be 0.45, got {}",
+                split.fraction
+            ),
+            other => panic!("Workbench right column must be Vertical split, got {other:?}"),
+        }
+        assert_eq!(
+            wb_tree[right_idx.left()].tabs(),
+            Some(&[PanelTab::Terminal][..])
+        );
+        assert_eq!(
+            wb_tree[right_idx.right()].tabs(),
+            Some(&[PanelTab::SendControl, PanelTab::Simulator][..])
+        );
+
+        // 3. Verify SerialOnly balanced 52% Terminal / 48% [SendControl, Simulator]
+        let serial_tree = serial_only.main_surface();
+        match &serial_tree[NodeIndex::root()] {
+            Node::Vertical(split) => assert!(
+                (split.fraction - 0.52).abs() < 1e-4,
+                "SerialOnly vertical split must be 0.52, got {}",
+                split.fraction
+            ),
+            other => panic!("SerialOnly root must be Vertical split, got {other:?}"),
+        }
+        assert_eq!(
+            serial_tree[NodeIndex::root().left()].tabs(),
+            Some(&[PanelTab::Terminal][..])
+        );
+        assert_eq!(
+            serial_tree[NodeIndex::root().right()].tabs(),
+            Some(&[PanelTab::SendControl, PanelTab::Simulator][..])
+        );
+
+        // 4. Verify Oscilloscope preset keeps 62% Oscilloscope / 38% [FrameInspector, Simulator]
+        let scope_tree = scope_only.main_surface();
+        match &scope_tree[NodeIndex::root()] {
+            Node::Vertical(split) => assert!(
+                (split.fraction - 0.62).abs() < 1e-4,
+                "Oscilloscope vertical split must be 0.62, got {}",
+                split.fraction
+            ),
+            other => panic!("Oscilloscope root must be Vertical split, got {other:?}"),
+        }
+        assert_eq!(
+            scope_tree[NodeIndex::root().left()].tabs(),
+            Some(&[PanelTab::Oscilloscope][..])
+        );
+        assert_eq!(
+            scope_tree[NodeIndex::root().right()].tabs(),
+            Some(&[PanelTab::FrameInspector, PanelTab::Simulator][..])
+        );
     }
 
     #[test]
@@ -3984,6 +4216,7 @@ mod tests {
                                 frame_inspector_state: &mut app.frame_inspector_state,
                                 protocol_kind: app.protocol_kind,
                                 highlighted_frame,
+                                in_simulator_mode: app.app_mode == AppTransportMode::Simulator,
                                 transport_state: &app.transport_state,
                                 available_port_count: app.toolbar_state.ports.len(),
                                 is_periodic_running: app.cached_periodic_running,
@@ -4156,6 +4389,8 @@ mod tests {
                             &app.waveform_store,
                             app.protocol_kind,
                             highlighted,
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -4197,6 +4432,8 @@ mod tests {
                             &app.waveform_store,
                             app.protocol_kind,
                             highlighted,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -4260,6 +4497,8 @@ mod tests {
                         &app.waveform_store,
                         app.protocol_kind,
                         Some(bad_hl),
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -6087,5 +6326,129 @@ mod tests {
         assert_eq!(app.replay_data_source, None);
 
         std::fs::remove_file(&bcrec_path).expect("remove temp simulator .bcrec");
+    }
+
+    #[test]
+    fn test_oscilloscope_empty_state_actions_trigger_simulator_directly_when_in_sim_mode() {
+        let ctx = egui::Context::default();
+        let mut app =
+            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+
+        // Enter simulator mode (session ready, waveform empty)
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        assert_eq!(app.app_mode, AppTransportMode::Simulator);
+        assert!(app.waveform_store.is_empty());
+
+        // 1. Trigger single-frame injection directly from Waveform empty-state action
+        app.handle_oscilloscope_actions(&ctx, vec![OscilloscopeAction::InjectOneSimFrame]);
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.is_empty() && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !app.waveform_store.is_empty(),
+            "InjectOneSimFrame action must immediately inject and decode at least 1 waveform sample"
+        );
+        assert!(
+            !app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming),
+            "InjectOneSimFrame must not start continuous streaming"
+        );
+
+        // 2. Trigger continuous simulator stream directly from Waveform empty-state action
+        app.simulator_state.interval_ms = 20;
+        app.handle_oscilloscope_actions(&ctx, vec![OscilloscopeAction::StartSimulatorStream]);
+        assert!(
+            app.sim_handle.as_ref().is_some_and(SimHandle::is_streaming),
+            "StartSimulatorStream action must activate continuous simulator stream"
+        );
+
+        let before = app.waveform_store.len();
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.waveform_store.len() <= before && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.waveform_store.len() > before,
+            "continuous stream started from empty-state action must keep plotting samples"
+        );
+
+        app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_macro_import_export_roundtrip_and_oversized_guard() {
+        use crate::ui::status_bar::NoticeSeverity;
+        use baudcraft_core::{MacroCommand, MacroGroup, MacroLineEnding, MacroSendMode};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir =
+            std::env::temp_dir().join(format!("baudcraft_macro_io_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp macro dir");
+        let export_path = temp_dir.join("macros_roundtrip.json");
+        let oversized_path = temp_dir.join("macros_oversized.json");
+
+        let mut app =
+            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+        let custom_lib = MacroLibrary {
+            version: baudcraft_core::MACRO_LIBRARY_SCHEMA_VERSION,
+            groups: vec![MacroGroup {
+                name: "产线测试".to_string(),
+                commands: vec![MacroCommand {
+                    id: "line-modbus-read".to_string(),
+                    name: "读寄存器".to_string(),
+                    payload: "01 03 00 00 00 02 C4 0B".to_string(),
+                    mode: MacroSendMode::Hex,
+                    line_ending: MacroLineEnding::None,
+                    shortcut: Some("Alt+1".to_string()),
+                    note: "Modbus RTU 读取".to_string(),
+                }],
+            }],
+        };
+        app.send_state.macro_library = custom_lib.clone();
+
+        // 1. Export JSON via SendAction::ExportMacros
+        app.handle_send_actions(vec![SendAction::ExportMacros(export_path.clone())]);
+        assert!(export_path.exists(), "exported macro JSON must exist");
+        assert_eq!(
+            app.status_state.notice.as_ref().map(|n| n.severity),
+            Some(NoticeSeverity::Info)
+        );
+
+        // 2. Reset library to starter default, then re-import JSON and verify exact roundtrip
+        app.send_state.macro_library = MacroLibrary::default_starter();
+        assert_ne!(app.send_state.macro_library, custom_lib);
+        app.handle_send_actions(vec![SendAction::ImportMacros(export_path.clone())]);
+        assert_eq!(app.send_state.macro_library, custom_lib);
+        assert_eq!(
+            app.status_state.notice.as_ref().map(|n| n.severity),
+            Some(NoticeSeverity::Info)
+        );
+
+        // 3. Oversized file (> MAX_MACRO_IMPORT_BYTES) must be rejected without clobbering library
+        let oversized_buf = vec![b' '; MAX_MACRO_IMPORT_BYTES + 16];
+        std::fs::write(&oversized_path, oversized_buf).expect("write oversized macro file");
+        app.handle_send_actions(vec![SendAction::ImportMacros(oversized_path.clone())]);
+        assert_eq!(
+            app.send_state.macro_library, custom_lib,
+            "oversized import must preserve existing macro library"
+        );
+        let err_notice = app
+            .status_state
+            .notice
+            .as_ref()
+            .expect("oversized import must emit error notice");
+        assert_eq!(err_notice.severity, NoticeSeverity::Error);
+        assert!(
+            err_notice.message.contains("超出最大限制"),
+            "unexpected error notice: {}",
+            err_notice.message
+        );
+
+        std::fs::remove_dir_all(&temp_dir).expect("clean up temp macro dir");
     }
 }

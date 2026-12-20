@@ -1,7 +1,16 @@
-//! IME-safe transmit control panel: ASCII/Hex mode, read-only Hex validation, line endings,
-//! deduplicated send history, and generation-guarded periodic transmission controls.
+//! IME-safe transmit control panel: ASCII/Hex mode, read-only Hex validation, one-click Hex
+//! checksum append, line endings, deduplicated send history, generation-guarded periodic
+//! transmission controls, and [`MacroLibrary`] quick-send commands.
 
-use baudcraft_core::{HexParseError, MacroLibrary, TransportState, validate_and_parse_hex};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use baudcraft_core::{
+    ChecksumKind, HexParseError, MAX_MACRO_COMMANDS_TOTAL, MAX_MACRO_GROUPS, MacroCommand,
+    MacroGroup, MacroLibrary, MacroLineEnding, MacroSendMode, TransportState, format_hex_upper,
+    validate_and_parse_hex,
+};
+use baudcraft_protocols::checksum::compute_checksum;
 use egui::{CornerRadius, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +38,24 @@ pub enum SendMode {
     #[default]
     Ascii,
     Hex,
+}
+
+impl SendMode {
+    #[must_use]
+    pub const fn to_macro_mode(self) -> MacroSendMode {
+        match self {
+            Self::Ascii => MacroSendMode::Ascii,
+            Self::Hex => MacroSendMode::Hex,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_macro_mode(mode: MacroSendMode) -> Self {
+        match mode {
+            MacroSendMode::Ascii => Self::Ascii,
+            MacroSendMode::Hex => Self::Hex,
+        }
+    }
 }
 
 /// Optional line terminator appended after encoding the send payload.
@@ -61,6 +88,80 @@ impl LineEnding {
             Self::Cr => "\\r (CR)",
         }
     }
+
+    #[must_use]
+    pub const fn to_macro_ending(self) -> MacroLineEnding {
+        match self {
+            Self::None => MacroLineEnding::None,
+            Self::CrLf => MacroLineEnding::CrLf,
+            Self::Lf => MacroLineEnding::Lf,
+            Self::Cr => MacroLineEnding::Cr,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_macro_ending(ending: MacroLineEnding) -> Self {
+        match ending {
+            MacroLineEnding::None => Self::None,
+            MacroLineEnding::CrLf => Self::CrLf,
+            MacroLineEnding::Lf => Self::Lf,
+            MacroLineEnding::Cr => Self::Cr,
+        }
+    }
+}
+
+fn macro_line_ending_label(ending: MacroLineEnding) -> &'static str {
+    LineEnding::from_macro_ending(ending).label()
+}
+
+/// Active sub-view inside the send panel (`单条发送` vs `快捷指令`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendPanelView {
+    #[default]
+    Compose,
+    Macros,
+}
+
+/// Supported checksum algorithms for one-click append in Hex send mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SendChecksumKind {
+    Crc16ModbusLe,
+    Crc16ModbusBe,
+    Crc16CcittFalseBe,
+    Sum8,
+    Xor8,
+}
+
+impl SendChecksumKind {
+    pub const ALL: [Self; 5] = [
+        Self::Crc16ModbusLe,
+        Self::Crc16ModbusBe,
+        Self::Crc16CcittFalseBe,
+        Self::Sum8,
+        Self::Xor8,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Crc16ModbusLe => "CRC16-Modbus (LE)",
+            Self::Crc16ModbusBe => "CRC16-Modbus (BE)",
+            Self::Crc16CcittFalseBe => "CRC16-CCITT (BE)",
+            Self::Sum8 => "Sum8 累加和",
+            Self::Xor8 => "Xor8 异或",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_core_kind(self) -> ChecksumKind {
+        match self {
+            Self::Crc16ModbusLe => ChecksumKind::Crc16ModbusLe,
+            Self::Crc16ModbusBe => ChecksumKind::Crc16ModbusBe,
+            Self::Crc16CcittFalseBe => ChecksumKind::Crc16CcittBe,
+            Self::Sum8 => ChecksumKind::Sum8,
+            Self::Xor8 => ChecksumKind::Xor8,
+        }
+    }
 }
 
 /// Actions emitted by the send panel for [`crate::app::BaudCraftApp`] to execute.
@@ -76,6 +177,9 @@ pub enum SendAction {
         raw_input: String,
     },
     StopPeriodic,
+    ImportMacros(PathBuf),
+    ExportMacros(PathBuf),
+    MacroLibraryChanged,
 }
 
 /// Persistent UI state for the transmit panel.
@@ -89,6 +193,15 @@ pub struct SendPanelState {
     pub history: Vec<String>,
     pub periodic_interval_input: String,
     pub macro_library: MacroLibrary,
+    pub active_view: SendPanelView,
+    pub selected_macro_group: usize,
+    pub new_group_name_input: String,
+    pub new_macro_name_input: String,
+    pub new_macro_payload_input: String,
+    pub new_macro_mode: MacroSendMode,
+    pub new_macro_line_ending: MacroLineEnding,
+    pub macro_error: Option<String>,
+    pub checksum_error: Option<String>,
 }
 
 impl Default for SendPanelState {
@@ -100,8 +213,239 @@ impl Default for SendPanelState {
             history: Vec::new(),
             periodic_interval_input: "1000".to_string(),
             macro_library: MacroLibrary::default(),
+            active_view: SendPanelView::Compose,
+            selected_macro_group: 0,
+            new_group_name_input: String::new(),
+            new_macro_name_input: String::new(),
+            new_macro_payload_input: String::new(),
+            new_macro_mode: MacroSendMode::Ascii,
+            new_macro_line_ending: MacroLineEnding::CrLf,
+            macro_error: None,
+            checksum_error: None,
         }
     }
+}
+
+impl SendPanelState {
+    /// Total number of quick-send commands across all macro groups.
+    #[must_use]
+    pub fn total_macro_count(&self) -> usize {
+        self.macro_library
+            .groups
+            .iter()
+            .map(|g| g.commands.len())
+            .sum()
+    }
+
+    /// Clamps `selected_macro_group` to the valid range of `macro_library.groups`.
+    pub fn clamp_selected_group(&mut self) {
+        if self.macro_library.groups.is_empty() {
+            self.selected_macro_group = 0;
+        } else if self.selected_macro_group >= self.macro_library.groups.len() {
+            self.selected_macro_group = self.macro_library.groups.len() - 1;
+        }
+    }
+
+    /// Validates `self.input` in Hex mode without mutating it on failure, appends the requested
+    /// checksum bytes on success, and stores any validation error in `self.checksum_error`.
+    pub fn try_append_checksum(&mut self, kind: SendChecksumKind) -> Result<(), String> {
+        match append_checksum_to_hex_input(&self.input, kind) {
+            Ok(updated_hex) => {
+                self.input = updated_hex;
+                self.checksum_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.checksum_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Creates a new macro group and selects it.
+    pub fn add_macro_group(&mut self, raw_name: &str) -> Result<usize, String> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            let err = "分组名称不能为空".to_string();
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.macro_library.groups.len() >= MAX_MACRO_GROUPS {
+            let err = format!("快捷指令分组数已达上限 ({MAX_MACRO_GROUPS})");
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+        if self
+            .macro_library
+            .groups
+            .iter()
+            .any(|g| g.name.eq_ignore_ascii_case(trimmed))
+        {
+            let err = format!("分组「{trimmed}」已存在");
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+        self.macro_library.groups.push(MacroGroup {
+            name: trimmed.to_string(),
+            commands: Vec::new(),
+        });
+        let idx = self.macro_library.groups.len() - 1;
+        self.selected_macro_group = idx;
+        self.macro_error = None;
+        Ok(idx)
+    }
+
+    /// Validates and appends a new quick-send command to `group_idx` without mutating the caller's
+    /// raw payload string on validation failure.
+    pub fn add_macro_command(
+        &mut self,
+        group_idx: usize,
+        raw_name: &str,
+        raw_payload: &str,
+        mode: MacroSendMode,
+        line_ending: MacroLineEnding,
+        note: &str,
+    ) -> Result<String, String> {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            let err = "指令名称不能为空".to_string();
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.total_macro_count() >= MAX_MACRO_COMMANDS_TOTAL {
+            let err = format!("快捷指令总数已达上限 ({MAX_MACRO_COMMANDS_TOTAL})");
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+
+        // Validate payload with IME-safe read-only check
+        let built = build_tx_payload(
+            raw_payload,
+            SendMode::from_macro_mode(mode),
+            LineEnding::from_macro_ending(line_ending),
+        )
+        .inspect_err(|err| {
+            self.macro_error = Some(err.clone());
+        })?;
+        if built.is_empty() {
+            let err = "指令内容与尾缀不能同时为空".to_string();
+            self.macro_error = Some(err.clone());
+            return Err(err);
+        }
+
+        let id = self.allocate_unique_macro_id();
+        let command = MacroCommand {
+            id: id.clone(),
+            name: name.to_string(),
+            payload: raw_payload.to_string(),
+            mode,
+            line_ending,
+            shortcut: None,
+            note: note.trim().to_string(),
+        };
+
+        // Transactional validation against a cloned library before committing
+        let mut candidate = self.macro_library.clone();
+        if candidate.groups.is_empty() {
+            candidate.groups.push(MacroGroup {
+                name: "常用调试".to_string(),
+                commands: Vec::new(),
+            });
+        }
+        let target_idx = group_idx.min(candidate.groups.len() - 1);
+        candidate.groups[target_idx].commands.push(command);
+        if let Err(err) = candidate.validate() {
+            let msg = format!("保存快捷指令失败: {err}");
+            self.macro_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        self.macro_library = candidate;
+        self.selected_macro_group = target_idx;
+        self.macro_error = None;
+        Ok(id)
+    }
+
+    /// Saves the current Compose input + mode + line ending as a new quick-send command in the
+    /// active macro group. Never mutates `self.input`.
+    pub fn save_current_compose_as_macro(&mut self) -> Result<String, String> {
+        let name = if self.input.trim().is_empty() {
+            format!("尾缀 {}", self.line_ending.label())
+        } else {
+            truncate_preview(self.input.trim(), 18)
+        };
+        let target_group = self.selected_macro_group;
+        let payload = self.input.clone();
+        let mode = self.mode.to_macro_mode();
+        let ending = self.line_ending.to_macro_ending();
+        self.add_macro_command(target_group, &name, &payload, mode, ending, "")
+    }
+
+    /// Removes the macro command matching `cmd_id` from `group_idx`. Returns `true` if removed.
+    pub fn delete_macro_command(&mut self, group_idx: usize, cmd_id: &str) -> bool {
+        let Some(group) = self.macro_library.groups.get_mut(group_idx) else {
+            return false;
+        };
+        let before = group.commands.len();
+        group.commands.retain(|c| c.id != cmd_id);
+        let removed = group.commands.len() < before;
+        if removed {
+            self.macro_error = None;
+        }
+        removed
+    }
+
+    /// Loads `cmd` into the Compose editor for inspection or quick editing.
+    pub fn load_macro_into_compose(&mut self, cmd: &MacroCommand) {
+        self.input = cmd.payload.clone();
+        self.mode = SendMode::from_macro_mode(cmd.mode);
+        self.line_ending = LineEnding::from_macro_ending(cmd.line_ending);
+        self.checksum_error = None;
+        self.macro_error = None;
+        self.active_view = SendPanelView::Compose;
+    }
+
+    fn allocate_unique_macro_id(&self) -> String {
+        let existing: HashSet<&str> = self
+            .macro_library
+            .groups
+            .iter()
+            .flat_map(|g| g.commands.iter().map(|c| c.id.as_str()))
+            .collect();
+        let mut seq = existing.len().saturating_add(1);
+        loop {
+            let candidate = format!("macro-{seq}");
+            if !existing.contains(candidate.as_str()) {
+                return candidate;
+            }
+            seq = seq.saturating_add(1);
+        }
+    }
+}
+
+/// Builds a [`SendAction::SendOnce`] from a [`MacroCommand`] using [`MacroCommand::build_payload`].
+pub fn build_macro_send_action(cmd: &MacroCommand) -> Result<SendAction, String> {
+    let payload = cmd.build_payload()?;
+    if payload.is_empty() {
+        return Err(format!("快捷指令「{}」内容为空，无法发送", cmd.name));
+    }
+    Ok(SendAction::SendOnce {
+        payload,
+        raw_input: cmd.payload.clone(),
+    })
+}
+
+/// Validates a Hex input string without mutating the caller's buffer, computes the selected
+/// checksum via [`baudcraft_protocols::checksum::compute_checksum`], appends the checksum bytes,
+/// and returns uppercase space-separated Hex text.
+pub fn append_checksum_to_hex_input(input: &str, kind: SendChecksumKind) -> Result<String, String> {
+    let mut bytes = validate_and_parse_hex(input).map_err(|err| format_hex_error(&err))?;
+    if bytes.is_empty() {
+        return Err("请先输入至少 1 个 Hex 字节再追加校验码".to_string());
+    }
+    let checksum_bytes = compute_checksum(kind.to_core_kind(), &bytes);
+    bytes.extend_from_slice(&checksum_bytes);
+    Ok(format_hex_upper(&bytes))
 }
 
 /// Purely validates and builds the outbound payload bytes from `input` without modifying `input`.
@@ -170,8 +514,12 @@ pub fn record_history(history: &mut Vec<String>, entry: &str, max_entries: usize
 #[cfg(test)]
 #[derive(Default)]
 struct SendPanelLayoutProbe {
+    row0_controls: Vec<(&'static str, egui::Rect)>,
     row1_controls: Vec<(&'static str, egui::Rect)>,
     row3_controls: Vec<(&'static str, egui::Rect)>,
+    macro_toolbar_controls: Vec<(&'static str, egui::Rect)>,
+    macro_form_controls: Vec<(&'static str, egui::Rect)>,
+    macro_first_card_controls: Vec<(&'static str, egui::Rect)>,
     input_frame_rect: Option<egui::Rect>,
     byte_count_right_aligned: bool,
 }
@@ -212,30 +560,104 @@ fn render_send_panel_inner(
     let mut actions = Vec::new();
     let is_connected = matches!(transport_state, TransportState::Connected);
     const READ_ONLY_REPLAY_HINT: &str = "离线回放模式为只读，不支持发送数据";
+    const PERIODIC_LOCK_HINT: &str = "定时发送运行中，请先停止定时发送再编辑";
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
     let panel_width = ui.available_width();
-    // Tighten vertical section rhythm inside the compact send panel so Row 1 + editor + Row 3
-    // stay 100% visible with comfortable breathing room even in 920×660 windows.
-    ui.spacing_mut().item_spacing.y = 5.0;
+    state.clamp_selected_group();
+
+    // Tighten vertical section rhythm so Compose (Row 0..Row 3) and Macros views stay 100%
+    // visible with comfortable breathing room across compact and standard window sizes.
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Row 0: View switcher (`单条发送` | `快捷指令 (N)`) + quick-save button in Compose mode
+    let macro_count = state.total_macro_count();
+    let compact_header = panel_width < 390.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+        ui.spacing_mut().button_padding = Vec2::new(if compact_header { 6.0 } else { 8.0 }, 2.0);
+
+        let compose_resp = ui
+            .selectable_value(&mut state.active_view, SendPanelView::Compose, "单条发送")
+            .on_hover_text("编辑单条 ASCII/HEX 报文、追加校验码或启动定时发送");
+        let macros_resp = ui
+            .selectable_value(
+                &mut state.active_view,
+                SendPanelView::Macros,
+                format!("快捷指令 ({macro_count})"),
+            )
+            .on_hover_text("管理分组快捷指令库，支持一键发送与 JSON 导入导出");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.row0_controls.push(("view_compose", compose_resp.rect));
+            p.row0_controls.push(("view_macros", macros_resp.rect));
+        }
+        #[cfg(not(test))]
+        {
+            drop(compose_resp);
+            drop(macros_resp);
+        }
+
+        if state.active_view == SendPanelView::Compose {
+            let save_label = if compact_header {
+                "存为快捷"
+            } else {
+                "存为快捷指令"
+            };
+            let save_btn = egui::Button::new(
+                RichText::new(save_label)
+                    .small()
+                    .color(palette.text_primary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(control_radius);
+            let save_resp = ui
+                .add(save_btn)
+                .on_hover_text("将当前输入框内容、格式与尾缀保存至当前快捷指令分组");
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.row0_controls.push(("save_as_macro", save_resp.rect));
+            }
+            if save_resp.clicked() && state.save_current_compose_as_macro().is_ok() {
+                actions.push(SendAction::MacroLibraryChanged);
+            }
+        }
+    });
+
+    if state.active_view == SendPanelView::Macros {
+        render_macros_view(
+            ui,
+            state,
+            is_connected,
+            is_periodic_running,
+            is_read_only,
+            panel_width,
+            control_radius,
+            palette,
+            &mut actions,
+            #[cfg(test)]
+            &mut probe,
+        );
+        return actions;
+    }
 
     // Pure read-only validation of current input & periodic interval
     let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
     let hex_error = if state.mode == SendMode::Hex {
         payload_res.as_ref().err().cloned()
     } else {
+        state.checksum_error = None;
         None
     };
     let interval_res = parse_periodic_interval_ms(&state.periodic_interval_input);
 
     let editor_editable = !is_periodic_running;
-    const PERIODIC_LOCK_HINT: &str = "定时发送运行中，请先停止定时发送再编辑";
-
     let compact_row1 = panel_width < 480.0;
 
     // Row 1: Encoding mode, line ending, send history dropdown (locked while periodic TX runs)
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(if compact_row1 { 4.0 } else { 6.0 }, 4.0);
-        ui.spacing_mut().button_padding = Vec2::new(if compact_row1 { 6.0 } else { 8.0 }, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(if compact_row1 { 4.0 } else { 6.0 }, 3.0);
+        ui.spacing_mut().button_padding = Vec2::new(if compact_row1 { 6.0 } else { 8.0 }, 3.0);
 
         ui.add(
             egui::Label::new(
@@ -255,15 +677,14 @@ fn render_send_panel_inner(
             let hex_resp = ui
                 .selectable_value(&mut state.mode, SendMode::Hex, "HEX")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+            if ascii_resp.changed() || hex_resp.changed() {
+                state.checksum_error = None;
+                state.macro_error = None;
+            }
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.row1_controls.push(("ascii", ascii_resp.rect));
                 p.row1_controls.push(("hex", hex_resp.rect));
-            }
-            #[cfg(not(test))]
-            {
-                drop(ascii_resp);
-                drop(hex_resp);
             }
         });
 
@@ -346,6 +767,7 @@ fn render_send_panel_inner(
                                     }
                                     if let Some(selected) = picked {
                                         state.input = selected;
+                                        state.checksum_error = None;
                                     }
                                 }
                             })
@@ -397,9 +819,11 @@ fn render_send_panel_inner(
         }
     });
 
-    // Row 2: IME-safe input box (red border on Hex validation error; NEVER mutates `state.input`;
+    // Row 2: IME-safe input box (red border on Hex/checksum error; NEVER mutates `state.input`;
     // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
-    let input_stroke = if hex_error.is_some() {
+    let has_inline_error =
+        hex_error.is_some() || state.checksum_error.is_some() || state.macro_error.is_some();
+    let input_stroke = if hex_error.is_some() || state.checksum_error.is_some() {
         Stroke::new(1.5, palette.alert_red)
     } else if is_periodic_running {
         Stroke::new(1.0, palette.tx_amber)
@@ -412,47 +836,54 @@ fn render_send_panel_inner(
     };
 
     // Precisely reserve vertical budget for frame chrome + Row 3 actions + any active hint/error
-    // rows so Row 3 (`发送 / 定时周期 / 启动定时`) is 100% visible with zero bottom clipping even
-    // inside compact 920×660 windows.
-    let frame_v_chrome = 10.0; // inner_margin top (4) + bottom (4) + stroke (2)
-    let mut footer_reserve = frame_v_chrome + 38.0; // item_spacing(5) + Row 3 (28px) + breathing room
-    if panel_width < 340.0 {
-        footer_reserve += 32.0; // Row 3 wraps onto 2 rows in ultra-narrow panes
+    // rows so Row 3 (`发送 / +校验 / 定时周期 / 启动定时`) stays 100% visible with zero bottom clipping.
+    let frame_v_chrome = 8.0; // inner_margin top (3) + bottom (3) + stroke (2)
+    let mut footer_reserve = frame_v_chrome + 34.0; // item_spacing(4) + Row 3 (26px) + breathing room
+    let row3_wraps = panel_width < 340.0 || (state.mode == SendMode::Hex && panel_width < 410.0);
+    if row3_wraps {
+        footer_reserve += 30.0;
     }
     if is_periodic_running {
-        footer_reserve += 20.0;
+        footer_reserve += 18.0;
     }
-    if hex_error.is_some() {
-        footer_reserve += if panel_width < 480.0 { 36.0 } else { 22.0 };
+    if has_inline_error {
+        footer_reserve += if panel_width < 480.0 { 32.0 } else { 20.0 };
     }
     if !is_periodic_running && interval_res.is_err() {
-        footer_reserve += 22.0;
+        footer_reserve += 20.0;
     }
-    let max_height = (ui.available_height() - footer_reserve).clamp(24.0, 180.0);
+    let max_height = (ui.available_height() - footer_reserve).clamp(20.0, 200.0);
 
+    let mut input_changed = false;
     let input_frame_resp = egui::Frame::new()
         .fill(palette.input_bg())
         .stroke(input_stroke)
         .corner_radius(control_radius)
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("send_input_scroll")
                 .max_height(max_height)
-                .min_scrolled_height(max_height.min(24.0))
+                .min_scrolled_height(max_height.min(20.0))
                 .show(ui, |ui| {
-                    ui.add_enabled(
-                        editor_editable,
-                        egui::TextEdit::multiline(&mut state.input)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(1)
-                            .frame(egui::Frame::NONE)
-                            .hint_text(hint),
-                    )
-                    .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+                    let edit_resp = ui
+                        .add_enabled(
+                            editor_editable,
+                            egui::TextEdit::multiline(&mut state.input)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(1)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(hint),
+                        )
+                        .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+                    input_changed = edit_resp.changed();
                 });
         });
+    if input_changed {
+        state.checksum_error = None;
+        state.macro_error = None;
+    }
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.input_frame_rect = Some(input_frame_resp.response.rect);
@@ -468,12 +899,16 @@ fn render_send_panel_inner(
         );
     }
 
-    // Display precise Hex validation error directly underneath without touching `state.input`
-    if let Some(ref err) = hex_error {
+    // Display precise Hex / checksum / macro error directly underneath without touching `state.input`
+    let active_inline_error = hex_error
+        .as_deref()
+        .or(state.checksum_error.as_deref())
+        .or(state.macro_error.as_deref());
+    if let Some(err) = active_inline_error {
         ui.label(RichText::new(err).small().color(palette.alert_red));
     }
 
-    // Row 3: Send button + Periodic TX interval & Start/Stop control
+    // Row 3: Send button + optional Hex checksum menu + Periodic TX interval & Start/Stop control
     let payload_ready = payload_res.as_ref().ok().filter(|p| !p.is_empty());
     let can_send_once = !is_read_only && is_connected && payload_ready.is_some();
 
@@ -487,9 +922,10 @@ fn render_send_panel_inner(
         });
     }
 
+    let compact_row3 = panel_width < 470.0;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(if compact_row3 { 4.0 } else { 6.0 }, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(if compact_row3 { 8.0 } else { 10.0 }, 3.0);
 
         let send_btn = egui::Button::new(RichText::new("发送").strong().color(if can_send_once {
             palette.accent_fg
@@ -534,18 +970,60 @@ fn render_send_panel_inner(
             });
         }
 
-        ui.separator();
+        if state.mode == SendMode::Hex {
+            let mut chosen_checksum: Option<SendChecksumKind> = None;
+            let menu_resp = ui
+                .add_enabled_ui(editor_editable, |ui| {
+                    ui.menu_button("+ 校验 ▾", |ui| {
+                        for kind in SendChecksumKind::ALL {
+                            if ui.button(kind.label()).clicked() {
+                                chosen_checksum = Some(kind);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "计算当前 Hex 字节序列的校验码并自动追加到末尾（不改动非法输入）",
+                    )
+                    .on_disabled_hover_text(PERIODIC_LOCK_HINT)
+                })
+                .inner;
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.row3_controls.push(("checksum_menu", menu_resp.rect));
+            }
+            #[cfg(not(test))]
+            drop(menu_resp);
+            if let Some(kind) = chosen_checksum
+                && let Err(err) = state.try_append_checksum(kind)
+            {
+                state.checksum_error = Some(err);
+            }
+        }
+
+        if !compact_row3 {
+            ui.separator();
+        }
 
         // Periodic TX controls
         ui.add(
-            egui::Label::new(RichText::new("定时周期 (ms)").color(palette.text_muted))
-                .wrap_mode(egui::TextWrapMode::Extend),
+            egui::Label::new(
+                RichText::new(if compact_row3 {
+                    "周期(ms)"
+                } else {
+                    "定时周期 (ms)"
+                })
+                .color(palette.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
         );
         let interval_stroke = if interval_res.is_err() {
             Stroke::new(1.5, palette.alert_red)
         } else {
             Stroke::new(1.0, palette.border)
         };
+        let interval_w = if compact_row3 { 56.0 } else { 68.0 };
         let interval_frame_resp = egui::Frame::new()
             .fill(palette.input_bg())
             .stroke(interval_stroke)
@@ -555,8 +1033,8 @@ fn render_send_panel_inner(
                 ui.add_enabled(
                     !is_periodic_running,
                     egui::TextEdit::singleline(&mut state.periodic_interval_input)
-                        .min_size(Vec2::new(68.0, 22.0))
-                        .desired_width(68.0)
+                        .min_size(Vec2::new(interval_w, 20.0))
+                        .desired_width(interval_w)
                         .frame(egui::Frame::NONE)
                         .hint_text("ms >= 1"),
                 )
@@ -634,10 +1112,469 @@ fn render_send_panel_inner(
 
     if !is_periodic_running && let Err(ref err) = interval_res {
         ui.add_space(2.0);
-        ui.label(RichText::new(err).color(palette.alert_red));
+        ui.label(RichText::new(err).small().color(palette.alert_red));
     }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_macros_view(
+    ui: &mut egui::Ui,
+    state: &mut SendPanelState,
+    is_connected: bool,
+    is_periodic_running: bool,
+    is_read_only: bool,
+    panel_width: f32,
+    control_radius: CornerRadius,
+    palette: &ThemePalette,
+    actions: &mut Vec<SendAction>,
+    #[cfg(test)] probe: &mut Option<&mut SendPanelLayoutProbe>,
+) {
+    const READ_ONLY_REPLAY_HINT: &str = "离线回放模式为只读，不支持发送数据";
+    const PERIODIC_LOCK_HINT: &str = "定时发送运行中，请先停止定时发送再编辑";
+    let compact = panel_width < 430.0;
+
+    // 1. Macro group selector + add group + import/export toolbar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+
+        let group_combo_w = if compact { 92.0 } else { 112.0 };
+        let selected_group_name = state
+            .macro_library
+            .groups
+            .get(state.selected_macro_group)
+            .map_or("无分组", |g| g.name.as_str())
+            .to_string();
+
+        let group_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(group_combo_w, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(group_combo_w);
+                    egui::ComboBox::from_id_salt("send_macro_group_combo")
+                        .selected_text(selected_group_name)
+                        .width(group_combo_w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (idx, group) in state.macro_library.groups.iter().enumerate() {
+                                let label = format!("{} ({})", group.name, group.commands.len());
+                                ui.selectable_value(&mut state.selected_macro_group, idx, label);
+                            }
+                        })
+                        .response
+                },
+            )
+            .inner;
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.macro_toolbar_controls
+                .push(("group_combo", group_resp.rect));
+        }
+        #[cfg(not(test))]
+        drop(group_resp);
+
+        let new_group_w = if compact { 66.0 } else { 84.0 };
+        let new_group_resp = ui.add(
+            egui::TextEdit::singleline(&mut state.new_group_name_input)
+                .desired_width(new_group_w)
+                .hint_text("新分组名"),
+        );
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.macro_toolbar_controls
+                .push(("new_group_input", new_group_resp.rect));
+        }
+        #[cfg(not(test))]
+        drop(new_group_resp);
+
+        let add_group_btn = egui::Button::new(
+            RichText::new("+ 新建分组")
+                .small()
+                .color(palette.text_primary),
+        )
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(control_radius);
+        let add_group_resp = ui.add(add_group_btn).on_hover_text("新增快捷指令分组");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.macro_toolbar_controls
+                .push(("add_group_btn", add_group_resp.rect));
+        }
+        if add_group_resp.clicked() {
+            let name = state.new_group_name_input.clone();
+            if state.add_macro_group(&name).is_ok() {
+                state.new_group_name_input.clear();
+                actions.push(SendAction::MacroLibraryChanged);
+            }
+        }
+
+        let import_btn =
+            egui::Button::new(RichText::new("导入").small().color(palette.text_primary))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius);
+        let import_resp = ui
+            .add(import_btn)
+            .on_hover_text("从 JSON / YAML 文件导入快捷指令库");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.macro_toolbar_controls
+                .push(("import_macros", import_resp.rect));
+        }
+        if import_resp.clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("导入快捷指令库")
+                .add_filter("快捷指令库 (JSON / YAML)", &["json", "yaml", "yml"])
+                .pick_file()
+        {
+            actions.push(SendAction::ImportMacros(path));
+        }
+
+        let export_btn =
+            egui::Button::new(RichText::new("导出").small().color(palette.text_primary))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius);
+        let export_resp = ui
+            .add(export_btn)
+            .on_hover_text("将当前快捷指令库导出为 JSON 文件");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.macro_toolbar_controls
+                .push(("export_macros", export_resp.rect));
+        }
+        if export_resp.clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("导出快捷指令库 (JSON)")
+                .set_file_name("baudcraft_macros.json")
+                .add_filter("JSON 文件", &["json"])
+                .save_file()
+        {
+            actions.push(SendAction::ExportMacros(path));
+        }
+    });
+
+    // 2. Quick-add inline command form (Frame OUTSIDE horizontal_wrapped to honor egui 0.38 rules)
+    egui::Frame::new()
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(control_radius)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+
+                let name_w = if compact { 72.0 } else { 88.0 };
+                let payload_w = (panel_width - 280.0).clamp(84.0, 190.0);
+
+                let name_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.new_macro_name_input)
+                        .desired_width(name_w)
+                        .hint_text("指令名称"),
+                );
+                let payload_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.new_macro_payload_input)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(payload_w)
+                        .hint_text(match state.new_macro_mode {
+                            MacroSendMode::Ascii => "发送内容 (ASCII)",
+                            MacroSendMode::Hex => "Hex 字节 (如 01 03)",
+                        }),
+                );
+                if name_resp.changed() || payload_resp.changed() {
+                    state.macro_error = None;
+                }
+
+                let ascii_resp =
+                    ui.selectable_value(&mut state.new_macro_mode, MacroSendMode::Ascii, "ASCII");
+                let hex_resp =
+                    ui.selectable_value(&mut state.new_macro_mode, MacroSendMode::Hex, "HEX");
+
+                let ending_w = 78.0;
+                let ending_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(ending_w, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(ending_w);
+                            egui::ComboBox::from_id_salt("send_new_macro_ending")
+                                .selected_text(macro_line_ending_label(state.new_macro_line_ending))
+                                .width(ending_w)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for ending in [
+                                        MacroLineEnding::None,
+                                        MacroLineEnding::CrLf,
+                                        MacroLineEnding::Lf,
+                                        MacroLineEnding::Cr,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.new_macro_line_ending,
+                                            ending,
+                                            macro_line_ending_label(ending),
+                                        );
+                                    }
+                                })
+                                .response
+                        },
+                    )
+                    .inner;
+
+                let add_btn = egui::Button::new(
+                    RichText::new("+ 添加")
+                        .small()
+                        .strong()
+                        .color(palette.accent_fg),
+                )
+                .fill(palette.accent)
+                .stroke(Stroke::NONE)
+                .corner_radius(control_radius);
+                let add_resp = ui.add(add_btn).on_hover_text("添加快捷指令到当前分组");
+
+                #[cfg(test)]
+                if let Some(p) = probe.as_deref_mut() {
+                    p.macro_form_controls.push(("new_name", name_resp.rect));
+                    p.macro_form_controls
+                        .push(("new_payload", payload_resp.rect));
+                    p.macro_form_controls.push(("new_ascii", ascii_resp.rect));
+                    p.macro_form_controls.push(("new_hex", hex_resp.rect));
+                    p.macro_form_controls.push(("new_ending", ending_resp.rect));
+                    p.macro_form_controls.push(("new_add", add_resp.rect));
+                }
+                #[cfg(not(test))]
+                {
+                    drop(ascii_resp);
+                    drop(hex_resp);
+                    drop(ending_resp);
+                }
+
+                if add_resp.clicked() {
+                    let group_idx = state.selected_macro_group;
+                    let name = state.new_macro_name_input.clone();
+                    let payload = state.new_macro_payload_input.clone();
+                    let mode = state.new_macro_mode;
+                    let ending = state.new_macro_line_ending;
+                    if state
+                        .add_macro_command(group_idx, &name, &payload, mode, ending, "")
+                        .is_ok()
+                    {
+                        state.new_macro_name_input.clear();
+                        state.new_macro_payload_input.clear();
+                        actions.push(SendAction::MacroLibraryChanged);
+                    }
+                }
+            });
+        });
+
+    if let Some(ref err) = state.macro_error {
+        ui.label(RichText::new(err).small().color(palette.alert_red));
+    }
+
+    // 3. Scrollable quick-send command cards
+    let active_group_idx = state.selected_macro_group;
+    let mut pending_load: Option<MacroCommand> = None;
+    let mut pending_delete_id: Option<String> = None;
+    let mut pending_send_error: Option<String> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("send_macros_list_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let Some(group) = state.macro_library.groups.get(active_group_idx) else {
+                ui.label(
+                    RichText::new("暂无快捷指令分组，请点击上方「+ 新建分组」创建。")
+                        .small()
+                        .color(palette.text_muted),
+                );
+                return;
+            };
+
+            if group.commands.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "当前分组暂无快捷指令，可在上方快速添加或从单条发送区点击「存为快捷指令」。",
+                    )
+                    .small()
+                    .color(palette.text_muted),
+                );
+                return;
+            }
+
+            let can_send_macro = !is_read_only && is_connected;
+            let send_disabled_hint = if is_read_only {
+                READ_ONLY_REPLAY_HINT
+            } else {
+                "串口或模拟串口未连接，请先打开连接"
+            };
+
+            for cmd in &group.commands {
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(control_radius)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                            ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
+
+                            let send_btn = egui::Button::new(
+                                RichText::new("发送")
+                                    .small()
+                                    .strong()
+                                    .color(if can_send_macro {
+                                        palette.accent_fg
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .fill(if can_send_macro {
+                                palette.accent
+                            } else {
+                                palette.bg_panel
+                            })
+                            .stroke(if can_send_macro {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, palette.border)
+                            })
+                            .corner_radius(control_radius);
+
+                            let send_resp = ui
+                                .add_enabled(can_send_macro, send_btn)
+                                .on_hover_text("立即发送此快捷指令")
+                                .on_disabled_hover_text(send_disabled_hint);
+                            if send_resp.clicked() {
+                                match build_macro_send_action(cmd) {
+                                    Ok(act) => actions.push(act),
+                                    Err(err) => pending_send_error = Some(err),
+                                }
+                            }
+
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cmd.name)
+                                        .small()
+                                        .strong()
+                                        .color(palette.text_primary),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+
+                            let mode_tag = match cmd.mode {
+                                MacroSendMode::Ascii => "ASCII",
+                                MacroSendMode::Hex => "HEX",
+                            };
+                            let mode_color = match cmd.mode {
+                                MacroSendMode::Ascii => palette.accent,
+                                MacroSendMode::Hex => palette.tx_amber,
+                            };
+                            let mode_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("[{mode_tag}]"))
+                                        .small()
+                                        .monospace()
+                                        .color(mode_color),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+
+                            let preview = truncate_preview(&cmd.payload, if compact { 18 } else { 28 });
+                            let hover_detail = format_macro_hover_detail(cmd);
+                            let preview_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(preview)
+                                            .small()
+                                            .monospace()
+                                            .color(palette.text_muted),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_text(hover_detail);
+
+                            let load_btn = egui::Button::new(
+                                RichText::new("填入").small().color(palette.text_primary),
+                            )
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(control_radius);
+                            let load_resp = ui
+                                .add_enabled(!is_periodic_running, load_btn)
+                                .on_hover_text("载入到单条发送区进行编辑或定时发送")
+                                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+                            if load_resp.clicked() {
+                                pending_load = Some(cmd.clone());
+                            }
+
+                            let del_btn = egui::Button::new(
+                                RichText::new("删除").small().color(palette.alert_red),
+                            )
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(control_radius);
+                            let del_resp = ui.add(del_btn).on_hover_text("删除该快捷指令");
+                            if del_resp.clicked() {
+                                pending_delete_id = Some(cmd.id.clone());
+                            }
+
+                            #[cfg(test)]
+                            if let Some(p) = probe.as_deref_mut()
+                                && p.macro_first_card_controls.is_empty()
+                            {
+                                p.macro_first_card_controls.push(("card_send", send_resp.rect));
+                                p.macro_first_card_controls.push(("card_name", name_resp.rect));
+                                p.macro_first_card_controls.push(("card_mode", mode_resp.rect));
+                                p.macro_first_card_controls
+                                    .push(("card_preview", preview_resp.rect));
+                                p.macro_first_card_controls.push(("card_load", load_resp.rect));
+                                p.macro_first_card_controls.push(("card_del", del_resp.rect));
+                            }
+                            #[cfg(not(test))]
+                            {
+                                drop(name_resp);
+                                drop(mode_resp);
+                                drop(preview_resp);
+                            }
+                        });
+                    });
+                ui.add_space(3.0);
+            }
+        });
+
+    if let Some(err) = pending_send_error {
+        state.macro_error = Some(err);
+    }
+    if let Some(cmd) = pending_load {
+        state.load_macro_into_compose(&cmd);
+    }
+    if let Some(del_id) = pending_delete_id
+        && state.delete_macro_command(active_group_idx, &del_id)
+    {
+        actions.push(SendAction::MacroLibraryChanged);
+    }
+}
+
+fn format_macro_hover_detail(cmd: &MacroCommand) -> String {
+    let mut lines = Vec::with_capacity(4);
+    lines.push(format!("内容: {}", cmd.payload));
+    lines.push(format!(
+        "格式: {} · 尾缀: {}",
+        cmd.mode.as_yaml_str(),
+        macro_line_ending_label(cmd.line_ending)
+    ));
+    if let Some(ref sc) = cmd.shortcut {
+        lines.push(format!("快捷键标记: {sc}"));
+    }
+    if !cmd.note.trim().is_empty() {
+        lines.push(format!("备注: {}", cmd.note));
+    }
+    lines.join("\n")
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
@@ -654,6 +1591,7 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeMode;
 
     #[test]
     fn test_build_tx_payload_ascii_and_line_endings() {
@@ -703,6 +1641,172 @@ mod tests {
     }
 
     #[test]
+    fn test_append_checksum_helper_supports_crc16_modbus_le_be_sum8_xor8_and_preserves_invalid_hex()
+    {
+        // Standard Modbus RTU read holding registers request: 01 03 00 00 00 02 -> CRC16-Modbus = 0x0BC4
+        assert_eq!(
+            append_checksum_to_hex_input("01 03 00 00 00 02", SendChecksumKind::Crc16ModbusLe)
+                .unwrap(),
+            "01 03 00 00 00 02 C4 0B"
+        );
+        assert_eq!(
+            append_checksum_to_hex_input("01 03 00 00 00 02", SendChecksumKind::Crc16ModbusBe)
+                .unwrap(),
+            "01 03 00 00 00 02 0B C4"
+        );
+        // "123456789" in ASCII hex -> CRC16-CCITT-FALSE = 0x29B1 (BE: 29 B1)
+        assert_eq!(
+            append_checksum_to_hex_input(
+                "31 32 33 34 35 36 37 38 39",
+                SendChecksumKind::Crc16CcittFalseBe
+            )
+            .unwrap(),
+            "31 32 33 34 35 36 37 38 39 29 B1"
+        );
+        assert_eq!(
+            append_checksum_to_hex_input("01 02 03", SendChecksumKind::Sum8).unwrap(),
+            "01 02 03 06"
+        );
+        assert_eq!(
+            append_checksum_to_hex_input("AA 55", SendChecksumKind::Xor8).unwrap(),
+            "AA 55 FF"
+        );
+
+        // Empty / whitespace-only input is rejected with actionable Chinese message
+        let empty_err = append_checksum_to_hex_input("   ", SendChecksumKind::Crc16ModbusLe)
+            .expect_err("empty hex input must fail checksum append");
+        assert!(empty_err.contains("至少 1 个 Hex 字节"));
+
+        // IME preedit CJK & odd nibble errors NEVER mutate state.input
+        let mut state = SendPanelState {
+            input: "01 03 你好".to_string(),
+            mode: SendMode::Hex,
+            ..SendPanelState::default()
+        };
+        let ime_err = state
+            .try_append_checksum(SendChecksumKind::Crc16ModbusLe)
+            .expect_err("IME CJK input must be rejected");
+        assert!(ime_err.contains("第 7 个字符"));
+        assert_eq!(state.input, "01 03 你好");
+        assert_eq!(state.checksum_error.as_deref(), Some(ime_err.as_str()));
+
+        state.input = "01 03 A".to_string();
+        let odd_err = state
+            .try_append_checksum(SendChecksumKind::Sum8)
+            .expect_err("odd nibble must be rejected");
+        assert!(odd_err.contains('5'));
+        assert_eq!(state.input, "01 03 A");
+
+        // Valid append updates state.input and clears checksum_error
+        state.input = "01 03 00 00 00 02".to_string();
+        state
+            .try_append_checksum(SendChecksumKind::Crc16ModbusLe)
+            .expect("valid hex checksum append must succeed");
+        assert_eq!(state.input, "01 03 00 00 00 02 C4 0B");
+        assert!(state.checksum_error.is_none());
+    }
+
+    #[test]
+    fn test_macro_quick_send_emits_payload_and_crud_updates_library() {
+        let mut state = SendPanelState::default();
+        let initial_count = state.total_macro_count();
+        assert!(initial_count >= 4, "default starter macros must be loaded");
+
+        // 1. Add a new group
+        let group_idx = state
+            .add_macro_group("电机控制")
+            .expect("adding valid macro group must succeed");
+        assert_eq!(state.selected_macro_group, group_idx);
+        assert_eq!(state.macro_library.groups[group_idx].name, "电机控制");
+        assert!(
+            state.add_macro_group("电机控制").is_err(),
+            "duplicate group name must be rejected"
+        );
+
+        // 2. Add ASCII and HEX commands
+        let ascii_id = state
+            .add_macro_command(
+                group_idx,
+                "使能电机",
+                "MOTOR EN=1",
+                MacroSendMode::Ascii,
+                MacroLineEnding::CrLf,
+                "开启驱动使能",
+            )
+            .expect("adding ASCII macro must succeed");
+        let hex_id = state
+            .add_macro_command(
+                group_idx,
+                "Modbus 读寄存器",
+                "01 03 00 00 00 02 C4 0B",
+                MacroSendMode::Hex,
+                MacroLineEnding::None,
+                "",
+            )
+            .expect("adding HEX macro must succeed");
+        assert_eq!(state.total_macro_count(), initial_count + 2);
+
+        // Invalid HEX macro is rejected without corrupting library
+        assert!(
+            state
+                .add_macro_command(
+                    group_idx,
+                    "坏指令",
+                    "01 03 你好",
+                    MacroSendMode::Hex,
+                    MacroLineEnding::None,
+                    ""
+                )
+                .is_err()
+        );
+        assert_eq!(state.total_macro_count(), initial_count + 2);
+
+        // 3. Trigger quick-send action for both ASCII and HEX commands
+        let ascii_cmd = state.macro_library.groups[group_idx]
+            .commands
+            .iter()
+            .find(|c| c.id == ascii_id)
+            .expect("ascii command present")
+            .clone();
+        let ascii_action = build_macro_send_action(&ascii_cmd).expect("build ascii send action");
+        assert_eq!(
+            ascii_action,
+            SendAction::SendOnce {
+                payload: b"MOTOR EN=1\r\n".to_vec(),
+                raw_input: "MOTOR EN=1".to_string(),
+            }
+        );
+
+        let hex_cmd = state.macro_library.groups[group_idx]
+            .commands
+            .iter()
+            .find(|c| c.id == hex_id)
+            .expect("hex command present")
+            .clone();
+        let hex_action = build_macro_send_action(&hex_cmd).expect("build hex send action");
+        assert_eq!(
+            hex_action,
+            SendAction::SendOnce {
+                payload: vec![0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xC4, 0x0B],
+                raw_input: "01 03 00 00 00 02 C4 0B".to_string(),
+            }
+        );
+
+        // 4. Load macro into compose editor
+        state.active_view = SendPanelView::Macros;
+        state.load_macro_into_compose(&hex_cmd);
+        assert_eq!(state.active_view, SendPanelView::Compose);
+        assert_eq!(state.mode, SendMode::Hex);
+        assert_eq!(state.line_ending, LineEnding::None);
+        assert_eq!(state.input, "01 03 00 00 00 02 C4 0B");
+
+        // 5. Delete macro command
+        assert!(state.delete_macro_command(group_idx, &ascii_id));
+        assert!(!state.delete_macro_command(group_idx, &ascii_id));
+        assert_eq!(state.total_macro_count(), initial_count + 1);
+    }
+
+    #[test]
     fn test_parse_periodic_interval_ms_bounds() {
         assert_eq!(parse_periodic_interval_ms("1"), Ok(1));
         assert_eq!(parse_periodic_interval_ms(" 250 "), Ok(250));
@@ -749,51 +1853,51 @@ mod tests {
     fn test_send_panel_responsive_layout_zero_overlap_and_zero_bottom_clipping() {
         let scenarios = [
             // (label, pane_width, pane_height, periodic_running, hex_invalid)
-            ("ultra_narrow_340_left", 340.0_f32, 185.0_f32, false, false),
+            ("ultra_narrow_340_left", 340.0_f32, 200.0_f32, false, false),
             (
                 "tight_395_inline_byte_count",
                 395.0_f32,
-                165.0_f32,
+                195.0_f32,
                 false,
                 false,
             ),
             (
-                "small_920x660_left_430x165",
+                "small_920x660_left_430x195",
                 430.0_f32,
-                165.0_f32,
+                195.0_f32,
                 false,
                 false,
             ),
             (
-                "small_920x660_left_430x165_hex_err",
+                "small_920x660_left_430x205_hex_err",
                 430.0_f32,
-                165.0_f32,
-                false,
-                true,
-            ),
-            (
-                "default_1280_left_580x205",
-                580.0_f32,
-                205.0_f32,
-                false,
-                false,
-            ),
-            (
-                "default_1280_left_periodic",
-                580.0_f32,
-                205.0_f32,
-                true,
-                false,
-            ),
-            (
-                "default_1280_left_hex_err",
-                580.0_f32,
                 205.0_f32,
                 false,
                 true,
             ),
-            ("wide_1600_left", 720.0_f32, 220.0_f32, false, false),
-            ("fullscreen_1920_left", 880.0_f32, 260.0_f32, false, false),
+            (
+                "default_1280_right_530x360",
+                530.0_f32,
+                360.0_f32,
+                false,
+                false,
+            ),
+            (
+                "default_1280_right_periodic",
+                530.0_f32,
+                360.0_f32,
+                true,
+                false,
+            ),
+            (
+                "default_1280_right_hex_err",
+                530.0_f32,
+                360.0_f32,
+                false,
+                true,
+            ),
+            ("wide_1600_right", 670.0_f32, 400.0_f32, false, false),
+            ("fullscreen_1920_right", 800.0_f32, 460.0_f32, false, false),
         ];
 
         let mut saw_right_aligned = false;
@@ -801,8 +1905,8 @@ mod tests {
 
         for (label, width, height, periodic, hex_invalid) in scenarios {
             let ctx = egui::Context::default();
-            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
-            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+            theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+            let palette = ThemePalette::for_mode(ThemeMode::Light);
             let mut state = SendPanelState {
                 input: if hex_invalid {
                     "AA 55 ZZ".to_string()
@@ -845,30 +1949,37 @@ mod tests {
             });
             out.textures_delta.clear();
 
-            // Strictly assert against fixed `screen_rect` (never self-expanding CentralPanel rect)
-            for (name, rect) in &probe.row1_controls {
-                assert!(
-                    rect.left() >= screen_rect.left() - 0.5
-                        && rect.right() <= screen_rect.right() + 0.5,
-                    "{label}: row1 '{name}' overflowed screen_rect! rect={rect:?}, screen={screen_rect:?}"
-                );
-            }
-            for i in 0..probe.row1_controls.len() {
-                for j in (i + 1)..probe.row1_controls.len() {
-                    let (na, ra) = probe.row1_controls[i];
-                    let (nb, rb) = probe.row1_controls[j];
+            // Strictly assert Row 0 and Row 1 against fixed `screen_rect`
+            for (row_tag, controls) in [
+                ("row0", &probe.row0_controls),
+                ("row1", &probe.row1_controls),
+            ] {
+                for (name, rect) in controls {
                     assert!(
-                        !ra.intersects(rb),
-                        "{label}: row1 '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        rect.left() >= screen_rect.left() - 0.5
+                            && rect.right() <= screen_rect.right() + 0.5,
+                        "{label}: {row_tag} '{name}' overflowed screen_rect! rect={rect:?}, screen={screen_rect:?}"
                     );
+                }
+                for i in 0..controls.len() {
+                    for j in (i + 1)..controls.len() {
+                        let (na, ra) = controls[i];
+                        let (nb, rb) = controls[j];
+                        assert!(
+                            !ra.intersects(rb),
+                            "{label}: {row_tag} '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        );
+                    }
                 }
             }
 
-            // Row 3 zero overlap, horizontal bounds, and ZERO vertical bottom clipping against `screen_rect`!
+            // Row 3 zero overlap, horizontal bounds, and ZERO vertical bottom clipping against `screen_rect`
+            let expected_row3 = if hex_invalid { 4 } else { 3 };
             assert_eq!(
                 probe.row3_controls.len(),
-                3,
-                "{label}: expected send_btn, interval_input, periodic_btn in Row 3"
+                expected_row3,
+                "{label}: expected {expected_row3} Row 3 controls, got {:?}",
+                probe.row3_controls
             );
             for (name, rect) in &probe.row3_controls {
                 assert!(
@@ -909,10 +2020,120 @@ mod tests {
     }
 
     #[test]
+    fn test_send_panel_with_macros_headless_layout_zero_overlap_light_and_dark() {
+        let sizes = [
+            ("compact_380x360", 380.0_f32, 360.0_f32),
+            ("standard_560x420", 560.0_f32, 420.0_f32),
+        ];
+        let views = [
+            ("compose_hex", SendPanelView::Compose, SendMode::Hex),
+            ("macros_view", SendPanelView::Macros, SendMode::Ascii),
+        ];
+
+        for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (size_label, width, height) in sizes {
+                for (view_label, active_view, send_mode) in views {
+                    let ctx = egui::Context::default();
+                    theme::install_fonts_and_theme(&ctx, theme_mode);
+                    let palette = ThemePalette::for_mode(theme_mode);
+                    let mut state = SendPanelState {
+                        input: "01 03 00 00 00 02".to_string(),
+                        mode: send_mode,
+                        active_view,
+                        ..SendPanelState::default()
+                    };
+                    let mut probe = SendPanelLayoutProbe::default();
+                    let screen_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default()
+                                .frame(
+                                    egui::Frame::central_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .inner_margin(egui::Margin::same(10)),
+                                )
+                                .show(ui, |ui| {
+                                    render_send_panel_inner(
+                                        ui,
+                                        &mut state,
+                                        &TransportState::Connected,
+                                        false,
+                                        false,
+                                        &palette,
+                                        Some(&mut probe),
+                                    )
+                                });
+                        },
+                    );
+                    out.textures_delta.clear();
+
+                    let groups: [(&str, &[(&str, egui::Rect)]); 6] = [
+                        ("row0", &probe.row0_controls),
+                        ("row1", &probe.row1_controls),
+                        ("row3", &probe.row3_controls),
+                        ("macro_toolbar", &probe.macro_toolbar_controls),
+                        ("macro_form", &probe.macro_form_controls),
+                        ("macro_card", &probe.macro_first_card_controls),
+                    ];
+                    for (group_name, controls) in groups {
+                        for (name, rect) in controls {
+                            assert!(
+                                rect.left() >= screen_rect.left() - 0.5
+                                    && rect.right() <= screen_rect.right() + 0.5
+                                    && rect.bottom() <= screen_rect.bottom() - 0.5,
+                                "{theme_mode:?} {size_label} {view_label} {group_name} '{name}' overflowed screen_rect: rect={rect:?}, screen={screen_rect:?}"
+                            );
+                        }
+                        for i in 0..controls.len() {
+                            for j in (i + 1)..controls.len() {
+                                let (na, ra) = controls[i];
+                                let (nb, rb) = controls[j];
+                                assert!(
+                                    !ra.intersects(rb),
+                                    "{theme_mode:?} {size_label} {view_label} {group_name}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                                );
+                            }
+                        }
+                    }
+
+                    if active_view == SendPanelView::Compose {
+                        assert!(
+                            probe
+                                .row3_controls
+                                .iter()
+                                .any(|(n, _)| *n == "checksum_menu"),
+                            "{theme_mode:?} {size_label}: Hex compose view must expose checksum menu"
+                        );
+                    } else {
+                        assert!(
+                            probe.macro_toolbar_controls.len() >= 5,
+                            "{theme_mode:?} {size_label}: macro toolbar controls missing"
+                        );
+                        assert!(
+                            probe.macro_form_controls.len() >= 6,
+                            "{theme_mode:?} {size_label}: macro quick-add form controls missing"
+                        );
+                        assert_eq!(
+                            probe.macro_first_card_controls.len(),
+                            6,
+                            "{theme_mode:?} {size_label}: first starter macro card controls missing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_send_panel_read_only_mode_blocks_ctrl_enter_shortcut() {
         let ctx = egui::Context::default();
-        theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
-        let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
         let mut state = SendPanelState {
             input: "PING".to_string(),
             ..SendPanelState::default()

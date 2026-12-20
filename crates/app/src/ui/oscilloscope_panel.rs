@@ -91,6 +91,8 @@ pub enum OscilloscopeAction {
     ExportCsv(PathBuf),
     SelectFrame(u64),
     OpenSimulator,
+    StartSimulatorStream,
+    InjectOneSimFrame,
 }
 
 /// Bidirectional frame-selection highlight context passed from the application controller into
@@ -825,12 +827,18 @@ impl OscilloscopeLayoutProbe {
 /// `highlighted_frame` accepts an optional [`HighlightedFrame`] from the application controller
 /// (e.g. synced with the protocol frame inspector) to render a target vertical guide, channel dot
 /// marker, and top badge.
+///
+/// When `in_simulator_mode` is `true`, the empty-state CTA offers direct simulator stream/frame
+/// triggers instead of the redundant "打开模拟串口" prompt.
+#[allow(clippy::too_many_arguments)]
 pub fn render_oscilloscope_panel(
     ui: &mut egui::Ui,
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
     highlighted_frame: Option<HighlightedFrame>,
+    in_simulator_mode: bool,
+    sim_streaming: bool,
     palette: &ThemePalette,
 ) -> Vec<OscilloscopeAction> {
     render_oscilloscope_panel_inner(
@@ -839,18 +847,23 @@ pub fn render_oscilloscope_panel(
         store,
         active_protocol,
         highlighted_frame,
+        in_simulator_mode,
+        sim_streaming,
         palette,
         #[cfg(test)]
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_oscilloscope_panel_inner(
     ui: &mut egui::Ui,
     state: &mut OscilloscopeState,
     store: &WaveformStore,
     active_protocol: ProtocolKind,
     highlighted_frame: Option<HighlightedFrame>,
+    in_simulator_mode: bool,
+    sim_streaming: bool,
     palette: &ThemePalette,
     #[cfg(test)] mut probe: Option<&mut OscilloscopeLayoutProbe>,
 ) -> Vec<OscilloscopeAction> {
@@ -1225,6 +1238,8 @@ fn render_oscilloscope_panel_inner(
         render_empty_state(
             ui,
             active_protocol,
+            in_simulator_mode,
+            sim_streaming,
             palette,
             &mut actions,
             #[cfg(test)]
@@ -2012,14 +2027,18 @@ fn render_cursor_readout_strip(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_empty_state(
     ui: &mut egui::Ui,
     active_protocol: ProtocolKind,
+    in_simulator_mode: bool,
+    sim_streaming: bool,
     palette: &ThemePalette,
     actions: &mut Vec<OscilloscopeAction>,
     #[cfg(test)] probe: &mut Option<&mut OscilloscopeLayoutProbe>,
 ) {
     let available = ui.available_size();
+    let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
     egui::Frame::new()
         .fill(palette.input_bg())
         .stroke(Stroke::new(1.0, palette.border))
@@ -2033,31 +2052,60 @@ fn render_empty_state(
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(12.0);
-                    let (title, subtitle, hints): (&str, &str, &[&str]) = match active_protocol {
-                        ProtocolKind::Raw => (
-                            "波形显示器待机 — 当前为 Raw 透传模式",
-                            "请在顶部工具栏将「协议」切换为 FireWater CSV、JustFloat 二进制或自定义协议模板，实时解析串口流并绘制波形。",
-                            &[
-                                "FireWater 示例:  ch1,ch2,ch3\\n",
-                                "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
-                                "自定义协议模板:  二进制帧解码 + 丢帧/溯源",
-                            ],
-                        ),
-                        ProtocolKind::FireWater => (
-                            "等待 FireWater CSV 波形数据...",
-                            "打开串口并接收逗号分隔数值行（如 1.25,3.30,-0.45\\n）后，波形显示器将以 60 FPS 自动绘制。",
-                            &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
-                        ),
-                        ProtocolKind::JustFloat => (
-                            "等待 JustFloat 二进制波形数据...",
-                            "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，波形显示器将以 60 FPS 自动绘制。",
-                            &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
-                        ),
-                        ProtocolKind::CustomTemplate => (
-                            "等待自定义协议模板数据...",
-                            "打开串口或加载离线回放并按协议模板解码后，波形显示器将自动绘制并支持帧溯源。",
-                            &["支持字段解码、CRC 校验核对与丢帧断线标记。"],
-                        ),
+                    let (title, subtitle, hints): (&str, &str, &[&str]) = if in_simulator_mode {
+                        match active_protocol {
+                            ProtocolKind::Raw => (
+                                "虚拟模拟串口已就绪 — 当前为 Raw 透传模式",
+                                "可在顶部切换协议为 FireWater CSV、JustFloat 二进制或自定义协议模板，或直接在右侧「模拟串口」面板 / 下方按钮注入仿真帧。",
+                                &[
+                                    "FireWater 示例:  ch1,ch2,ch3\\n",
+                                    "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
+                                    "自定义协议模板:  二进制帧解码 + 丢帧/溯源",
+                                ],
+                            ),
+                            ProtocolKind::FireWater => (
+                                "虚拟模拟串口已就绪 — 等待 FireWater 仿真帧",
+                                "可在右侧「模拟串口」面板调节波形与周期，或直接点击下方按钮立即生成仿真波形数据。",
+                                &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
+                            ),
+                            ProtocolKind::JustFloat => (
+                                "虚拟模拟串口已就绪 — 等待 JustFloat 仿真帧",
+                                "可在右侧「模拟串口」面板调节通道波形与周期，或直接点击下方按钮立即生成仿真波形数据。",
+                                &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
+                            ),
+                            ProtocolKind::CustomTemplate => (
+                                "虚拟模拟串口已就绪 — 等待协议模板仿真帧",
+                                "可在右侧「模拟串口」面板调节字段信号与故障注入，或直接点击下方按钮立即开始仿真绘图。",
+                                &["支持字段解码、CRC 校验核对与丢帧断线标记。"],
+                            ),
+                        }
+                    } else {
+                        match active_protocol {
+                            ProtocolKind::Raw => (
+                                "波形显示器待机 — 当前为 Raw 透传模式",
+                                "请在顶部工具栏将「协议」切换为 FireWater CSV、JustFloat 二进制或自定义协议模板，实时解析串口流并绘制波形。",
+                                &[
+                                    "FireWater 示例:  ch1,ch2,ch3\\n",
+                                    "JustFloat 示例:  N × f32(LE) + 00 00 80 7F",
+                                    "自定义协议模板:  二进制帧解码 + 丢帧/溯源",
+                                ],
+                            ),
+                            ProtocolKind::FireWater => (
+                                "等待 FireWater CSV 波形数据...",
+                                "打开串口并接收逗号分隔数值行（如 1.25,3.30,-0.45\\n）后，波形显示器将以 60 FPS 自动绘制。",
+                                &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
+                            ),
+                            ProtocolKind::JustFloat => (
+                                "等待 JustFloat 二进制波形数据...",
+                                "打开串口并接收小端 f32 数组 + 帧尾 00 00 80 7F 后，波形显示器将以 60 FPS 自动绘制。",
+                                &["支持 100,000 点环形缓冲、Min-Max 尖峰保真降采样、归一化叠显与双游标测量。"],
+                            ),
+                            ProtocolKind::CustomTemplate => (
+                                "等待自定义协议模板数据...",
+                                "打开串口或加载离线回放并按协议模板解码后，波形显示器将自动绘制并支持帧溯源。",
+                                &["支持字段解码、CRC 校验核对与丢帧断线标记。"],
+                            ),
+                        }
                     };
                     ui.label(
                         RichText::new(title)
@@ -2086,23 +2134,81 @@ fn render_empty_state(
                         drop(resp);
                     }
                     ui.add_space(12.0);
-                    let sim_btn = egui::Button::new(
-                        RichText::new("打开模拟串口")
-                            .strong()
-                            .color(palette.accent_fg),
-                    )
-                    .fill(palette.accent)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(theme::CORNER_RADIUS));
-                    let sim_resp = ui.add(sim_btn).on_hover_text(
-                        "无硬件时可使用模拟串口生成自定义协议帧、波形与故障注入",
-                    );
-                    #[cfg(test)]
-                    if let Some(p) = probe.as_deref_mut() {
-                        p.record("open_sim_cta", sim_resp.rect);
-                    }
-                    if sim_resp.clicked() {
-                        actions.push(OscilloscopeAction::OpenSimulator);
+                    if in_simulator_mode {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            let can_trigger = !sim_streaming;
+                            let stream_btn = egui::Button::new(
+                                RichText::new("▶ 启动连续仿真").strong().color(if can_trigger {
+                                    palette.accent_fg
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .fill(if can_trigger {
+                                palette.accent
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .stroke(if can_trigger {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, palette.border)
+                            })
+                            .corner_radius(control_radius);
+                            let stream_resp = ui
+                                .add_enabled(can_trigger, stream_btn)
+                                .on_hover_text("立即按当前「模拟串口」配置启动连续波形仿真流")
+                                .on_disabled_hover_text("连续仿真正在运行中，等待波形帧到达");
+                            #[cfg(test)]
+                            if let Some(p) = probe.as_deref_mut() {
+                                p.record("start_sim_stream_cta", stream_resp.rect);
+                            }
+                            if stream_resp.clicked() {
+                                actions.push(OscilloscopeAction::StartSimulatorStream);
+                            }
+
+                            let inject_btn = egui::Button::new(
+                                RichText::new("发送 1 帧").color(if can_trigger {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(control_radius);
+                            let inject_resp = ui
+                                .add_enabled(can_trigger, inject_btn)
+                                .on_hover_text("按当前「模拟串口」配置立即注入 1 帧数据")
+                                .on_disabled_hover_text("连续仿真运行中，请先停止连续仿真再单帧发送");
+                            #[cfg(test)]
+                            if let Some(p) = probe.as_deref_mut() {
+                                p.record("inject_one_sim_frame_cta", inject_resp.rect);
+                            }
+                            if inject_resp.clicked() {
+                                actions.push(OscilloscopeAction::InjectOneSimFrame);
+                            }
+                        });
+                    } else {
+                        let sim_btn = egui::Button::new(
+                            RichText::new("打开模拟串口")
+                                .strong()
+                                .color(palette.accent_fg),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(control_radius);
+                        let sim_resp = ui.add(sim_btn).on_hover_text(
+                            "无硬件时可使用模拟串口生成自定义协议帧、波形与故障注入",
+                        );
+                        #[cfg(test)]
+                        if let Some(p) = probe.as_deref_mut() {
+                            p.record("open_sim_cta", sim_resp.rect);
+                        }
+                        if sim_resp.clicked() {
+                            actions.push(OscilloscopeAction::OpenSimulator);
+                        }
                     }
                 });
             });
@@ -2320,6 +2426,8 @@ mod tests {
                         &store,
                         ProtocolKind::Raw,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                     assert!(actions.is_empty());
@@ -2344,6 +2452,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                     assert!(actions.is_empty());
@@ -2463,6 +2573,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2519,6 +2631,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2572,6 +2686,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2693,6 +2809,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2716,6 +2834,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2752,6 +2872,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2799,6 +2921,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2820,6 +2944,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2841,6 +2967,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2868,6 +2996,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -2898,6 +3028,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3035,6 +3167,8 @@ mod tests {
                             &store,
                             ProtocolKind::FireWater,
                             None,
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -3075,6 +3209,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3100,6 +3236,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3154,6 +3292,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3190,6 +3330,8 @@ mod tests {
                             &store,
                             ProtocolKind::FireWater,
                             None,
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -3278,6 +3420,8 @@ mod tests {
                         &store,
                         ProtocolKind::FireWater,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3322,6 +3466,8 @@ mod tests {
                                 &store,
                                 ProtocolKind::Raw,
                                 None,
+                                false,
+                                false,
                                 &palette,
                                 Some(&mut probe),
                             );
@@ -3582,6 +3728,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             Some(hl_14),
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -3634,6 +3782,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             Some(hl_no_seq),
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -3675,6 +3825,8 @@ mod tests {
                                     &store,
                                     ProtocolKind::CustomTemplate,
                                     Some(hl_14),
+                                    false,
+                                    false,
                                     &palette,
                                     Some(&mut probe),
                                 );
@@ -3738,6 +3890,8 @@ mod tests {
                         &dense_gaps_store,
                         ProtocolKind::CustomTemplate,
                         None,
+                        false,
+                        false,
                         &palette,
                     );
                 });
@@ -3810,6 +3964,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         );
                     });
@@ -3855,6 +4011,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -3895,6 +4053,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -3949,6 +4109,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -3987,6 +4149,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -4025,6 +4189,8 @@ mod tests {
                             &store,
                             ProtocolKind::CustomTemplate,
                             None,
+                            false,
+                            false,
                             &palette,
                         ));
                     });
@@ -4043,5 +4209,190 @@ mod tests {
             dbl_actions.is_empty(),
             "double-click blank area reset must emit 0 SelectFrame, got {dbl_actions:?}"
         );
+    }
+
+    #[test]
+    fn test_empty_state_in_simulator_mode_renders_direct_sim_controls_in_both_themes() {
+        let store = WaveformStore::new(64);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for pane_width in [450.0_f32, 640.0_f32, 900.0_f32] {
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, mode);
+                let palette = ThemePalette::for_mode(mode);
+                let mut state = OscilloscopeState::new();
+                let mut probe = OscilloscopeLayoutProbe::default();
+                let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pane_width, 460.0));
+
+                let out = run_headless_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::central_panel(ui.style())
+                                    .fill(palette.bg_panel)
+                                    .inner_margin(egui::Margin::same(10)),
+                            )
+                            .show(ui, |ui| {
+                                let _ = render_oscilloscope_panel_inner(
+                                    ui,
+                                    &mut state,
+                                    &store,
+                                    ProtocolKind::CustomTemplate,
+                                    None,
+                                    true,
+                                    false,
+                                    &palette,
+                                    Some(&mut probe),
+                                );
+                            });
+                    },
+                );
+
+                let texts = collect_text_shapes(&out.shapes);
+                assert!(
+                    texts.iter().any(|(_, s)| s.contains("启动连续仿真")),
+                    "{mode:?} w={pane_width}: expected direct start-stream CTA in simulator mode, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|(_, s)| s == "发送 1 帧"),
+                    "{mode:?} w={pane_width}: expected direct single-frame CTA in simulator mode, got {texts:?}"
+                );
+                assert!(
+                    !texts.iter().any(|(_, s)| s == "打开模拟串口"),
+                    "{mode:?} w={pane_width}: must NOT show redundant '打开模拟串口' while already in simulator mode, got {texts:?}"
+                );
+
+                for (name, rect) in &probe.controls {
+                    assert!(
+                        rect.left() >= screen_rect.left() - 0.5
+                            && rect.right() <= screen_rect.right() + 0.5
+                            && rect.bottom() <= screen_rect.bottom() + 0.5,
+                        "{mode:?} w={pane_width}: control '{name}' overflowed screen_rect: rect={rect:?}, screen={screen_rect:?}"
+                    );
+                }
+                for i in 0..probe.controls.len() {
+                    for j in (i + 1)..probe.controls.len() {
+                        let (na, ra) = probe.controls[i];
+                        let (nb, rb) = probe.controls[j];
+                        assert!(
+                            !ra.intersects(rb),
+                            "{mode:?} w={pane_width}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        );
+                    }
+                }
+
+                // Verify clicking the rendered buttons emits StartSimulatorStream & InjectOneSimFrame
+                let stream_pos = probe
+                    .controls
+                    .iter()
+                    .find(|(n, _)| *n == "start_sim_stream_cta")
+                    .expect("start_sim_stream_cta rect recorded")
+                    .1
+                    .center();
+                let inject_pos = probe
+                    .controls
+                    .iter()
+                    .find(|(n, _)| *n == "inject_one_sim_frame_cta")
+                    .expect("inject_one_sim_frame_cta rect recorded")
+                    .1
+                    .center();
+
+                let mut click_stream_actions = Vec::new();
+                for (step, pressed) in [(0, true), (1, false)] {
+                    let _ = run_headless_frame(
+                        &ctx,
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            time: Some(0.10 + step as f64 * 0.02),
+                            events: vec![
+                                egui::Event::PointerMoved(stream_pos),
+                                egui::Event::PointerButton {
+                                    pos: stream_pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default()
+                                .frame(
+                                    egui::Frame::central_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .inner_margin(egui::Margin::same(10)),
+                                )
+                                .show(ui, |ui| {
+                                    click_stream_actions.extend(render_oscilloscope_panel(
+                                        ui,
+                                        &mut state,
+                                        &store,
+                                        ProtocolKind::CustomTemplate,
+                                        None,
+                                        true,
+                                        false,
+                                        &palette,
+                                    ));
+                                });
+                        },
+                    );
+                }
+                assert_eq!(
+                    click_stream_actions,
+                    vec![OscilloscopeAction::StartSimulatorStream],
+                    "{mode:?} w={pane_width}: clicking ▶ 启动连续仿真 must emit StartSimulatorStream"
+                );
+
+                let mut click_inject_actions = Vec::new();
+                for (step, pressed) in [(0, true), (1, false)] {
+                    let _ = run_headless_frame(
+                        &ctx,
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            time: Some(0.20 + step as f64 * 0.02),
+                            events: vec![
+                                egui::Event::PointerMoved(inject_pos),
+                                egui::Event::PointerButton {
+                                    pos: inject_pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::CentralPanel::default()
+                                .frame(
+                                    egui::Frame::central_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .inner_margin(egui::Margin::same(10)),
+                                )
+                                .show(ui, |ui| {
+                                    click_inject_actions.extend(render_oscilloscope_panel(
+                                        ui,
+                                        &mut state,
+                                        &store,
+                                        ProtocolKind::CustomTemplate,
+                                        None,
+                                        true,
+                                        false,
+                                        &palette,
+                                    ));
+                                });
+                        },
+                    );
+                }
+                assert_eq!(
+                    click_inject_actions,
+                    vec![OscilloscopeAction::InjectOneSimFrame],
+                    "{mode:?} w={pane_width}: clicking 发送 1 帧 must emit InjectOneSimFrame"
+                );
+            }
+        }
     }
 }

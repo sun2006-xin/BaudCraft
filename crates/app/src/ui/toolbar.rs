@@ -49,15 +49,15 @@ pub const RIGHT_CONTROLS_MIN_WIDTH: f32 = 188.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when using a preset baud rate.
-pub const SINGLE_ROW_MIN_WIDTH: f32 = 1480.0;
+pub const SINGLE_ROW_MIN_WIDTH: f32 = 1500.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when the inline custom baud input is expanded (disconnected).
-pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1580.0;
+pub const SINGLE_ROW_CUSTOM_MIN_WIDTH: f32 = 1600.0;
 
 /// Minimum toolbar inner width required to fit all Serial-mode controls cleanly on a single row
 /// when both the inline custom baud input and the live "应用" button are visible.
-pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1630.0;
+pub const SINGLE_ROW_CUSTOM_CONNECTED_MIN_WIDTH: f32 = 1650.0;
 
 /// Minimum toolbar inner width required to fit Simulator-mode controls cleanly on a single row.
 pub const SIMULATOR_SINGLE_ROW_MIN_WIDTH: f32 = 1320.0;
@@ -476,11 +476,13 @@ fn data_bits_label(bits: DataBits) -> &'static str {
     }
 }
 
-fn parity_label(parity: ParityMode) -> &'static str {
+/// Returns the localized Chinese label for a serial parity mode.
+#[must_use]
+pub fn parity_label(parity: ParityMode) -> &'static str {
     match parity {
-        ParityMode::None => "None",
-        ParityMode::Odd => "Odd",
-        ParityMode::Even => "Even",
+        ParityMode::None => "无校验",
+        ParityMode::Odd => "奇校验",
+        ParityMode::Even => "偶校验",
     }
 }
 
@@ -1344,15 +1346,31 @@ fn render_framing_group(
         #[cfg(not(test))]
         drop(db_resp);
 
-        let parity_resp = egui::ComboBox::from_id_salt("toolbar_parity")
-            .selected_text(parity_label(config.parity))
-            .width(54.0)
-            .show_ui(ui, |ui| {
-                for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
-                    ui.selectable_value(&mut config.parity, parity, parity_label(parity));
-                }
-            })
-            .response;
+        let parity_width = 68.0;
+        let parity_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(parity_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(parity_width);
+                    egui::ComboBox::from_id_salt("toolbar_parity")
+                        .selected_text(parity_label(config.parity))
+                        .width(parity_width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for parity in [ParityMode::None, ParityMode::Even, ParityMode::Odd] {
+                                ui.selectable_value(
+                                    &mut config.parity,
+                                    parity,
+                                    parity_label(parity),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text("校验位 (Parity)：8N1 协议通常选择「无校验」")
+                },
+            )
+            .inner;
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("parity", parity_resp.rect);
@@ -2744,164 +2762,169 @@ mod tests {
         let mut saw_right_aligned = false;
         let mut saw_inline_fallback = false;
 
-        for (label, viewport_width, custom_baud, transport_state, expected_rows) in scenarios {
-            let ctx = egui::Context::default();
-            theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
-            let palette = ThemePalette::for_mode(ThemeMode::Light);
+        for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (label, viewport_width, custom_baud, transport_state, expected_rows) in &scenarios {
+                let viewport_width = *viewport_width;
+                let custom_baud = *custom_baud;
+                let expected_rows = *expected_rows;
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, theme_mode);
+                let palette = ThemePalette::for_mode(theme_mode);
 
-            let mut state = ToolbarState {
-                ports: vec![usb_port(
-                    "COM3",
-                    "CP2102 USB to UART",
-                    0x10C4,
-                    0xEA60,
-                    Some("SN-1"),
-                )],
-                ..ToolbarState::default()
-            };
-            let mut config = SerialConfig {
-                port_name: "COM3".to_string(),
-                ..SerialConfig::default()
-            };
-            if custom_baud {
-                state.enter_custom_baud_mode();
-                state.baud_input = "250000".to_string();
-                config.baud_rate = 250_000;
-            }
+                let mut state = ToolbarState {
+                    ports: vec![usb_port(
+                        "COM3",
+                        "CP2102 USB to UART",
+                        0x10C4,
+                        0xEA60,
+                        Some("SN-1"),
+                    )],
+                    ..ToolbarState::default()
+                };
+                let mut config = SerialConfig {
+                    port_name: "COM3".to_string(),
+                    ..SerialConfig::default()
+                };
+                if custom_baud {
+                    state.enter_custom_baud_mode();
+                    state.baud_input = "250000".to_string();
+                    config.baud_rate = 250_000;
+                }
 
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::Vec2::new(viewport_width, 820.0),
-                )),
-                ..Default::default()
-            };
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(viewport_width, 820.0),
+                    )),
+                    ..Default::default()
+                };
 
-            let mut probe = ToolbarLayoutProbe::default();
-            let mut panel_rect = egui::Rect::NOTHING;
+                let mut probe = ToolbarLayoutProbe::default();
+                let mut panel_rect = egui::Rect::NOTHING;
 
-            let mut output = ctx.run_ui(raw_input, |ui| {
-                let panel_resp = egui::Panel::top("test_toolbar_panel")
-                    .frame(
-                        egui::Frame::side_top_panel(ui.style())
-                            .fill(palette.bg_panel)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .inner_margin(egui::Margin::symmetric(12, 8)),
-                    )
-                    .show(ui, |ui| {
-                        render_toolbar_inner(
-                            ui,
-                            &mut state,
-                            &mut config,
-                            AppTransportMode::Serial,
-                            SimulatorToolbarView::default(),
-                            ReplayToolbarView::default(),
-                            &transport_state,
-                            ProtocolKind::FireWater,
-                            WorkspacePreset::Workbench,
-                            ThemeMode::Light,
-                            &palette,
-                            Some(&mut probe),
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    let panel_resp = egui::Panel::top("test_toolbar_panel")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .inner_margin(egui::Margin::symmetric(12, 8)),
                         )
-                    });
-                panel_rect = panel_resp.response.rect;
-            });
-            output.textures_delta.clear();
+                        .show(ui, |ui| {
+                            render_toolbar_inner(
+                                ui,
+                                &mut state,
+                                &mut config,
+                                AppTransportMode::Serial,
+                                SimulatorToolbarView::default(),
+                                ReplayToolbarView::default(),
+                                transport_state,
+                                ProtocolKind::FireWater,
+                                WorkspacePreset::Workbench,
+                                theme_mode,
+                                &palette,
+                                Some(&mut probe),
+                            )
+                        });
+                    panel_rect = panel_resp.response.rect;
+                });
+                output.textures_delta.clear();
 
-            assert!(
-                probe.controls.len() >= 14,
-                "{label}: expected all toolbar control rects to be recorded, got {}",
-                probe.controls.len()
-            );
-
-            // Every control must stay strictly inside the horizontal panel bounds
-            for (name, rect) in &probe.controls {
                 assert!(
-                    rect.left() >= panel_rect.left() - 0.5,
-                    "{label}: control '{name}' overflowed left bound: rect={rect:?}, panel={panel_rect:?}"
+                    probe.controls.len() >= 14,
+                    "{theme_mode:?} {label}: expected all toolbar control rects to be recorded, got {}",
+                    probe.controls.len()
                 );
-                assert!(
-                    rect.right() <= panel_rect.right() + 0.5,
-                    "{label}: control '{name}' overflowed right bound: rect={rect:?}, panel={panel_rect:?}"
-                );
-            }
 
-            // Every pair of recorded controls must have zero overlap
-            for i in 0..probe.controls.len() {
-                for j in (i + 1)..probe.controls.len() {
-                    let (name_a, rect_a) = probe.controls[i];
-                    let (name_b, rect_b) = probe.controls[j];
+                // Every control must stay strictly inside the horizontal panel bounds
+                for (name, rect) in &probe.controls {
                     assert!(
-                        !rect_a.intersects(rect_b),
-                        "{label}: controls '{name_a}' ({rect_a:?}) and '{name_b}' ({rect_b:?}) overlap! (used_single_row={}, used_right_align={})",
-                        probe.used_single_row,
-                        probe.used_right_align
+                        rect.left() >= panel_rect.left() - 0.5,
+                        "{theme_mode:?} {label}: control '{name}' overflowed left bound: rect={rect:?}, panel={panel_rect:?}"
+                    );
+                    assert!(
+                        rect.right() <= panel_rect.right() + 0.5,
+                        "{theme_mode:?} {label}: control '{name}' overflowed right bound: rect={rect:?}, panel={panel_rect:?}"
                     );
                 }
-            }
 
-            let actual_rows = probe.row_count();
-            if let Some(expected) = expected_rows {
-                assert_eq!(
-                    actual_rows, expected,
-                    "{label}: expected {expected} toolbar row(s), got {actual_rows} (used_single_row={}, controls={:?})",
-                    probe.used_single_row, probe.controls
-                );
-            }
+                // Every pair of recorded controls must have zero overlap
+                for i in 0..probe.controls.len() {
+                    for j in (i + 1)..probe.controls.len() {
+                        let (name_a, rect_a) = probe.controls[i];
+                        let (name_b, rect_b) = probe.controls[j];
+                        assert!(
+                            !rect_a.intersects(rect_b),
+                            "{theme_mode:?} {label}: controls '{name_a}' ({rect_a:?}) and '{name_b}' ({rect_b:?}) overlap! (used_single_row={}, used_right_align={})",
+                            probe.used_single_row,
+                            probe.used_right_align
+                        );
+                    }
+                }
 
-            // At 1280px, verify balanced semantic 2-row layout with utility buttons anchored on Row 1
-            if (viewport_width - 1280.0).abs() < f32::EPSILON {
-                assert!(
-                    !probe.used_single_row,
-                    "{label}: 1280px must use semantic two-row mode"
-                );
-                assert!(
-                    probe.used_right_align,
-                    "{label}: 1280px row 1 must right-align utility buttons without dropping them"
-                );
-                let brand_y = probe.rect_of("brand").expect("brand").center().y;
-                let reset_y = probe
-                    .rect_of("reset_layout")
-                    .expect("reset_layout")
-                    .center()
-                    .y;
-                let theme_y = probe
-                    .rect_of("theme_toggle")
-                    .expect("theme_toggle")
-                    .center()
-                    .y;
-                let preset_y = probe
-                    .rect_of("preset_combo")
-                    .expect("preset_combo")
-                    .center()
-                    .y;
-                let databits_y = probe.rect_of("databits").expect("databits").center().y;
-                assert!(
-                    (reset_y - brand_y).abs() < 6.0 && (theme_y - brand_y).abs() < 6.0,
-                    "{label}: utility buttons must sit on Row 1 alongside brand/CTA (brand_y={brand_y}, reset_y={reset_y}, theme_y={theme_y})"
-                );
-                assert!(
-                    (preset_y - databits_y).abs() < 6.0 && preset_y > brand_y + 12.0,
-                    "{label}: preset_combo must sit cleanly on Row 2 with framing controls (databits_y={databits_y}, preset_y={preset_y})"
-                );
-            }
+                let actual_rows = probe.row_count();
+                if let Some(expected) = expected_rows {
+                    assert_eq!(
+                        actual_rows, expected,
+                        "{theme_mode:?} {label}: expected {expected} toolbar row(s), got {actual_rows} (used_single_row={}, controls={:?})",
+                        probe.used_single_row, probe.controls
+                    );
+                }
 
-            // At 1600px (preset) and 1920px, verify strict single-row layout with right-aligned utilities
-            if viewport_width >= 1920.0 || (viewport_width >= 1600.0 && !custom_baud) {
-                assert!(
-                    probe.used_single_row,
-                    "{label}: wide/fullscreen viewport must use single-row toolbar mode"
-                );
-                assert!(
-                    probe.used_right_align,
-                    "{label}: wide/fullscreen viewport must right-align utility buttons"
-                );
-            }
+                // At 1280px, verify balanced semantic 2-row layout with utility buttons anchored on Row 1
+                if (viewport_width - 1280.0).abs() < f32::EPSILON {
+                    assert!(
+                        !probe.used_single_row,
+                        "{theme_mode:?} {label}: 1280px must use semantic two-row mode"
+                    );
+                    assert!(
+                        probe.used_right_align,
+                        "{theme_mode:?} {label}: 1280px row 1 must right-align utility buttons without dropping them"
+                    );
+                    let brand_y = probe.rect_of("brand").expect("brand").center().y;
+                    let reset_y = probe
+                        .rect_of("reset_layout")
+                        .expect("reset_layout")
+                        .center()
+                        .y;
+                    let theme_y = probe
+                        .rect_of("theme_toggle")
+                        .expect("theme_toggle")
+                        .center()
+                        .y;
+                    let preset_y = probe
+                        .rect_of("preset_combo")
+                        .expect("preset_combo")
+                        .center()
+                        .y;
+                    let databits_y = probe.rect_of("databits").expect("databits").center().y;
+                    assert!(
+                        (reset_y - brand_y).abs() < 6.0 && (theme_y - brand_y).abs() < 6.0,
+                        "{theme_mode:?} {label}: utility buttons must sit on Row 1 alongside brand/CTA (brand_y={brand_y}, reset_y={reset_y}, theme_y={theme_y})"
+                    );
+                    assert!(
+                        (preset_y - databits_y).abs() < 6.0 && preset_y > brand_y + 12.0,
+                        "{theme_mode:?} {label}: preset_combo must sit cleanly on Row 2 with framing controls (databits_y={databits_y}, preset_y={preset_y})"
+                    );
+                }
 
-            if probe.used_right_align {
-                saw_right_aligned = true;
-            } else {
-                saw_inline_fallback = true;
+                // At 1600px (preset) and 1920px, verify strict single-row layout with right-aligned utilities
+                if viewport_width >= 1920.0 || (viewport_width >= 1600.0 && !custom_baud) {
+                    assert!(
+                        probe.used_single_row,
+                        "{theme_mode:?} {label}: wide/fullscreen viewport must use single-row toolbar mode"
+                    );
+                    assert!(
+                        probe.used_right_align,
+                        "{theme_mode:?} {label}: wide/fullscreen viewport must right-align utility buttons"
+                    );
+                }
+
+                if probe.used_right_align {
+                    saw_right_aligned = true;
+                } else {
+                    saw_inline_fallback = true;
+                }
             }
         }
 
@@ -3173,6 +3196,86 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn collect_toolbar_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn test_parity_labels_localized_in_chinese_and_rendered_without_english_none() {
+        assert_eq!(parity_label(ParityMode::None), "无校验");
+        assert_eq!(parity_label(ParityMode::Odd), "奇校验");
+        assert_eq!(parity_label(ParityMode::Even), "偶校验");
+
+        for (parity, expected_label) in [
+            (ParityMode::None, "无校验"),
+            (ParityMode::Odd, "奇校验"),
+            (ParityMode::Even, "偶校验"),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+            let palette = ThemePalette::for_mode(ThemeMode::Light);
+            let mut state = ToolbarState::default();
+            let mut config = SerialConfig {
+                parity,
+                ..SerialConfig::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 820.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::top("test_parity_toolbar").show(ui, |ui| {
+                        render_toolbar(
+                            ui,
+                            &mut state,
+                            &mut config,
+                            AppTransportMode::Serial,
+                            SimulatorToolbarView::default(),
+                            ReplayToolbarView::default(),
+                            &TransportState::Disconnected,
+                            ProtocolKind::FireWater,
+                            WorkspacePreset::Workbench,
+                            ThemeMode::Light,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+
+            let texts = collect_toolbar_texts(&output.shapes);
+            assert!(
+                texts.iter().any(|t| t == expected_label),
+                "expected localized parity label '{expected_label}' in toolbar, got {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t == "None" || t == "Odd" || t == "Even"),
+                "toolbar must not render raw English parity labels (None/Odd/Even), got {texts:?}"
+            );
         }
     }
 }
