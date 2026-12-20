@@ -419,19 +419,22 @@ fn parse_bin_bytes(
 
 /// Summarizes the [`DataSource`] provenance across a loaded replay recording.
 ///
-/// Returns `Some(src)` when at least one record carries a source tag and all tagged records agree
-/// on `src`. Returns `None` for legacy untagged recordings (`.log`, `.bin`, or pre-v0.5 `.bcrec`)
-/// as well as mixed-source recordings where distinct sources appear in the same file.
+/// Returns `Some(src)` only when at least one non-empty record is present and **every** non-empty
+/// record carries the exact same `Some(src)` tag. Returns `None` if `records` is empty, if any
+/// non-empty record is untagged (`None`, such as legacy `.bcrec`, `.log`, `.bin`, or concatenated
+/// legacy+tagged captures), or if distinct sources are mixed in the same file.
 #[must_use]
 pub fn summarize_replay_source(records: &[ReplayRecord]) -> Option<DataSource> {
     let mut found: Option<DataSource> = None;
     for rec in records {
-        if let Some(src) = rec.source {
-            match found {
-                None => found = Some(src),
-                Some(prev) if prev == src => {}
-                Some(_) => return None,
-            }
+        if rec.data.is_empty() {
+            continue;
+        }
+        let src = rec.source?;
+        match found {
+            None => found = Some(src),
+            Some(prev) if prev == src => {}
+            Some(_) => return None,
         }
     }
     found
@@ -2074,6 +2077,24 @@ mod tests {
         assert_eq!(mixed_records[1].source, Some(DataSource::Simulator));
         assert_eq!(summarize_replay_source(&mixed_records), None);
         remove_if_exists(&mixed_path);
+
+        // 4b. Concatenated legacy untagged + tagged records must also summarize to None
+        let partial_path = unique_temp_path("provenance_partial", "bcrec");
+        std::fs::write(
+            &partial_path,
+            concat!(
+                "{\"ts_ns\":1000,\"dir\":\"Rx\",\"hex\":\"AA\"}\n",
+                "{\"ts_ns\":2000,\"dir\":\"Rx\",\"src\":\"simulator\",\"hex\":\"BB\"}\n",
+            ),
+        )
+        .unwrap();
+        let partial_records =
+            load_replay_records(&partial_path, &cfg).expect("load partial .bcrec");
+        assert_eq!(partial_records[0].source, None);
+        assert_eq!(partial_records[1].source, Some(DataSource::Simulator));
+        assert_eq!(summarize_replay_source(&partial_records), None);
+        assert_eq!(summarize_replay_source(&[]), None);
+        remove_if_exists(&partial_path);
 
         // 5. .log and .bin always produce source == None
         let bin_path = unique_temp_path("provenance_bin", "bin");

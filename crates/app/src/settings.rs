@@ -312,25 +312,34 @@ fn format_error_with_cleanup(base: String, tmp_path: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+fn encode_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt as _;
 
+    let mut wide = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "path contains embedded NUL",
+            ));
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
-    let src: Vec<u16> = tmp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst: Vec<u16> = target_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let src = encode_wide_path(tmp_path)?;
+    let dst = encode_wide_path(target_path)?;
 
-    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths alive for the duration of the call.
+    // SAFETY: `src` and `dst` are validated NUL-terminated UTF-16 paths with no interior NULs,
+    // alive for the full duration of the `MoveFileExW` call.
     let ok = unsafe {
         MoveFileExW(
             src.as_ptr(),
@@ -348,6 +357,48 @@ fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<(
 #[cfg(not(windows))]
 fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp_path, target_path)
+}
+
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 16;
+
+fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, File), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+
+    let mut last_collision = PathBuf::new();
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                last_collision = tmp_path;
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary settings file '{}': {err}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "failed to create unique temporary settings file near '{}' after {MAX_TEMP_CREATE_ATTEMPTS} attempts (last collision: '{}')",
+        path.display(),
+        last_collision.display()
+    ))
 }
 
 /// Atomically persists `settings` to `path` via same-directory temp file -> `sync_all()` -> atomic replace.
@@ -376,27 +427,7 @@ pub fn save_settings_atomic(path: &Path, settings: &AppSettings) -> Result<(), S
         ));
     }
 
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("settings.json");
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let mut tmp_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|err| {
-            format!(
-                "failed to create temporary settings file '{}': {err}",
-                tmp_path.display()
-            )
-        })?;
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(path)?;
 
     if let Err(err) = tmp_file.write_all(json.as_bytes()) {
         drop(tmp_file);
@@ -658,6 +689,71 @@ mod tests {
                 );
             }
             other => panic!("expected FallbackWithWarning for invalid fields, got {other:?}"),
+        }
+
+        remove_dir_if_exists(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_encode_wide_path_and_replace_file_atomic_reject_embedded_nul() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let valid = Path::new(r"C:\BaudCraft\settings.json");
+        let encoded = encode_wide_path(valid).expect("valid path must encode cleanly");
+        assert_eq!(encoded.last(), Some(&0));
+        assert!(
+            !encoded[..encoded.len() - 1].contains(&0),
+            "valid encoded path must not contain interior NULs"
+        );
+
+        let bad_os = OsString::from_wide(&[u16::from(b'a'), 0, u16::from(b'b')]);
+        let bad_path = PathBuf::from(bad_os);
+        let err = encode_wide_path(&bad_path).expect_err("embedded NUL must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("embedded NUL"),
+            "unexpected error: {err}"
+        );
+
+        // Both src and dst paths passed to replace_file_atomic must reject embedded NULs
+        let err_src =
+            replace_file_atomic(&bad_path, valid).expect_err("src embedded NUL must be rejected");
+        assert_eq!(err_src.kind(), ErrorKind::InvalidInput);
+        let err_dst =
+            replace_file_atomic(valid, &bad_path).expect_err("dst embedded NUL must be rejected");
+        assert_eq!(err_dst.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_settings_atomic_save_retries_on_stale_temp_collision() {
+        let dir = unique_test_dir("temp_collision");
+        std::fs::create_dir_all(&dir).expect("create collision test dir");
+        let target = dir.join("collision_target.json");
+
+        // Pre-seed several consecutive sequence slots so `create_new(true)` hits `AlreadyExists`
+        // and exercises the bounded retry loop cleanly even alongside parallel tests.
+        let base_seq = TEMP_FILE_SEQ.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        for offset in 0..6u64 {
+            let stale = dir.join(format!(
+                "collision_target.json.tmp.{pid}.{}",
+                base_seq + offset
+            ));
+            std::fs::write(&stale, b"stale").expect("seed stale temp file");
+        }
+
+        let expected = AppSettings {
+            theme_mode: ThemeMode::Dark,
+            ..AppSettings::default()
+        };
+        save_settings_atomic(&target, &expected)
+            .expect("save_settings_atomic must retry past stale temp collisions");
+
+        match load_settings(&target) {
+            SettingsLoadOutcome::Loaded(reloaded) => assert_eq!(reloaded, expected),
+            other => panic!("expected Loaded after collision retry, got {other:?}"),
         }
 
         remove_dir_if_exists(&dir);
