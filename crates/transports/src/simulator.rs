@@ -1,10 +1,14 @@
 //! Built-in in-memory virtual simulator transport (`VirtualSimTransport`).
 //!
 //! Provides deterministic discrete-chunk RX injection (including mid-frame splits),
-//! bounded-backpressure periodic streaming, optional TX-to-RX loopback, and lock-free
-//! cross-thread cancellation for testing and live protocol simulation without physical hardware.
+//! bounded-backpressure periodic streaming, optional TX-to-RX loopback, event-driven
+//! TX-to-RX responder rules with bounded delayed dispatch, simulated disconnect faults,
+//! and lock-free cross-thread cancellation for testing and live protocol simulation without
+//! physical hardware.
 
-use std::collections::VecDeque;
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -22,8 +26,132 @@ pub const MAX_SIM_STREAM_INTERVAL: Duration = Duration::from_secs(60);
 pub const MAX_SIM_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum retained TX capture buffer bytes (`64 KiB`).
 pub const MAX_SIM_TX_CAPTURE_BYTES: usize = 64 * 1024;
+/// Maximum number of delayed responder replies queued concurrently before excess replies drop.
+pub const MAX_PENDING_SIM_REPLIES: usize = 256;
+/// Maximum delay applied to a simulated responder reply (`10 s`).
+pub const MAX_SIM_REPLY_DELAY: Duration = Duration::from_secs(10);
 
 const SIM_READ_IDLE_TIMEOUT: Duration = Duration::from_millis(15);
+const DEFAULT_DISCONNECT_REASON: &str = "simulator transport closed";
+
+/// Matching predicate evaluated against outbound host TX payloads in [`SimResponderRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimMatchPattern {
+    /// Matches UTF-8 TX payloads containing the non-empty substring.
+    TextContains(String),
+    /// Matches UTF-8 TX payloads equal to the non-empty expected text after stripping trailing
+    /// `\r` / `\n` line endings from both sides.
+    TextExact(String),
+    /// Matches raw TX payloads beginning with the non-empty byte prefix.
+    HexPrefix(Vec<u8>),
+}
+
+impl SimMatchPattern {
+    /// Returns `true` when outbound TX slice `tx` matches this rule pattern.
+    ///
+    /// Empty patterns always return `false` to prevent accidental match-all responder storms.
+    #[must_use]
+    pub fn matches(&self, tx: &[u8]) -> bool {
+        match self {
+            Self::TextContains(needle) => {
+                if needle.is_empty() {
+                    return false;
+                }
+                std::str::from_utf8(tx).is_ok_and(|s| s.contains(needle.as_str()))
+            }
+            Self::TextExact(expected) => {
+                if expected.is_empty() {
+                    return false;
+                }
+                let expected_trimmed = expected.trim_end_matches(['\r', '\n']);
+                std::str::from_utf8(tx)
+                    .is_ok_and(|s| s.trim_end_matches(['\r', '\n']) == expected_trimmed)
+            }
+            Self::HexPrefix(prefix) => {
+                if prefix.is_empty() {
+                    return false;
+                }
+                tx.starts_with(prefix.as_slice())
+            }
+        }
+    }
+}
+
+/// Callback type used by [`SimReplyPayload::Dynamic`] to synthesize reply bytes from outbound TX.
+pub type SimDynamicReplyFn = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// Reply payload emitted into simulated RX when a [`SimResponderRule`] matches outbound TX.
+#[derive(Clone)]
+pub enum SimReplyPayload {
+    /// Fixed byte sequence emitted verbatim.
+    StaticBytes(Vec<u8>),
+    /// Callback invoked with the matched outbound TX slice to synthesize dynamic reply bytes.
+    Dynamic(SimDynamicReplyFn),
+}
+
+impl fmt::Debug for SimReplyPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaticBytes(bytes) => f.debug_tuple("StaticBytes").field(bytes).finish(),
+            Self::Dynamic(_) => f.write_str("Dynamic(<callback>)"),
+        }
+    }
+}
+
+/// Event-driven TX-to-RX responder rule evaluated on host [`TransportWriter::write_all`] writes.
+#[derive(Debug, Clone)]
+pub struct SimResponderRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub pattern: SimMatchPattern,
+    pub delay: Duration,
+    pub reply: SimReplyPayload,
+}
+
+struct PendingReply {
+    due_at: Instant,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+impl PartialEq for PendingReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.due_at == other.due_at && self.seq == other.seq
+    }
+}
+
+impl Eq for PendingReply {}
+
+impl Ord for PendingReply {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.due_at
+            .cmp(&other.due_at)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for PendingReply {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct ResponderQueueState {
+    pending: BinaryHeap<Reverse<PendingReply>>,
+    next_seq: u64,
+    stop: bool,
+}
+
+impl ResponderQueueState {
+    fn new() -> Self {
+        Self {
+            pending: BinaryHeap::new(),
+            next_seq: 0,
+            stop: true,
+        }
+    }
+}
 
 struct SimRxQueue {
     chunks: VecDeque<Vec<u8>>,
@@ -39,21 +167,29 @@ impl SimRxQueue {
     }
 }
 
-/// Shared data-plane state referenced by reader, writer, canceller, stream thread, and handles.
+/// Shared data-plane state referenced by reader, writer, canceller, background workers, and handles.
 ///
-/// Kept strictly separate from [`StreamWorkerGuard`] so the background stream thread never holds
-/// a reference to its own [`JoinHandle`], eliminating any possibility of `Arc` reference cycles.
+/// Kept strictly separate from [`StreamWorkerGuard`] so background worker threads never hold
+/// references to their own [`JoinHandle`]s, eliminating any possibility of `Arc` reference cycles.
+/// No two mutexes in `SimShared` are ever acquired simultaneously.
 struct SimShared {
     rx: Mutex<SimRxQueue>,
     rx_cv: Condvar,
     tx_capture: Mutex<Vec<u8>>,
     tx_loopback: AtomicBool,
     closed: AtomicBool,
+    disconnect_reason: Mutex<Option<String>>,
     stream_stop: Mutex<bool>,
     stream_cv: Condvar,
     stream_active: AtomicBool,
     stream_frame_count: AtomicU64,
     dropped_stream_frames: AtomicU64,
+    responder_rules: Mutex<Vec<SimResponderRule>>,
+    responder_queue: Mutex<ResponderQueueState>,
+    responder_cv: Condvar,
+    responder_active: AtomicBool,
+    responder_hits: AtomicU64,
+    responder_dropped: AtomicU64,
 }
 
 impl SimShared {
@@ -64,11 +200,18 @@ impl SimShared {
             tx_capture: Mutex::new(Vec::new()),
             tx_loopback: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            disconnect_reason: Mutex::new(None),
             stream_stop: Mutex::new(false),
             stream_cv: Condvar::new(),
             stream_active: AtomicBool::new(false),
             stream_frame_count: AtomicU64::new(0),
             dropped_stream_frames: AtomicU64::new(0),
+            responder_rules: Mutex::new(Vec::new()),
+            responder_queue: Mutex::new(ResponderQueueState::new()),
+            responder_cv: Condvar::new(),
+            responder_active: AtomicBool::new(false),
+            responder_hits: AtomicU64::new(0),
+            responder_dropped: AtomicU64::new(0),
         }
     }
 
@@ -77,14 +220,32 @@ impl SimShared {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn closed_error() -> TransportError {
-        TransportError::Disconnected("simulator transport closed".to_string())
+    fn closed_error(&self) -> TransportError {
+        let reason = self
+            .disconnect_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DISCONNECT_REASON.to_string());
+        TransportError::Disconnected(reason)
     }
 
-    fn mark_closed(&self) {
+    fn mark_closed_with_reason(&self, reason: Option<String>) {
+        if let Some(custom) = reason {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                let mut slot = self
+                    .disconnect_reason
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(trimmed.to_string());
+                }
+            }
+        }
         self.closed.store(true, Ordering::Release);
         // Acquire each condvar's mutex briefly before notifying so no thread checking `closed`
-        // inside `wait_timeout_while` can suffer a lost wakeup.
+        // inside `wait_while` / `wait_timeout_while` can suffer a lost wakeup.
         drop(self.rx.lock().unwrap_or_else(PoisonError::into_inner));
         self.rx_cv.notify_all();
         {
@@ -95,6 +256,28 @@ impl SimShared {
             *stop = true;
         }
         self.stream_cv.notify_all();
+        {
+            let mut responder = self
+                .responder_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            responder.stop = true;
+            responder.pending.clear();
+        }
+        self.responder_cv.notify_all();
+    }
+
+    fn mark_closed(&self) {
+        self.mark_closed_with_reason(None);
+    }
+
+    #[cfg(test)]
+    fn pending_responder_count(&self) -> usize {
+        self.responder_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .len()
     }
 
     fn should_stop_stream(&self) -> bool {
@@ -113,30 +296,69 @@ impl SimShared {
         overflow_msg: &'static str,
     ) -> Result<usize, TransportError> {
         if self.is_closed() {
-            return Err(Self::closed_error());
+            return Err(self.closed_error());
         }
         if data.is_empty() {
             return Ok(0);
         }
 
-        {
+        let closed_during_lock = {
             let mut rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
-                return Err(Self::closed_error());
+                true
+            } else {
+                if rx.queued_bytes.saturating_add(data.len()) > MAX_SIM_RX_QUEUE_BYTES {
+                    return Err(TransportError::Io(overflow_msg.to_string()));
+                }
+                rx.chunks.push_back(data.to_vec());
+                rx.queued_bytes = rx.queued_bytes.saturating_add(data.len());
+                false
             }
-            if rx.queued_bytes.saturating_add(data.len()) > MAX_SIM_RX_QUEUE_BYTES {
-                return Err(TransportError::Io(overflow_msg.to_string()));
-            }
-            rx.chunks.push_back(data.to_vec());
-            rx.queued_bytes = rx.queued_bytes.saturating_add(data.len());
+        };
+        if closed_during_lock {
+            return Err(self.closed_error());
         }
         self.rx_cv.notify_all();
         Ok(data.len())
     }
 
+    fn push_responder_reply(&self, payload: Vec<u8>) -> Result<usize, TransportError> {
+        if self.is_closed() {
+            return Err(self.closed_error());
+        }
+        if payload.is_empty() {
+            return Ok(0);
+        }
+
+        let len = payload.len();
+        let closed_during_lock = {
+            let mut rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_closed() {
+                true
+            } else {
+                if rx.queued_bytes.saturating_add(len) > MAX_SIM_RX_QUEUE_BYTES {
+                    return Err(TransportError::Io(
+                        "simulator RX queue full during responder reply".to_string(),
+                    ));
+                }
+                rx.chunks.push_back(payload);
+                rx.queued_bytes = rx.queued_bytes.saturating_add(len);
+                // Count hit inside RX critical section so any reader observing these reply bytes
+                // is guaranteed to also observe the incremented hit counter.
+                self.responder_hits.fetch_add(1, Ordering::Release);
+                false
+            }
+        };
+        if closed_during_lock {
+            return Err(self.closed_error());
+        }
+        self.rx_cv.notify_all();
+        Ok(len)
+    }
+
     fn push_split_chunks(&self, data: &[u8], split_at: usize) -> Result<usize, TransportError> {
         if self.is_closed() {
-            return Err(Self::closed_error());
+            return Err(self.closed_error());
         }
         if data.is_empty() {
             return Ok(0);
@@ -146,19 +368,24 @@ impl SimShared {
         }
 
         let split = split_at.clamp(1, data.len() - 1);
-        {
+        let closed_during_lock = {
             let mut rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
-                return Err(Self::closed_error());
+                true
+            } else {
+                if rx.queued_bytes.saturating_add(data.len()) > MAX_SIM_RX_QUEUE_BYTES {
+                    return Err(TransportError::Io(
+                        "simulator RX queue capacity exceeded".to_string(),
+                    ));
+                }
+                rx.chunks.push_back(data[..split].to_vec());
+                rx.chunks.push_back(data[split..].to_vec());
+                rx.queued_bytes = rx.queued_bytes.saturating_add(data.len());
+                false
             }
-            if rx.queued_bytes.saturating_add(data.len()) > MAX_SIM_RX_QUEUE_BYTES {
-                return Err(TransportError::Io(
-                    "simulator RX queue capacity exceeded".to_string(),
-                ));
-            }
-            rx.chunks.push_back(data[..split].to_vec());
-            rx.chunks.push_back(data[split..].to_vec());
-            rx.queued_bytes = rx.queued_bytes.saturating_add(data.len());
+        };
+        if closed_during_lock {
+            return Err(self.closed_error());
         }
         self.rx_cv.notify_all();
         Ok(data.len())
@@ -174,33 +401,38 @@ impl SimShared {
         I: IntoIterator<Item = Vec<u8>>,
     {
         if self.is_closed() {
-            return Err(Self::closed_error());
+            return Err(self.closed_error());
         }
         if total_bytes == 0 {
             return Ok(0);
         }
 
-        {
+        let closed_during_lock = {
             let mut rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
-                return Err(Self::closed_error());
-            }
-            if rx.queued_bytes.saturating_add(total_bytes) > MAX_SIM_RX_QUEUE_BYTES {
-                return Err(TransportError::Io(
-                    "simulator RX queue capacity exceeded".to_string(),
-                ));
-            }
-            for chunk in chunks {
-                if !chunk.is_empty() {
-                    rx.chunks.push_back(chunk);
+                true
+            } else {
+                if rx.queued_bytes.saturating_add(total_bytes) > MAX_SIM_RX_QUEUE_BYTES {
+                    return Err(TransportError::Io(
+                        "simulator RX queue capacity exceeded".to_string(),
+                    ));
                 }
+                for chunk in chunks {
+                    if !chunk.is_empty() {
+                        rx.chunks.push_back(chunk);
+                    }
+                }
+                rx.queued_bytes = rx.queued_bytes.saturating_add(total_bytes);
+                // Count the stream frame inside the RX critical section so any reader that observes
+                // these bytes is guaranteed to also observe the incremented counter.
+                if count_stream_frame {
+                    self.stream_frame_count.fetch_add(1, Ordering::Release);
+                }
+                false
             }
-            rx.queued_bytes = rx.queued_bytes.saturating_add(total_bytes);
-            // Count the stream frame inside the RX critical section so any reader that observes
-            // these bytes is guaranteed to also observe the incremented counter.
-            if count_stream_frame {
-                self.stream_frame_count.fetch_add(1, Ordering::Release);
-            }
+        };
+        if closed_during_lock {
+            return Err(self.closed_error());
         }
         self.rx_cv.notify_all();
         Ok(total_bytes)
@@ -235,14 +467,28 @@ impl Drop for StreamActiveGuard {
     }
 }
 
-/// Owns the optional background stream thread handle and ensures deterministic stop + join when
-/// the last [`SimHandle`] is dropped.
+/// RAII guard inside the delayed responder thread guaranteeing `responder_active` always resets
+/// to `false` on normal exit or panic unwind.
+struct ResponderActiveGuard {
+    shared: Arc<SimShared>,
+}
+
+impl Drop for ResponderActiveGuard {
+    fn drop(&mut self) {
+        self.shared.responder_active.store(false, Ordering::Release);
+    }
+}
+
+/// Owns the optional background stream and delayed-responder thread handles and ensures
+/// deterministic stop + join when the last [`SimHandle`] is dropped.
 struct StreamWorkerGuard {
     shared: Arc<SimShared>,
-    /// Serializes `start_chunk_stream` and `stop_stream` so concurrent handle clones cannot spawn
-    /// overlapping stream threads. Never acquired by the stream thread, reader, writer, or canceller.
+    /// Serializes stream and responder worker lifecycle transitions so concurrent handle clones
+    /// cannot spawn overlapping worker threads. Never acquired by worker threads, reader, writer,
+    /// or canceller.
     lifecycle: Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    responder_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StreamWorkerGuard {
@@ -251,6 +497,7 @@ impl StreamWorkerGuard {
             shared,
             lifecycle: Mutex::new(()),
             worker: Mutex::new(None),
+            responder_worker: Mutex::new(None),
         }
     }
 
@@ -278,6 +525,253 @@ impl StreamWorkerGuard {
         }
     }
 
+    fn stop_responder_locked(&self) {
+        {
+            let mut queue = self
+                .shared
+                .responder_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            queue.stop = true;
+            queue.pending.clear();
+        }
+        self.shared.responder_cv.notify_all();
+
+        // Release `responder_worker` mutex BEFORE calling `.join()` to prevent deadlocks.
+        let maybe_handle = {
+            let mut worker = self
+                .responder_worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            worker.take()
+        };
+
+        if let Some(handle) = maybe_handle
+            && handle.join().is_err()
+        {
+            self.shared.responder_active.store(false, Ordering::Release);
+        }
+    }
+
+    fn ensure_responder_running_locked(&self) -> Result<(), TransportError> {
+        // Reap any previously finished worker handle before deciding whether to spawn.
+        let finished_handle = {
+            let mut worker = self
+                .responder_worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                worker.take()
+            } else {
+                if worker.is_some() {
+                    return Ok(());
+                }
+                None
+            }
+        };
+        if let Some(handle) = finished_handle
+            && handle.join().is_err()
+        {
+            self.shared.responder_active.store(false, Ordering::Release);
+        }
+
+        let closed_now = {
+            let mut queue = self
+                .shared
+                .responder_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.shared.is_closed() {
+                queue.stop = true;
+                queue.pending.clear();
+                true
+            } else {
+                queue.stop = false;
+                queue.pending.clear();
+                false
+            }
+        };
+        if closed_now {
+            return Err(self.shared.closed_error());
+        }
+
+        self.shared.responder_active.store(true, Ordering::Release);
+        let shared_for_thread = Arc::clone(&self.shared);
+        let spawn_result = thread::Builder::new()
+            .name("baudcraft-sim-responder".to_string())
+            .spawn(move || {
+                let _active_guard = ResponderActiveGuard {
+                    shared: Arc::clone(&shared_for_thread),
+                };
+
+                loop {
+                    let due_payloads: Vec<Vec<u8>> = {
+                        let mut queue = shared_for_thread
+                            .responder_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+
+                        loop {
+                            if queue.stop || shared_for_thread.is_closed() {
+                                queue.pending.clear();
+                                return;
+                            }
+
+                            let Some(Reverse(next)) = queue.pending.peek() else {
+                                queue = shared_for_thread
+                                    .responder_cv
+                                    .wait_while(queue, |q| {
+                                        q.pending.is_empty()
+                                            && !q.stop
+                                            && !shared_for_thread.is_closed()
+                                    })
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                continue;
+                            };
+
+                            let now = Instant::now();
+                            if next.due_at <= now {
+                                let mut ready = Vec::new();
+                                while let Some(Reverse(top)) = queue.pending.peek() {
+                                    if top.due_at <= now {
+                                        if let Some(Reverse(item)) = queue.pending.pop() {
+                                            ready.push(item.payload);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                break ready;
+                            }
+
+                            let next_due = next.due_at;
+                            let wait_for = next_due.saturating_duration_since(now);
+                            let (guard, _wait_res) = shared_for_thread
+                                .responder_cv
+                                .wait_timeout_while(queue, wait_for, |q| {
+                                    if q.stop || shared_for_thread.is_closed() {
+                                        return false;
+                                    }
+                                    match q.pending.peek() {
+                                        Some(Reverse(head)) => {
+                                            head.due_at >= next_due && Instant::now() < next_due
+                                        }
+                                        None => false,
+                                    }
+                                })
+                                .unwrap_or_else(PoisonError::into_inner);
+                            queue = guard;
+                        }
+                    };
+
+                    for payload in due_payloads {
+                        if shared_for_thread.is_closed() {
+                            return;
+                        }
+                        match shared_for_thread.push_responder_reply(payload) {
+                            Ok(_) => {}
+                            Err(TransportError::Disconnected(_)) => return,
+                            Err(_) => {
+                                shared_for_thread
+                                    .responder_dropped
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+
+        match spawn_result {
+            Ok(handle) => {
+                let mut worker = self
+                    .responder_worker
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *worker = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                self.shared.responder_active.store(false, Ordering::Release);
+                {
+                    let mut queue = self
+                        .shared
+                        .responder_queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    queue.stop = true;
+                    queue.pending.clear();
+                }
+                Err(TransportError::Io(format!(
+                    "failed to spawn simulator responder thread: {err}"
+                )))
+            }
+        }
+    }
+
+    fn set_responder_rules(&self, rules: Vec<SimResponderRule>) -> Result<(), TransportError> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if self.shared.is_closed() {
+            return Err(self.shared.closed_error());
+        }
+
+        let needs_delayed_worker = rules
+            .iter()
+            .any(|rule| rule.enabled && !rule.delay.is_zero());
+
+        if needs_delayed_worker {
+            self.ensure_responder_running_locked()?;
+            {
+                let mut active = self
+                    .shared
+                    .responder_rules
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *active = rules;
+            }
+            {
+                let mut queue = self
+                    .shared
+                    .responder_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                queue.pending.clear();
+            }
+            self.shared.responder_cv.notify_all();
+        } else {
+            {
+                let mut active = self
+                    .shared
+                    .responder_rules
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *active = rules;
+            }
+            self.stop_responder_locked();
+        }
+
+        Ok(())
+    }
+
+    fn clear_responder_rules(&self) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut active = self
+                .shared
+                .responder_rules
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.clear();
+        }
+        self.stop_responder_locked();
+    }
+
     fn stop_stream(&self) {
         let _lifecycle = self
             .lifecycle
@@ -286,13 +780,30 @@ impl StreamWorkerGuard {
         self.stop_stream_locked();
     }
 
+    fn stop_all(&self) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut active = self
+                .shared
+                .responder_rules
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.clear();
+        }
+        self.stop_stream_locked();
+        self.stop_responder_locked();
+    }
+
     fn start_chunk_stream(
         &self,
         interval: Duration,
         mut generator: Box<dyn FnMut(u64) -> Vec<Vec<u8>> + Send>,
     ) -> Result<(), TransportError> {
         if self.shared.is_closed() {
-            return Err(SimShared::closed_error());
+            return Err(self.shared.closed_error());
         }
         if !(MIN_SIM_STREAM_INTERVAL..=MAX_SIM_STREAM_INTERVAL).contains(&interval) {
             return Err(TransportError::Io(format!(
@@ -308,16 +819,21 @@ impl StreamWorkerGuard {
         // Idempotent restart: stop and join any prior stream thread first.
         self.stop_stream_locked();
 
-        {
+        let closed_now = {
             let mut stop = self
                 .shared
                 .stream_stop
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if self.shared.is_closed() {
-                return Err(SimShared::closed_error());
+                true
+            } else {
+                *stop = false;
+                false
             }
-            *stop = false;
+        };
+        if closed_now {
+            return Err(self.shared.closed_error());
         }
         self.shared.stream_active.store(true, Ordering::Release);
 
@@ -407,7 +923,7 @@ impl StreamWorkerGuard {
 
 impl Drop for StreamWorkerGuard {
     fn drop(&mut self) {
-        self.stop_stream();
+        self.stop_all();
     }
 }
 
@@ -429,7 +945,7 @@ struct SimReader {
 impl TransportReader for SimReader {
     fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
         if self.shared.is_closed() {
-            return Err(SimShared::closed_error());
+            return Err(self.shared.closed_error());
         }
         if buf.is_empty() {
             return Ok(0);
@@ -443,7 +959,8 @@ impl TransportReader for SimReader {
 
         if rx.chunks.is_empty() {
             if self.shared.is_closed() {
-                return Err(SimShared::closed_error());
+                drop(rx);
+                return Err(self.shared.closed_error());
             }
             let (guard, _wait_res) = self
                 .shared
@@ -456,7 +973,8 @@ impl TransportReader for SimReader {
         }
 
         if self.shared.is_closed() {
-            return Err(SimShared::closed_error());
+            drop(rx);
+            return Err(self.shared.closed_error());
         }
 
         let Some(front_len) = rx.chunks.front().map(Vec::len) else {
@@ -501,7 +1019,7 @@ struct SimWriter {
 impl TransportWriter for SimWriter {
     fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if self.shared.is_closed() {
-            return Err(SimShared::closed_error());
+            return Err(self.shared.closed_error());
         }
         if data.is_empty() {
             return Ok(());
@@ -531,6 +1049,68 @@ impl TransportWriter for SimWriter {
         if self.shared.tx_loopback.load(Ordering::Acquire) {
             self.shared
                 .push_single_chunk(data, "simulator RX queue full during TX loopback")?;
+        }
+
+        // Only outbound host TX writes evaluate responder rules; RX injections and loopback
+        // deliveries never re-enter here, preventing infinite echo storms.
+        let matched = {
+            let rules = self
+                .shared
+                .responder_rules
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            rules
+                .iter()
+                .find(|rule| rule.enabled && rule.pattern.matches(data))
+                .map(|rule| (rule.delay.min(MAX_SIM_REPLY_DELAY), rule.reply.clone()))
+        };
+
+        if let Some((delay, reply_payload)) = matched {
+            let reply_bytes = match reply_payload {
+                SimReplyPayload::StaticBytes(bytes) => bytes,
+                SimReplyPayload::Dynamic(cb) => cb(data),
+            };
+
+            if !reply_bytes.is_empty() && !self.shared.is_closed() {
+                if delay.is_zero() {
+                    match self.shared.push_responder_reply(reply_bytes) {
+                        Ok(_) | Err(TransportError::Disconnected(_)) => {}
+                        Err(_) => {
+                            self.shared
+                                .responder_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else if let Some(due_at) = Instant::now().checked_add(delay) {
+                    let should_notify = {
+                        let mut queue = self
+                            .shared
+                            .responder_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if queue.stop || self.shared.is_closed() {
+                            false
+                        } else if queue.pending.len() >= MAX_PENDING_SIM_REPLIES {
+                            self.shared
+                                .responder_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            let seq = queue.next_seq;
+                            queue.next_seq = queue.next_seq.wrapping_add(1);
+                            queue.pending.push(Reverse(PendingReply {
+                                due_at,
+                                seq,
+                                payload: reply_bytes,
+                            }));
+                            true
+                        }
+                    };
+                    if should_notify {
+                        self.shared.responder_cv.notify_all();
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -641,16 +1221,51 @@ impl SimHandle {
         self.shared.dropped_stream_frames.load(Ordering::Relaxed)
     }
 
+    /// Replaces the active TX-to-RX responder rule set, clearing any stale delayed replies.
+    ///
+    /// Lazily starts the `"baudcraft-sim-responder"` background thread when any enabled rule has a
+    /// non-zero delay, and stops/joins it cleanly when no enabled rule requires delayed dispatch.
+    pub fn set_responder_rules(&self, rules: Vec<SimResponderRule>) -> Result<(), TransportError> {
+        self.stream_worker.set_responder_rules(rules)
+    }
+
+    /// Clears all responder rules, discards all pending delayed replies, and joins the responder
+    /// worker thread if running.
+    pub fn clear_responder_rules(&self) {
+        self.stream_worker.clear_responder_rules();
+    }
+
+    /// Returns the cumulative number of responder replies delivered into the RX queue.
+    #[must_use]
+    pub fn responder_hits(&self) -> u64 {
+        self.shared.responder_hits.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of responder replies dropped due to pending-queue or RX
+    /// capacity backpressure.
+    #[must_use]
+    pub fn responder_dropped(&self) -> u64 {
+        self.shared.responder_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Simulates a physical disconnect fault with a custom diagnostic `reason`, immediately waking
+    /// blocked readers, discarding pending delayed replies, and joining background worker threads.
+    pub fn trigger_disconnect(&self, reason: impl Into<String>) {
+        self.shared.mark_closed_with_reason(Some(reason.into()));
+        self.stream_worker.stop_all();
+    }
+
     /// Returns `true` once the simulator transport has been shut down or cancelled.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed()
     }
 
-    /// Closes the simulator transport, wakes any blocked reader, and joins any active stream thread.
+    /// Closes the simulator transport, wakes any blocked reader, discards pending delayed replies,
+    /// and joins any active stream and responder threads.
     pub fn shutdown(&self) {
         self.shared.mark_closed();
-        self.stop_stream();
+        self.stream_worker.stop_all();
     }
 }
 
@@ -690,7 +1305,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use baudcraft_core::{
-        DecodedEvent, DecodedFrameRecord, Direction, ProtocolKind, ProtocolTemplate,
+        DecodedEvent, DecodedFrameRecord, Direction, ProtocolCodec, ProtocolKind, ProtocolTemplate,
         TransportError, WaveformStore, detect_sequence_gap,
     };
     use baudcraft_protocols::{
@@ -1252,5 +1867,470 @@ mod tests {
         ));
 
         engine.shutdown_and_flush();
+    }
+
+    #[test]
+    fn test_simulator_responder_text_and_hex_rules_reply_with_delay() {
+        let (parts, sim) = open_simulator_transport();
+        let mut reader = parts.reader;
+        let mut writer = parts.writer;
+
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let tpl_for_cb = tpl.clone();
+        let dynamic_rule = SimResponderRule {
+            id: "r-hex".to_string(),
+            name: "Hex Modbus Query".to_string(),
+            enabled: true,
+            pattern: SimMatchPattern::HexPrefix(vec![0x01, 0x03]),
+            delay: Duration::ZERO,
+            reply: SimReplyPayload::Dynamic(Arc::new(move |tx| {
+                let ch1 = f64::from(*tx.get(2).unwrap_or(&0)) + 12.5;
+                encode_template_frame(
+                    &tpl_for_cb,
+                    &TemplateEncodeInput {
+                        field_values: vec![
+                            ("节点地址".to_string(), 1.0),
+                            ("通道 1".to_string(), ch1),
+                            ("通道 2".to_string(), -4.25),
+                        ],
+                        seq: Some(7),
+                        device_ts_ms: Some(700),
+                        fault: FaultInjection::None,
+                        ..TemplateEncodeInput::default()
+                    },
+                )
+                .map(|enc| enc.wire_bytes)
+                .unwrap_or_default()
+            })),
+        };
+        assert!(format!("{dynamic_rule:?}").contains("Dynamic(<callback>)"));
+
+        sim.set_responder_rules(vec![
+            // Empty patterns must never match anything.
+            SimResponderRule {
+                id: "r-empty-contains".to_string(),
+                name: "Empty Contains".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextContains(String::new()),
+                delay: Duration::ZERO,
+                reply: SimReplyPayload::StaticBytes(b"BAD".to_vec()),
+            },
+            SimResponderRule {
+                id: "r-empty-exact".to_string(),
+                name: "Empty Exact".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact(String::new()),
+                delay: Duration::ZERO,
+                reply: SimReplyPayload::StaticBytes(b"BAD".to_vec()),
+            },
+            SimResponderRule {
+                id: "r-empty-hex".to_string(),
+                name: "Empty Hex".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::HexPrefix(Vec::new()),
+                delay: Duration::ZERO,
+                reply: SimReplyPayload::StaticBytes(b"BAD".to_vec()),
+            },
+            // Disabled rule must be ignored even if placed before an enabled match.
+            SimResponderRule {
+                id: "r-disabled".to_string(),
+                name: "Disabled PING".to_string(),
+                enabled: false,
+                pattern: SimMatchPattern::TextExact("PING".to_string()),
+                delay: Duration::ZERO,
+                reply: SimReplyPayload::StaticBytes(b"WRONG\r\n".to_vec()),
+            },
+            SimResponderRule {
+                id: "r-ping".to_string(),
+                name: "PING Pong".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("PING".to_string()),
+                delay: Duration::from_millis(20),
+                reply: SimReplyPayload::StaticBytes(b"PONG\r\n".to_vec()),
+            },
+            SimResponderRule {
+                id: "r-temp".to_string(),
+                name: "Temp Query".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextContains("TEMP".to_string()),
+                delay: Duration::ZERO,
+                reply: SimReplyPayload::StaticBytes(b"TEMP=24.5\r\n".to_vec()),
+            },
+            dynamic_rule,
+        ])
+        .unwrap();
+
+        let mut buf = [0u8; 256];
+
+        // 1. TextExact("PING") with 20ms delay matches "PING\r\n".
+        let ping_start = Instant::now();
+        writer.write_all(b"PING\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got_pong = Vec::new();
+        while Instant::now() < deadline {
+            match reader.read_chunk(&mut buf).unwrap() {
+                0 => continue,
+                n => {
+                    got_pong.extend_from_slice(&buf[..n]);
+                    break;
+                }
+            }
+        }
+        let ping_elapsed = ping_start.elapsed();
+        assert_eq!(got_pong, b"PONG\r\n");
+        assert!(
+            ping_elapsed >= Duration::from_millis(15),
+            "expected >= 15ms delay for 20ms rule, got {ping_elapsed:?}"
+        );
+        assert_eq!(sim.responder_hits(), 1);
+
+        // 2. TextContains("TEMP") with 0ms delay replies immediately.
+        writer.write_all(b"READ TEMP?\r\n").unwrap();
+        let n_temp = reader.read_chunk(&mut buf).unwrap();
+        assert_eq!(&buf[..n_temp], b"TEMP=24.5\r\n");
+        assert_eq!(sim.responder_hits(), 2);
+
+        // 3. HexPrefix([0x01, 0x03]) with Dynamic callback emits a valid TemplateCodec frame.
+        writer.write_all(&[0x01, 0x03, 0x05, 0x00]).unwrap();
+        let n_hex = reader.read_chunk(&mut buf).unwrap();
+        assert!(n_hex > 0);
+        assert_eq!(sim.responder_hits(), 3);
+
+        let mut codec = TemplateCodec::new(tpl).expect("generic binary template must be valid");
+        let mut events = Vec::new();
+        codec.decode(&buf[..n_hex], 1_000, &mut events);
+        let frame = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                DecodedEvent::StructuredFrame(rec) => Some(*rec),
+                _ => None,
+            })
+            .expect("dynamic hex responder must emit decodable template frame");
+        assert_eq!(frame.checksum_ok, Some(true));
+        assert_eq!(frame.seq, Some(7));
+        assert!((frame.plot_values[0] - 17.5).abs() < 1e-6);
+        assert!((frame.plot_values[1] - (-4.25)).abs() < 1e-6);
+
+        // Unmatched TX produces no RX reply.
+        writer.write_all(b"NO_MATCH").unwrap();
+        assert_eq!(reader.read_chunk(&mut buf), Ok(0));
+        assert_eq!(sim.responder_hits(), 3);
+
+        // 4. Min-heap preemption: a 5s delayed reply queued first must NOT block a subsequent
+        // 20ms delayed reply from firing on schedule.
+        sim.set_responder_rules(vec![
+            SimResponderRule {
+                id: "r-slow".to_string(),
+                name: "Slow 5s".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("SLOW".to_string()),
+                delay: Duration::from_secs(5),
+                reply: SimReplyPayload::StaticBytes(b"SLOW_OK".to_vec()),
+            },
+            SimResponderRule {
+                id: "r-fast".to_string(),
+                name: "Fast 20ms".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("FAST".to_string()),
+                delay: Duration::from_millis(20),
+                reply: SimReplyPayload::StaticBytes(b"FAST_OK".to_vec()),
+            },
+        ])
+        .unwrap();
+
+        writer.write_all(b"SLOW").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let fast_start = Instant::now();
+        writer.write_all(b"FAST").unwrap();
+        let fast_deadline = Instant::now() + Duration::from_millis(500);
+        let mut got_fast = Vec::new();
+        while Instant::now() < fast_deadline {
+            match reader.read_chunk(&mut buf).unwrap() {
+                0 => continue,
+                n => {
+                    got_fast.extend_from_slice(&buf[..n]);
+                    break;
+                }
+            }
+        }
+        assert_eq!(got_fast, b"FAST_OK");
+        assert!(
+            fast_start.elapsed() < Duration::from_millis(250),
+            "20ms reply must preempt earlier 5s reply, took {:?}",
+            fast_start.elapsed()
+        );
+        sim.clear_responder_rules();
+    }
+
+    #[test]
+    fn test_simulator_responder_never_loops_on_rx_and_enforces_pending_cap() {
+        let (parts, sim) = open_simulator_transport();
+        let mut reader = parts.reader;
+        let mut writer = parts.writer;
+
+        // Enable BOTH tx_loopback AND a self-matching ECHO responder rule.
+        sim.set_tx_loopback(true);
+        sim.set_responder_rules(vec![SimResponderRule {
+            id: "r-echo".to_string(),
+            name: "Echo".to_string(),
+            enabled: true,
+            pattern: SimMatchPattern::TextContains("ECHO".to_string()),
+            delay: Duration::ZERO,
+            reply: SimReplyPayload::StaticBytes(b"ECHO".to_vec()),
+        }])
+        .unwrap();
+
+        writer.write_all(b"ECHO").unwrap();
+
+        let mut buf = [0u8; 64];
+        // Chunk 1: TX loopback copy.
+        let n1 = reader.read_chunk(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"ECHO");
+        // Chunk 2: Single responder reply.
+        let n2 = reader.read_chunk(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"ECHO");
+        // Chunk 3: Idle (NO infinite loopback storm!).
+        assert_eq!(reader.read_chunk(&mut buf), Ok(0));
+        assert_eq!(sim.responder_hits(), 1);
+
+        // Direct RX injection must NEVER trigger responder rules either.
+        sim.inject_bytes(b"ECHO").unwrap();
+        let n3 = reader.read_chunk(&mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"ECHO");
+        assert_eq!(reader.read_chunk(&mut buf), Ok(0));
+        assert_eq!(sim.responder_hits(), 1);
+
+        // Bursting a 5-second delayed rule past MAX_PENDING_SIM_REPLIES drops excess cleanly.
+        sim.set_tx_loopback(false);
+        sim.set_responder_rules(vec![SimResponderRule {
+            id: "r-burst".to_string(),
+            name: "Slow Burst".to_string(),
+            enabled: true,
+            pattern: SimMatchPattern::TextContains("BURST".to_string()),
+            delay: Duration::from_secs(5),
+            reply: SimReplyPayload::StaticBytes(b"OK".to_vec()),
+        }])
+        .unwrap();
+
+        for _ in 0..(MAX_PENDING_SIM_REPLIES + 20) {
+            writer.write_all(b"BURST").unwrap();
+        }
+        assert!(
+            sim.responder_dropped() >= 20,
+            "expected >= 20 dropped pending replies, got {}",
+            sim.responder_dropped()
+        );
+        assert_eq!(
+            sim.shared.pending_responder_count(),
+            MAX_PENDING_SIM_REPLIES
+        );
+
+        let clear_start = Instant::now();
+        sim.clear_responder_rules();
+        let clear_elapsed = clear_start.elapsed();
+        assert!(
+            clear_elapsed < Duration::from_millis(50),
+            "clear_responder_rules on 5s pending queue must finish in < 50ms, took {clear_elapsed:?}"
+        );
+        assert_eq!(sim.shared.pending_responder_count(), 0);
+        assert_eq!(reader.read_chunk(&mut buf), Ok(0));
+    }
+
+    #[test]
+    fn test_simulator_responder_cancels_pending_replies_fast_on_shutdown() {
+        // Sub-case A: SimHandle::shutdown() cancels 5s delayed reply in < 50ms.
+        {
+            let (parts, sim) = open_simulator_transport();
+            let mut writer = parts.writer;
+            sim.set_responder_rules(vec![SimResponderRule {
+                id: "r-wait".to_string(),
+                name: "Wait 5s".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("WAIT".to_string()),
+                delay: Duration::from_secs(5),
+                reply: SimReplyPayload::StaticBytes(b"LATE".to_vec()),
+            }])
+            .unwrap();
+
+            writer.write_all(b"WAIT").unwrap();
+            assert_eq!(sim.shared.pending_responder_count(), 1);
+
+            let start = Instant::now();
+            sim.shutdown();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "shutdown with 5s pending reply must exit in < 50ms, took {elapsed:?}"
+            );
+            assert_eq!(sim.shared.pending_responder_count(), 0);
+            assert!(!sim.shared.responder_active.load(Ordering::Acquire));
+            assert_eq!(sim.responder_hits(), 0);
+        }
+
+        // Sub-case B: reader.canceller().cancel() wakes and clears 5s delayed reply in < 50ms.
+        {
+            let (parts, sim) = open_simulator_transport();
+            let reader = parts.reader;
+            let mut writer = parts.writer;
+            let canceller = reader.canceller();
+
+            sim.set_responder_rules(vec![SimResponderRule {
+                id: "r-wait-cancel".to_string(),
+                name: "Wait 5s Cancel".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("WAIT".to_string()),
+                delay: Duration::from_secs(5),
+                reply: SimReplyPayload::StaticBytes(b"LATE".to_vec()),
+            }])
+            .unwrap();
+
+            writer.write_all(b"WAIT").unwrap();
+            assert_eq!(sim.shared.pending_responder_count(), 1);
+
+            let start = Instant::now();
+            canceller.cancel();
+            assert_eq!(sim.shared.pending_responder_count(), 0);
+
+            while sim.shared.responder_active.load(Ordering::Acquire)
+                && start.elapsed() < Duration::from_millis(50)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let elapsed = start.elapsed();
+            assert!(
+                !sim.shared.responder_active.load(Ordering::Acquire),
+                "responder thread must exit promptly on canceller.cancel()"
+            );
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "canceller.cancel() must stop responder thread in < 50ms, took {elapsed:?}"
+            );
+            assert_eq!(sim.responder_hits(), 0);
+        }
+
+        // Sub-case C: Dropping last SimHandle joins responder thread and releases Dynamic callback.
+        {
+            struct DropSentinel(Arc<AtomicBool>);
+            impl Drop for DropSentinel {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            let (parts, sim) = open_simulator_transport();
+            let mut writer = parts.writer;
+            let cb_dropped = Arc::new(AtomicBool::new(false));
+            let sentinel = DropSentinel(Arc::clone(&cb_dropped));
+
+            sim.set_responder_rules(vec![SimResponderRule {
+                id: "r-drop".to_string(),
+                name: "Drop Check".to_string(),
+                enabled: true,
+                pattern: SimMatchPattern::TextExact("HOLD".to_string()),
+                delay: Duration::from_secs(5),
+                reply: SimReplyPayload::Dynamic(Arc::new(move |_| {
+                    let _keep = &sentinel;
+                    b"LATE".to_vec()
+                })),
+            }])
+            .unwrap();
+
+            writer.write_all(b"HOLD").unwrap();
+
+            let drop_start = Instant::now();
+            drop(sim);
+            let drop_elapsed = drop_start.elapsed();
+            assert!(
+                drop_elapsed < Duration::from_millis(50),
+                "SimHandle drop must join 5s responder thread in < 50ms, took {drop_elapsed:?}"
+            );
+            assert!(
+                cb_dropped.load(Ordering::Acquire),
+                "Dynamic responder callback must be released when last SimHandle drops"
+            );
+        }
+    }
+
+    #[test]
+    fn test_simulator_trigger_disconnect_emits_disconnected_error() {
+        let (parts, sim) = open_simulator_transport();
+        let mut reader = parts.reader;
+        let mut writer = parts.writer;
+
+        // Start both a 5s periodic stream and a 5s delayed responder rule.
+        sim.start_stream(Duration::from_secs(5), Box::new(|_| Vec::new()))
+            .unwrap();
+        sim.set_responder_rules(vec![SimResponderRule {
+            id: "r-disc".to_string(),
+            name: "Delayed".to_string(),
+            enabled: true,
+            pattern: SimMatchPattern::TextExact("PING".to_string()),
+            delay: Duration::from_secs(5),
+            reply: SimReplyPayload::StaticBytes(b"PONG".to_vec()),
+        }])
+        .unwrap();
+        writer.write_all(b"PING").unwrap();
+        assert!(sim.is_streaming());
+        assert_eq!(sim.shared.pending_responder_count(), 1);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut local_buf = [0u8; 32];
+            entered_tx.send(()).unwrap();
+            loop {
+                match reader.read_chunk(&mut local_buf) {
+                    Ok(0) => continue,
+                    other => return other,
+                }
+            }
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let reason = "模拟 RS-485 线缆拔出";
+        let start = Instant::now();
+        sim.trigger_disconnect(reason);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "trigger_disconnect must stop workers in < 50ms, took {elapsed:?}"
+        );
+        assert!(sim.is_closed());
+        assert!(!sim.is_streaming());
+        assert!(!sim.shared.responder_active.load(Ordering::Acquire));
+        assert_eq!(sim.shared.pending_responder_count(), 0);
+
+        let reader_res = reader_thread.join().expect("reader thread must not panic");
+        match reader_res {
+            Err(TransportError::Disconnected(msg)) => {
+                assert!(
+                    msg.contains(reason),
+                    "reader Disconnected error must contain '{reason}', got '{msg}'"
+                );
+            }
+            other => panic!("expected Disconnected from reader, got {other:?}"),
+        }
+
+        match writer.write_all(b"AFTER_DISCONNECT") {
+            Err(TransportError::Disconnected(msg)) => {
+                assert!(
+                    msg.contains(reason),
+                    "writer Disconnected error must contain '{reason}', got '{msg}'"
+                );
+            }
+            other => panic!("expected Disconnected from writer, got {other:?}"),
+        }
+
+        match sim.set_responder_rules(Vec::new()) {
+            Err(TransportError::Disconnected(msg)) => {
+                assert!(
+                    msg.contains(reason),
+                    "set_responder_rules Disconnected error must contain '{reason}', got '{msg}'"
+                );
+            }
+            other => panic!("expected Disconnected from set_responder_rules, got {other:?}"),
+        }
     }
 }

@@ -26,8 +26,9 @@ pub use session::{
     SessionCapacities, SessionEngine, SessionStatsSnapshot, TxTimerHandle,
 };
 pub use simulator::{
-    MAX_SIM_RX_QUEUE_BYTES, MAX_SIM_STREAM_INTERVAL, MAX_SIM_TX_CAPTURE_BYTES,
-    MIN_SIM_STREAM_INTERVAL, SimHandle, open_simulator_transport,
+    MAX_PENDING_SIM_REPLIES, MAX_SIM_REPLY_DELAY, MAX_SIM_RX_QUEUE_BYTES, MAX_SIM_STREAM_INTERVAL,
+    MAX_SIM_TX_CAPTURE_BYTES, MIN_SIM_STREAM_INTERVAL, SimDynamicReplyFn, SimHandle,
+    SimMatchPattern, SimReplyPayload, SimResponderRule, open_simulator_transport,
 };
 pub use win_serial::{classify_win32_serial_error, normalize_com_path};
 
