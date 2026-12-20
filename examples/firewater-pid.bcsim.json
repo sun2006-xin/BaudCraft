@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "name": "FireWater PID 闭环调参仿真",
+  "description": "3 通道 PID 闭环调试场景：目标值(Step)、实测值(Sine)、控制输出(Triangle)，固定种子 2026、50ms 周期，并内置 PING → PONG 双向应答规则。",
+  "protocol_kind": "FireWater",
+  "template": null,
+  "prng_seed": 2026,
+  "interval_ms": 50,
+  "max_stream_frames": 0,
+  "tx_loopback": false,
+  "manual_mode": "text",
+  "manual_input": "50.0,48.5,12.4",
+  "manual_line_ending": "Lf",
+  "field_configs": [],
+  "stream_channel_count": 3,
+  "generic_channels": [
+    {
+      "field_name": "target",
+      "mode": "step",
+      "base": 40.0,
+      "amplitude": 20.0,
+      "period_frames": 80,
+      "phase_deg": 0.0
+    },
+    {
+      "field_name": "actual",
+      "mode": "sine",
+      "base": 50.0,
+      "amplitude": 8.0,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    },
+    {
+      "field_name": "output",
+      "mode": "triangle",
+      "base": 15.0,
+      "amplitude": 10.0,
+      "period_frames": 40,
+      "phase_deg": 90.0
+    }
+  ],
+  "firewater_prefix": "pid",
+  "raw_overrides_input": "",
+  "fault_selection": "none",
+  "skip_seq_delta": 2,
+  "truncate_tail_bytes": 3,
+  "coalesce_count": 3,
+  "spike_field_name": "",
+  "spike_value": 99.0,
+  "split_frame_enabled": false,
+  "split_at_byte": 4,
+  "responder_rules": [
+    {
+      "id": "pid-ping",
+      "name": "心跳应答 PING→PONG",
+      "enabled": true,
+      "match_mode": "text_exact",
+      "pattern": "PING",
+      "delay_ms": 10,
+      "reply_kind": "static_text",
+      "reply_payload": "PONG\r\n"
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "name": "通用二进制传感器故障与应答仿真",
+  "description": "基于通用二进制遥测模板：通道 1 正弦波 + 通道 2 固定种子(1337)噪声，预置合法 CRC 突跳(通道 2 = 99.0)与 01 03 虚拟从机动态应答规则。",
+  "protocol_kind": "CustomTemplate",
+  "template": {
+    "version": 1,
+    "name": "通用二进制帧 (示例)",
+    "description": "通用工业二进制遥测帧示例：[AA 55][ADDR:1][SEQ:1][LEN:1][TS_MS:4 BE][CH1:2 BE ×0.01][CH2:2 BE ×0.01][CRC16-Modbus:2 LE]",
+    "header": [
+      170,
+      85
+    ],
+    "length_mode": {
+      "LengthField": {
+        "offset": 4,
+        "width": "U8",
+        "endian": "Big",
+        "extra_bytes": 7,
+        "max_payload": 240
+      }
+    },
+    "checksum": "Crc16ModbusLe",
+    "seq_modulus": 256,
+    "fields": [
+      {
+        "name": "节点地址",
+        "offset": 2,
+        "data_type": "U8",
+        "endian": "Big",
+        "scale": 1.0,
+        "bias": 0.0,
+        "unit": "",
+        "role": "NodeId",
+        "when_byte_eq": null,
+        "value_labels": []
+      },
+      {
+        "name": "帧序号",
+        "offset": 3,
+        "data_type": "U8",
+        "endian": "Big",
+        "scale": 1.0,
+        "bias": 0.0,
+        "unit": "",
+        "role": "Sequence",
+        "when_byte_eq": null,
+        "value_labels": []
+      },
+      {
+        "name": "设备时间",
+        "offset": 5,
+        "data_type": "U32",
+        "endian": "Big",
+        "scale": 1.0,
+        "bias": 0.0,
+        "unit": "ms",
+        "role": "DeviceTimestampMs",
+        "when_byte_eq": null,
+        "value_labels": []
+      },
+      {
+        "name": "通道 1",
+        "offset": 9,
+        "data_type": "I16",
+        "endian": "Big",
+        "scale": 0.01,
+        "bias": 0.0,
+        "unit": "",
+        "role": "PlotChannel",
+        "when_byte_eq": null,
+        "value_labels": []
+      },
+      {
+        "name": "通道 2",
+        "offset": 11,
+        "data_type": "I16",
+        "endian": "Big",
+        "scale": 0.01,
+        "bias": 0.0,
+        "unit": "",
+        "role": "PlotChannel",
+        "when_byte_eq": null,
+        "value_labels": []
+      }
+    ]
+  },
+  "prng_seed": 1337,
+  "interval_ms": 100,
+  "max_stream_frames": 0,
+  "tx_loopback": false,
+  "manual_mode": "hex",
+  "manual_input": "",
+  "manual_line_ending": "None",
+  "field_configs": [
+    {
+      "field_name": "节点地址",
+      "mode": "fixed",
+      "base": 1.0,
+      "amplitude": 0.0,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    },
+    {
+      "field_name": "通道 1",
+      "mode": "sine",
+      "base": 25.0,
+      "amplitude": 5.0,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    },
+    {
+      "field_name": "通道 2",
+      "mode": "noise",
+      "base": 60.0,
+      "amplitude": 2.5,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    }
+  ],
+  "stream_channel_count": 2,
+  "generic_channels": [
+    {
+      "field_name": "CH1",
+      "mode": "sine",
+      "base": 25.0,
+      "amplitude": 5.0,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    },
+    {
+      "field_name": "CH2",
+      "mode": "noise",
+      "base": 60.0,
+      "amplitude": 2.5,
+      "period_frames": 40,
+      "phase_deg": 0.0
+    }
+  ],
+  "firewater_prefix": "",
+  "raw_overrides_input": "",
+  "fault_selection": "data_spike",
+  "skip_seq_delta": 2,
+  "truncate_tail_bytes": 3,
+  "coalesce_count": 3,
+  "spike_field_name": "通道 2",
+  "spike_value": 99.0,
+  "split_frame_enabled": false,
+  "split_at_byte": 4,
+  "responder_rules": [
+    {
+      "id": "slave-poll-0103",
+      "name": "虚拟从机轮询 (01 03)",
+      "enabled": true,
+      "match_mode": "hex_prefix",
+      "pattern": "01 03",
+      "delay_ms": 15,
+      "reply_kind": "current_template_frame",
+      "reply_payload": ""
+    }
+  ]
+}
