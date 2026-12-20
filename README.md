@@ -12,8 +12,8 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)
-![Release](https://img.shields.io/badge/Release-v0.3.0-00B4D8)
-![Tests](https://img.shields.io/badge/Tests-251%20Passed-38B000)
+![Release](https://img.shields.io/badge/Release-v0.4.0-00B4D8)
+![Tests](https://img.shields.io/badge/Tests-292%20Passed-38B000)
 ![Clippy](https://img.shields.io/badge/Clippy-0%20Warnings-38B000)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
@@ -29,19 +29,21 @@
 
 > **「设备出问题时，究竟是传感器/固件真的报了异常、链路发生了丢帧/误码，还是上位机解析字段配错了？」**
 
-围绕 **「看见曲线异常 → 点击直达原始帧与校验结果 → 离线录制回放复查」** 的故障溯源闭环，BaudCraft 将原生异步串口收发、可信多通道波形显示器、二进制协议帧检视器与高精度离线回放引擎整合在同一工作台中。
+围绕 **「看见曲线异常 → 点击直达原始帧与校验结果 → 离线录制回放复查」** 的故障溯源闭环，BaudCraft 将原生异步串口收发、可信多通道波形显示器、二进制协议帧检视器、高精度离线回放引擎与**交互式协议仿真器（模拟串口）**整合在同一工作台中。
+
+顶部三种工作模式一键切换：**`串口实时`**（连接真实硬件） · **`仿真模拟`**（无硬件，按你自己的帧格式生成数据并注入故障） · **`离线回放`**（复查 `.bcrec` / `.log` / `.bin` 录制）。
 
 ---
 
-## 实机界面预览（v0.3.0 · 真实 AutoLink v2.2.0 粮仓探杆案例）
+## 实机界面预览（v0.4.0 · 仿真模拟 + 故障注入）
 
-> 下图展示内置的 [AutoLink v2.2.0](https://github.com/sun2006-xin/autoLink) + [Grainsilo-SmartProbe（粮仓探杆）](https://github.com/sun2006-xin/Grainsilo-SmartProbe) 真实线格式故障溯源演示：曲线自动在序号跳变处断开并标出 `⚠ -1 (#12→#14)` 与 `⚠ -1 (#23→#25)`；点击 `99.00%RH` 湿度突跳点，下方「协议帧检视」自动滚至 `#23` 亮出 `CRC16-Modbus(LE) 校验通过 (0x9FF6)`、完整原始字节与字段解码，同时一眼识别出紧随其后的 `#24` RS-485 链路误码坏帧（`✖ 校验错`）。
+> 下图为「仿真模拟」模式：左下「模拟串口」面板按当前协议模板生成正弦/方波等信号帧并连续发送，发送前实时预览线缆字节与 CRC；流中注入「跳序号」「破坏校验」后，右上波形显示器在缺帧处主动断线并标注缺失帧数，右下协议帧检视器同时隔离出校验失败的坏帧并在曲线上精准打点（`🎯 帧 #100`）——整条链路与真实串口完全一致（同一会话引擎、同一解码器、同一录制器）。
 
 ### 极简浅色模式（默认）
-![BaudCraft v0.3.0 Light Minimalist UI](docs/assets/baudcraft-v03-light.png)
+![BaudCraft v0.4.0 Light Minimalist UI](docs/assets/baudcraft-v04-light.png)
 
 ### 深邃工作室模式（一键同帧热切换）
-![BaudCraft v0.3.0 Dark Studio UI](docs/assets/baudcraft-v03-dark.png)
+![BaudCraft v0.4.0 Dark Studio UI](docs/assets/baudcraft-v04-dark.png)
 
 ---
 
@@ -56,14 +58,19 @@
 ### 2. 曲线 ↔ 原始帧双向联动 & 离线录制回放
 - **点击曲线直达原始帧**：左键单击波形上任意异常点，按 2D 屏幕距离精准吸附对应通道采样点，自动定位并展开该点的**原始字节 Hex、逐字段物理量与 CRC 计算对比**；在帧列表中点击任意帧同样在曲线上标出 `🎯 帧 #N` 靶标。
 - **高精度录制与离线复盘**：支持将串口调试一键录制成带纳秒时间戳与方向的 **`.bcrec`** 结构化文件（同时兼容 `.bin` 原始字节流与 `.log` 文本日志），脱离硬件也能离线加载、**暂停 / 播放 / `0.25× ~ 10×` 倍速 / 拖拽时间轴（Seek） / 干净循环重播**。
-- **开箱即用演示案例**：无需接入任何实体硬件，点击波形区或离线回放栏中的 **「▶ 粮仓探杆演示」**，即可直接体验完整 38 帧真实 AutoLink v2.2.0 协议帧的丢帧标记、湿度突跳溯源与 CRC 坏帧隔离。
 
-### 3. 自定义二进制协议模板与流式解码
+### 3. 交互式协议仿真器（模拟串口）& 故障注入
+- **用你自己的帧格式造数据**：不内置任何特定项目的演示数据。导入/编辑你的协议模板后，「模拟串口」面板会按模板字段自动生成表单：帧序号自动递增、设备时间戳自动走时、波形通道可选 `固定值 / 正弦波 / 方波 / 阶跃突跳` 信号，枚举字段直接下拉选择，并可按字节偏移强制覆盖。
+- **发送前即可核对**：对称编码器实时生成**线缆字节 Hex 与校验码预览**（与解码器同一套 CRC 查表实现），越界钳位、受保护帧头/长度字段等问题以警告形式直接提示——在烧录固件之前就能确认模板和帧格式配置是否正确。
+- **故障注入**：单帧或连续流中一键注入 `跳序号（模拟丢帧）` / `破坏校验` / `前置噪声（测试帧头重同步）` / `截断残帧` / `拆包半包发送`；连续仿真运行中修改幅值、波形或故障项**下一帧立即生效**。
+- **真实链路、零捷径**：模拟数据经虚拟串口进入与真实串口**完全相同**的会话引擎 → 解码器 → 终端 / 波形显示器 / 帧检视器 / `.bcrec` 录制器；支持 `TX→RX 环回` 自测发送区，也支持直接粘贴数据手册或日志里的原始 Hex 注入验证。
+
+### 4. 自定义二进制协议模板与流式解码
 - **内置主流文本/二进制波形协议**：支持 `Raw 透传`（零拷贝零开销）、`FireWater CSV`（文本逗号分隔）与 `JustFloat`（小端 IEEE-754 `f32` + `00 00 80 7F` 帧尾），运行期随时热切换无需断开串口，底层代际过滤杜绝旧帧回灌。
 - **通用自定义二进制协议模板**：内置界面模板编辑器与 JSON 导入/导出，可灵活配置帧头、固定/动态长度字段、大小端、8 种数据类型（`u8/i8/u16/i16/u32/i32/f32/f64`）、缩放/偏移/单位、条件匹配、语义角色（节点地址 / 消息类型 / 帧序号 / 设备时间戳 / 绑定波形通道）与校验算法（`Sum8` / `Xor8` / `CRC16-Modbus LE & BE` / `CRC16-CCITT`）。
-- **内置真实模板**：开箱预置 **`AutoLink v2.2.0 粮仓探杆 (SHT31)`** 完整线格式模板，含 17 项协议功能码标签、SHT31 温湿度缩放与状态位解码；校验失败帧自动留痕进帧检视器且绝不污染波形曲线。
+- **真实案例模板（外部示例文件）**：仓库 [`examples/autolink-v2.2-grainsilo.template.json`](examples/autolink-v2.2-grainsilo.template.json) 提供一份来自真实项目（AutoLink v2.2.0 总线 + 粮仓探杆 SHT31）的完整线格式模板，可在「协议帧检视 → 导入模板」中按需加载，作为编写自己模板的参考；软件本体只内置一个中性的通用二进制示例模板。校验失败帧自动留痕进帧检视器且绝不污染波形曲线。
 
-### 4. Windows 原生 `FILE_FLAG_OVERLAPPED` 零锁串口与虚拟终端
+### 5. Windows 原生 `FILE_FLAG_OVERLAPPED` 零锁串口与虚拟终端
 - **真正全双工并发读写**：Windows 底层基于 `windows-sys` 封装 `FILE_FLAG_OVERLAPPED` + `WaitForMultipleObjects` + `CancelIoEx`，彻底规避同步句柄读写互斥死锁；覆盖 `COM10`~`COM256`（`\\.\COMx`）、拔线错误识别、假死句柄探测及 `VID:PID + 序列号` 安全重连。
 - **硬件防误复位**：打开串口时一次性将初始 `DTR / RTS` 写入 `DCB`，开启 `RTS/CTS` 硬件流控时自动锁定互斥手动 RTS。
 - **50,000 行虚拟列表终端与 IME 安全**：接收区采用固定行高虚拟滚动、跨块 UTF-8/CRLF 无损拼接、增量关键字过滤、跨行拖选复制与 `FontAtlas` 乱码光栅化熔断；Hex 发送框采用只读词法校验绝不破坏中文输入法 Preedit；支持代际防残余定时发送（`1 ms ~ 24h`）。
@@ -71,15 +78,16 @@
 
 ---
 
-## 工程验证指标（v0.3.0 实测）
+## 工程验证指标（v0.4.0 实测）
 
 | 验证项 | 实测结果 |
 | :--- | :--- |
-| **自动化测试套件（`cargo test --workspace`）** | **251 passed, 0 failed** |
+| **自动化测试套件（`cargo test --workspace`）** | **292 passed, 0 failed** |
 | **静态质量门禁（`cargo clippy --workspace --all-targets -- -D warnings`）** | **0 warnings, 0 errors** |
 | **`.bcrec` 离线回放节奏精度（Release）** | `1.0×` 相对误差 **`0.26%`**、`2.0×` 相对误差 **`0.01%`**（均远优于 `< 2%`），波形采集时间轴与倍速完全解耦 |
 | **100k 点含 50 处丢帧断线 Min-Max 渲染（Release）** | 1200px 视口连续 120 帧**零堆重分配**，**P50 = `0.82 ms` / P99 = `1.06 ms`** |
-| **8 通道 × 10k 帧 `JustFloat` / 10k 帧 `AutoLink` 压测** | 非对齐跨包切分下 **`decode_errors == 0`、`waveform_dropped == 0`、`rx_dropped == 0`** |
+| **8 通道 × 10k 帧 `JustFloat` / 10k 帧自定义模板压测** | 非对齐跨包切分下 **`decode_errors == 0`、`waveform_dropped == 0`、`rx_dropped == 0`** |
+| **编码器 ↔ 解码器对称性** | 定长/长度字段、大小端、全部校验算法、条件字段与序号回绕均通过编码→解码往返测试 |
 | **20.8 MB 持续高吞吐压测（`m1_stress`）** | **`rx_dropped == 0`、`log_dropped == 0`**，磁盘 `.bin` 逐字节 100% 一致 |
 | **Windows x64 独立分发包** | 原生纯 GUI 子系统（无黑框命令行），内嵌多分辨率透明图标，零外部 DLL 运行时依赖 |
 
@@ -88,9 +96,9 @@
 ## 快速开始
 
 ### 方式一：直接下载预编译版本
-前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.3.0-windows-x86_64.exe`，双击即可运行，无需安装任何运行库。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.4.0-windows-x86_64.exe`，双击即可运行，无需安装任何运行库。
 
-> 手边暂无串口硬件？打开软件后直接点击右侧的 **「▶ 体验『AutoLink 粮仓探杆』故障溯源演示」** 即可体验完整波形断线、异常点溯源与坏帧校验流程。
+> 手边暂无串口硬件？点击顶部 **「仿真模拟」**（或波形显示器空白处的 **「打开模拟串口」**），选择「自定义协议模板」后点 **「启动连续仿真」**，即可体验波形断线标记、异常点溯源与坏帧校验流程。
 
 ### 方式二：从源码编译运行
 
@@ -119,9 +127,10 @@ cargo build --release -p baudcraft-app
 BaudCraft/
 ├── crates/
 │   ├── core/        # 领域模型、Trait 契约、虚拟终端、100k 波形与丢帧引擎、协议模板与帧历史仓库（零 GUI 依赖）
-│   ├── protocols/   # FireWater / JustFloat / 通用二进制模板流式解码器与 const 查表 CRC 校验引擎（零外部依赖）
-│   ├── transports/  # Win32 OVERLAPPED 异步串口、硬件指纹枚举、多线程会话引擎、.bcrec 录制与高精度 ReplayTransport
-│   └── app/         # eframe 0.38 + egui_dock 0.23 + egui_plot 0.39 双主题工作台、波形显示器与协议帧检视器
+│   ├── protocols/   # FireWater / JustFloat / 通用二进制模板流式解码器、对称帧编码器与故障注入、const 查表 CRC 校验引擎（零外部依赖）
+│   ├── transports/  # Win32 OVERLAPPED 异步串口、硬件指纹枚举、多线程会话引擎、.bcrec 录制、高精度 ReplayTransport 与虚拟模拟串口
+│   └── app/         # eframe 0.38 + egui_dock 0.23 + egui_plot 0.39 双主题工作台、波形显示器、协议帧检视器与模拟串口面板
+├── examples/        # 外部协议模板示例（按需导入，不编译进程序）
 └── docs/            # 架构文档与界面预览资源
 ```
 
