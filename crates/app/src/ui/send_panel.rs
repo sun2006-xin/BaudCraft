@@ -586,15 +586,13 @@ fn render_send_panel_inner(
                 format!("快捷指令 ({macro_count})"),
             )
             .on_hover_text("管理分组快捷指令库，支持一键发送与 JSON 导入导出");
+        if compose_resp.changed() || macros_resp.changed() {
+            state.macro_error = None;
+        }
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.row0_controls.push(("view_compose", compose_resp.rect));
             p.row0_controls.push(("view_macros", macros_resp.rect));
-        }
-        #[cfg(not(test))]
-        {
-            drop(compose_resp);
-            drop(macros_resp);
         }
 
         if state.active_view == SendPanelView::Compose {
@@ -839,7 +837,15 @@ fn render_send_panel_inner(
     // rows so Row 3 (`发送 / +校验 / 定时周期 / 启动定时`) stays 100% visible with zero bottom clipping.
     let frame_v_chrome = 8.0; // inner_margin top (3) + bottom (3) + stroke (2)
     let mut footer_reserve = frame_v_chrome + 34.0; // item_spacing(4) + Row 3 (26px) + breathing room
-    let row3_wraps = panel_width < 340.0 || (state.mode == SendMode::Hex && panel_width < 410.0);
+    let row3_wraps = panel_width < 340.0
+        || (state.mode == SendMode::Hex && panel_width < 410.0)
+        || (is_periodic_running
+            && panel_width
+                < if state.mode == SendMode::Hex {
+                    480.0
+                } else {
+                    420.0
+                });
     if row3_wraps {
         footer_reserve += 30.0;
     }
@@ -1182,13 +1188,14 @@ fn render_macros_view(
                 .desired_width(new_group_w)
                 .hint_text("新分组名"),
         );
+        if new_group_resp.changed() {
+            state.macro_error = None;
+        }
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.macro_toolbar_controls
                 .push(("new_group_input", new_group_resp.rect));
         }
-        #[cfg(not(test))]
-        drop(new_group_resp);
 
         let add_group_btn = egui::Button::new(
             RichText::new("+ 新建分组")
@@ -1456,15 +1463,20 @@ fn render_macros_view(
                                 }
                             }
 
-                            let name_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&cmd.name)
-                                        .small()
-                                        .strong()
-                                        .color(palette.text_primary),
+                            let hover_detail = format_macro_hover_detail(cmd);
+                            let name_display =
+                                truncate_preview(&cmd.name, if compact { 16 } else { 24 });
+                            let name_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(name_display)
+                                            .small()
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
+                                .on_hover_text(hover_detail.clone());
 
                             let mode_tag = match cmd.mode {
                                 MacroSendMode::Ascii => "ASCII",
@@ -1485,7 +1497,6 @@ fn render_macros_view(
                             );
 
                             let preview = truncate_preview(&cmd.payload, if compact { 18 } else { 28 });
-                            let hover_detail = format_macro_hover_detail(cmd);
                             let preview_resp = ui
                                 .add(
                                     egui::Label::new(
@@ -1561,7 +1572,8 @@ fn render_macros_view(
 }
 
 fn format_macro_hover_detail(cmd: &MacroCommand) -> String {
-    let mut lines = Vec::with_capacity(4);
+    let mut lines = Vec::with_capacity(5);
+    lines.push(format!("名称: {}", cmd.name));
     lines.push(format!("内容: {}", cmd.payload));
     lines.push(format!(
         "格式: {} · 尾缀: {}",
@@ -2021,112 +2033,327 @@ mod tests {
 
     #[test]
     fn test_send_panel_with_macros_headless_layout_zero_overlap_light_and_dark() {
-        let sizes = [
-            ("compact_380x360", 380.0_f32, 360.0_f32),
-            ("standard_560x420", 560.0_f32, 420.0_f32),
-        ];
-        let views = [
-            ("compose_hex", SendPanelView::Compose, SendMode::Hex),
-            ("macros_view", SendPanelView::Macros, SendMode::Ascii),
+        let long_name_40 = "超长指令".repeat(10);
+        assert_eq!(long_name_40.chars().count(), 40);
+
+        let scenarios = [
+            // (label, width, height, view, mode, periodic, long_macro_name)
+            (
+                "compact_380x360_compose_hex",
+                380.0_f32,
+                360.0_f32,
+                SendPanelView::Compose,
+                SendMode::Hex,
+                false,
+                false,
+            ),
+            (
+                "compact_380x360_macros_long_name",
+                380.0_f32,
+                360.0_f32,
+                SendPanelView::Macros,
+                SendMode::Ascii,
+                false,
+                true,
+            ),
+            (
+                "periodic_hex_440x215",
+                440.0_f32,
+                215.0_f32,
+                SendPanelView::Compose,
+                SendMode::Hex,
+                true,
+                false,
+            ),
+            (
+                "standard_560x420_compose_hex",
+                560.0_f32,
+                420.0_f32,
+                SendPanelView::Compose,
+                SendMode::Hex,
+                false,
+                false,
+            ),
+            (
+                "standard_560x420_macros_long_name",
+                560.0_f32,
+                420.0_f32,
+                SendPanelView::Macros,
+                SendMode::Ascii,
+                false,
+                true,
+            ),
         ];
 
         for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
-            for (size_label, width, height) in sizes {
-                for (view_label, active_view, send_mode) in views {
-                    let ctx = egui::Context::default();
-                    theme::install_fonts_and_theme(&ctx, theme_mode);
-                    let palette = ThemePalette::for_mode(theme_mode);
-                    let mut state = SendPanelState {
-                        input: "01 03 00 00 00 02".to_string(),
-                        mode: send_mode,
-                        active_view,
-                        ..SendPanelState::default()
-                    };
-                    let mut probe = SendPanelLayoutProbe::default();
-                    let screen_rect =
-                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
-                    let mut out = ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(screen_rect),
-                            ..Default::default()
-                        },
-                        |ui| {
-                            egui::CentralPanel::default()
-                                .frame(
-                                    egui::Frame::central_panel(ui.style())
-                                        .fill(palette.bg_panel)
-                                        .inner_margin(egui::Margin::same(10)),
-                                )
-                                .show(ui, |ui| {
-                                    render_send_panel_inner(
-                                        ui,
-                                        &mut state,
-                                        &TransportState::Connected,
-                                        false,
-                                        false,
-                                        &palette,
-                                        Some(&mut probe),
-                                    )
-                                });
-                        },
+            for (label, width, height, active_view, send_mode, is_periodic, use_long_name) in
+                scenarios
+            {
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, theme_mode);
+                let palette = ThemePalette::for_mode(theme_mode);
+                let mut state = SendPanelState {
+                    input: "01 03 00 00 00 02".to_string(),
+                    mode: send_mode,
+                    active_view,
+                    ..SendPanelState::default()
+                };
+                if use_long_name {
+                    state.macro_library.groups[0].commands[0].name = long_name_40.clone();
+                    let detail =
+                        format_macro_hover_detail(&state.macro_library.groups[0].commands[0]);
+                    assert!(
+                        detail.contains(&format!("名称: {long_name_40}")),
+                        "hover detail must include full command name: {detail}"
                     );
-                    out.textures_delta.clear();
+                }
+                let mut probe = SendPanelLayoutProbe::default();
+                let screen_rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::central_panel(ui.style())
+                                    .fill(palette.bg_panel)
+                                    .inner_margin(egui::Margin::same(10)),
+                            )
+                            .show(ui, |ui| {
+                                render_send_panel_inner(
+                                    ui,
+                                    &mut state,
+                                    &TransportState::Connected,
+                                    is_periodic,
+                                    false,
+                                    &palette,
+                                    Some(&mut probe),
+                                )
+                            });
+                    },
+                );
+                out.textures_delta.clear();
 
-                    let groups: [(&str, &[(&str, egui::Rect)]); 6] = [
-                        ("row0", &probe.row0_controls),
-                        ("row1", &probe.row1_controls),
-                        ("row3", &probe.row3_controls),
-                        ("macro_toolbar", &probe.macro_toolbar_controls),
-                        ("macro_form", &probe.macro_form_controls),
-                        ("macro_card", &probe.macro_first_card_controls),
-                    ];
-                    for (group_name, controls) in groups {
-                        for (name, rect) in controls {
+                let groups: [(&str, &[(&str, egui::Rect)]); 6] = [
+                    ("row0", &probe.row0_controls),
+                    ("row1", &probe.row1_controls),
+                    ("row3", &probe.row3_controls),
+                    ("macro_toolbar", &probe.macro_toolbar_controls),
+                    ("macro_form", &probe.macro_form_controls),
+                    ("macro_card", &probe.macro_first_card_controls),
+                ];
+                for (group_name, controls) in groups {
+                    for (name, rect) in controls {
+                        assert!(
+                            rect.left() >= screen_rect.left() - 0.5
+                                && rect.right() <= screen_rect.right() + 0.5
+                                && rect.bottom() <= screen_rect.bottom() - 0.5,
+                            "{theme_mode:?} {label} {group_name} '{name}' overflowed screen_rect: rect={rect:?}, screen={screen_rect:?}"
+                        );
+                    }
+                    for i in 0..controls.len() {
+                        for j in (i + 1)..controls.len() {
+                            let (na, ra) = controls[i];
+                            let (nb, rb) = controls[j];
                             assert!(
-                                rect.left() >= screen_rect.left() - 0.5
-                                    && rect.right() <= screen_rect.right() + 0.5
-                                    && rect.bottom() <= screen_rect.bottom() - 0.5,
-                                "{theme_mode:?} {size_label} {view_label} {group_name} '{name}' overflowed screen_rect: rect={rect:?}, screen={screen_rect:?}"
+                                !ra.intersects(rb),
+                                "{theme_mode:?} {label} {group_name}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
                             );
                         }
-                        for i in 0..controls.len() {
-                            for j in (i + 1)..controls.len() {
-                                let (na, ra) = controls[i];
-                                let (nb, rb) = controls[j];
-                                assert!(
-                                    !ra.intersects(rb),
-                                    "{theme_mode:?} {size_label} {view_label} {group_name}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
-                                );
-                            }
-                        }
                     }
+                }
 
-                    if active_view == SendPanelView::Compose {
-                        assert!(
-                            probe
-                                .row3_controls
-                                .iter()
-                                .any(|(n, _)| *n == "checksum_menu"),
-                            "{theme_mode:?} {size_label}: Hex compose view must expose checksum menu"
-                        );
-                    } else {
-                        assert!(
-                            probe.macro_toolbar_controls.len() >= 5,
-                            "{theme_mode:?} {size_label}: macro toolbar controls missing"
-                        );
-                        assert!(
-                            probe.macro_form_controls.len() >= 6,
-                            "{theme_mode:?} {size_label}: macro quick-add form controls missing"
-                        );
-                        assert_eq!(
-                            probe.macro_first_card_controls.len(),
-                            6,
-                            "{theme_mode:?} {size_label}: first starter macro card controls missing"
-                        );
-                    }
+                if active_view == SendPanelView::Compose {
+                    assert!(
+                        probe
+                            .row3_controls
+                            .iter()
+                            .any(|(n, _)| *n == "checksum_menu"),
+                        "{theme_mode:?} {label}: Hex compose view must expose checksum menu"
+                    );
+                } else {
+                    assert!(
+                        probe.macro_toolbar_controls.len() >= 5,
+                        "{theme_mode:?} {label}: macro toolbar controls missing"
+                    );
+                    assert!(
+                        probe.macro_form_controls.len() >= 6,
+                        "{theme_mode:?} {label}: macro quick-add form controls missing"
+                    );
+                    assert_eq!(
+                        probe.macro_first_card_controls.len(),
+                        6,
+                        "{theme_mode:?} {label}: first starter macro card controls missing"
+                    );
                 }
             }
         }
+
+        // Verify stale `macro_error` clears when switching views and when editing `new_group_name_input`
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(560.0, 420.0));
+        let mut state = SendPanelState {
+            active_view: SendPanelView::Compose,
+            macro_error: Some("指令内容与尾缀不能同时为空".to_string()),
+            ..SendPanelState::default()
+        };
+        let mut probe = SendPanelLayoutProbe::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_send_panel_inner(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                        Some(&mut probe),
+                    )
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        let macros_tab_pos = probe
+            .row0_controls
+            .iter()
+            .find(|(n, _)| *n == "view_macros")
+            .expect("view_macros rect")
+            .1
+            .center();
+        for (step, pressed) in [(0, true), (1, false)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.05 + step as f64 * 0.02),
+                    events: vec![
+                        egui::Event::PointerMoved(macros_tab_pos),
+                        egui::Event::PointerButton {
+                            pos: macros_tab_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_send_panel_inner(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            false,
+                            false,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.active_view, SendPanelView::Macros);
+        assert_eq!(
+            state.macro_error, None,
+            "switching from Compose to Macros must clear stale macro_error"
+        );
+
+        // Set a group error, click into `new_group_name_input`, and type text -> clears `macro_error`
+        state.macro_error = Some("分组名称不能为空".to_string());
+        let mut macros_probe = SendPanelLayoutProbe::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.15),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_send_panel_inner(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                        Some(&mut macros_probe),
+                    )
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let group_input_pos = macros_probe
+            .macro_toolbar_controls
+            .iter()
+            .find(|(n, _)| *n == "new_group_input")
+            .expect("new_group_input rect")
+            .1
+            .center();
+        for (step, evs) in [
+            (
+                0,
+                vec![
+                    egui::Event::PointerMoved(group_input_pos),
+                    egui::Event::PointerButton {
+                        pos: group_input_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            (
+                1,
+                vec![egui::Event::PointerButton {
+                    pos: group_input_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            (2, vec![egui::Event::Text("新组".to_string())]),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.20 + step as f64 * 0.02),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_send_panel_inner(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            false,
+                            false,
+                            &palette,
+                            None,
+                        )
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.new_group_name_input, "新组");
+        assert_eq!(
+            state.macro_error, None,
+            "typing in new_group_name_input must clear stale macro_error"
+        );
     }
 
     #[test]

@@ -2135,9 +2135,26 @@ fn render_empty_state(
                     }
                     ui.add_space(12.0);
                     if in_simulator_mode {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                            let can_trigger = !sim_streaming;
+                        let gap_x = 8.0_f32;
+                        let btn_padding = ui.spacing().button_padding;
+                        let font_id = egui::TextStyle::Button.resolve(ui.style());
+                        let stream_galley = ui.painter().layout_no_wrap(
+                            "▶ 启动连续仿真".to_owned(),
+                            font_id.clone(),
+                            palette.accent_fg,
+                        );
+                        let inject_galley = ui.painter().layout_no_wrap(
+                            "发送 1 帧".to_owned(),
+                            font_id,
+                            palette.text_primary,
+                        );
+                        let total_w = (stream_galley.size().x + btn_padding.x * 2.0)
+                            + (inject_galley.size().x + btn_padding.x * 2.0)
+                            + gap_x;
+                        let avail_w = ui.available_width();
+                        let can_trigger = !sim_streaming;
+
+                        let mut render_sim_ctas = |ui: &mut egui::Ui| {
                             let stream_btn = egui::Button::new(
                                 RichText::new("▶ 启动连续仿真").strong().color(if can_trigger {
                                     palette.accent_fg
@@ -2189,7 +2206,20 @@ fn render_empty_state(
                             if inject_resp.clicked() {
                                 actions.push(OscilloscopeAction::InjectOneSimFrame);
                             }
-                        });
+                        };
+
+                        if avail_w > total_w {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(gap_x, 6.0);
+                                ui.add_space((avail_w - total_w) * 0.5);
+                                render_sim_ctas(ui);
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(gap_x, 6.0);
+                                render_sim_ctas(ui);
+                            });
+                        }
                     } else {
                         let sim_btn = egui::Button::new(
                             RichText::new("打开模拟串口")
@@ -4285,21 +4315,29 @@ mod tests {
                     }
                 }
 
-                // Verify clicking the rendered buttons emits StartSimulatorStream & InjectOneSimFrame
-                let stream_pos = probe
+                // Verify simulator empty-state CTA button group is horizontally centered
+                let stream_rect = probe
                     .controls
                     .iter()
                     .find(|(n, _)| *n == "start_sim_stream_cta")
                     .expect("start_sim_stream_cta rect recorded")
-                    .1
-                    .center();
-                let inject_pos = probe
+                    .1;
+                let inject_rect = probe
                     .controls
                     .iter()
                     .find(|(n, _)| *n == "inject_one_sim_frame_cta")
                     .expect("inject_one_sim_frame_cta rect recorded")
-                    .1
-                    .center();
+                    .1;
+                let group_center_x = (stream_rect.left() + inject_rect.right()) * 0.5;
+                assert!(
+                    (group_center_x - screen_rect.center().x).abs() <= 16.0,
+                    "{mode:?} w={pane_width}: simulator empty-state CTA buttons must be horizontally centered (group_center_x={group_center_x:.1}, screen_center_x={:.1})",
+                    screen_rect.center().x
+                );
+
+                // Verify clicking the rendered buttons emits StartSimulatorStream & InjectOneSimFrame
+                let stream_pos = stream_rect.center();
+                let inject_pos = inject_rect.center();
 
                 let mut click_stream_actions = Vec::new();
                 for (step, pressed) in [(0, true), (1, false)] {
