@@ -378,7 +378,10 @@ impl SimStreamConfig {
         if self.auto_increment_seq && self.protocol_kind == ProtocolKind::CustomTemplate {
             let step = match fault {
                 FaultInjection::SkipSequence(delta) => delta.saturating_add(1),
-                FaultInjection::CoalesceSticky { count } => count.clamp(2, 5) as u64,
+                FaultInjection::CoalesceSticky { count } => count.clamp(
+                    baudcraft_protocols::MIN_COALESCE_STICKY_COUNT,
+                    baudcraft_protocols::MAX_COALESCE_STICKY_COUNT,
+                ) as u64,
                 _ => 1,
             };
             let next_seq = advance_sequence(seq, step, self.template.seq_modulus);

@@ -419,11 +419,13 @@ pub fn encode_template_frame(
     })
 }
 
-/// Encodes multiple caller-supplied [`TemplateEncodeInput`]s as clean valid frames and
-/// concatenates all of them into a single contiguous `wire_bytes` buffer (sticky-packet burst).
+/// Encodes `1..=MAX_COALESCE_STICKY_COUNT` caller-supplied [`TemplateEncodeInput`]s as clean valid
+/// frames and concatenates all of them into a single contiguous `wire_bytes` buffer (sticky-packet
+/// burst).
 ///
 /// Allows callers such as the interactive simulator to pass exact per-frame evaluated signals,
-/// sequence numbers, and timestamps for each coalesced frame.
+/// sequence numbers, and timestamps for each coalesced frame. Returns `Err` if `inputs` is empty
+/// or exceeds [`MAX_COALESCE_STICKY_COUNT`].
 pub fn encode_coalesced_template_frames(
     template: &ProtocolTemplate,
     inputs: &[TemplateEncodeInput],
@@ -431,6 +433,12 @@ pub fn encode_coalesced_template_frames(
     template.validate()?;
     if inputs.is_empty() {
         return Err("粘包合并编码失败：至少需要 1 帧输入".to_string());
+    }
+    if inputs.len() > MAX_COALESCE_STICKY_COUNT {
+        return Err(format!(
+            "粘包合并编码失败：输入帧数 {} 超过上限 {MAX_COALESCE_STICKY_COUNT}",
+            inputs.len()
+        ));
     }
 
     let mut wire_bytes = Vec::new();
@@ -2884,6 +2892,11 @@ mod tests {
         assert!((multi_frames[1].plot_values[0] - 3.33).abs() < 1e-9);
         assert!((multi_frames[2].plot_values[0] - 5.55).abs() < 1e-9);
         assert!(encode_coalesced_template_frames(&tpl, &[]).is_err());
+        let too_many = vec![TemplateEncodeInput::default(); MAX_COALESCE_STICKY_COUNT + 1];
+        assert!(
+            encode_coalesced_template_frames(&tpl, &too_many).is_err(),
+            "inputs exceeding MAX_COALESCE_STICKY_COUNT must return Err"
+        );
     }
 
     #[test]
@@ -3049,5 +3062,242 @@ mod tests {
         let rec_n = rec_n.expect("decoded intact frame after NaN spike");
         assert_eq!(rec_n.checksum_ok, Some(true));
         assert!((rec_n.plot_values[1] - 25.00).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_signal_and_fault_extreme_edge_cases_hardening() {
+        // 1. evaluate_signal extreme edges: tick == u64::MAX, negative phase_deg (-90.0, -1e-20),
+        //    and f64::MAX overflow clamping across all waveform kinds.
+        let tri_neg90 = evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, -90.0, 0, 0, 0);
+        assert!(
+            (tri_neg90 - 5.0).abs() < 1e-12,
+            "Triangle at phase=-90 deg (u=0.75) should equal base - amp (5.0), got {tri_neg90}"
+        );
+        // -1e-20 / 360.0 rem_euclid(1.0) rounds to 1.0 in IEEE 754; guard must clamp u to 0.0.
+        let sq_tiny_neg =
+            evaluate_signal(SignalWaveformKind::Square, 10.0, 5.0, 4, -1e-20, 0, 0, 0);
+        assert_eq!(
+            sq_tiny_neg, 15.0,
+            "tiny negative phase must normalize to u=0.0 (< 0.5 -> base+amp)"
+        );
+
+        for kind in [
+            SignalWaveformKind::Fixed,
+            SignalWaveformKind::Sine,
+            SignalWaveformKind::Square,
+            SignalWaveformKind::Triangle,
+            SignalWaveformKind::Sawtooth,
+            SignalWaveformKind::Step,
+            SignalWaveformKind::Ramp,
+            SignalWaveformKind::Noise,
+        ] {
+            let at_max_tick = evaluate_signal(kind, 10.0, 2.0, 7, -90.0, 123, 2, u64::MAX);
+            assert!(
+                at_max_tick.is_finite(),
+                "{kind:?} at tick=u64::MAX must stay finite, got {at_max_tick}"
+            );
+            let pos_overflow = evaluate_signal(kind, f64::MAX, f64::MAX, 4, 0.0, 1, 0, 1);
+            assert!(
+                pos_overflow.is_finite(),
+                "{kind:?} positive overflow must clamp finite, got {pos_overflow}"
+            );
+            let neg_overflow = evaluate_signal(kind, f64::MIN, -f64::MAX, 4, 0.0, 1, 0, 2);
+            assert!(
+                neg_overflow.is_finite(),
+                "{kind:?} negative overflow must clamp finite, got {neg_overflow}"
+            );
+        }
+
+        // 2. CoalesceSticky with seq_modulus == Some(u64::MAX) wraparound (u64::MAX-1 -> 0 -> 1)
+        //    and device_ts_ms == Some(u64::MAX - 5) saturation without overflow.
+        let big_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "BigModAndTsSat".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 12 }, // 2 hdr + 4 seq + 4 ts + 2 crc
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(u64::MAX),
+            fields: vec![
+                TemplateField {
+                    name: "seq".to_string(),
+                    offset: 2,
+                    data_type: FieldDataType::U32,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Sequence,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "ts_ms".to_string(),
+                    offset: 6,
+                    data_type: FieldDataType::U32,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: "ms".to_string(),
+                    role: FieldRole::DeviceTimestampMs,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+        let sat_sticky = encode_template_frame(
+            &big_tpl,
+            &TemplateEncodeInput {
+                seq: Some(u64::MAX - 1),
+                device_ts_ms: Some(u64::MAX - 5),
+                fault: FaultInjection::CoalesceSticky { count: 3 },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("u64::MAX sticky burst encodes safely");
+        let (_ev_s, sat_frames) = decode_all_frames(&big_tpl, &sat_sticky.wire_bytes);
+        assert_eq!(sat_frames.len(), 3);
+        assert!(sat_frames.iter().all(|f| f.checksum_ok == Some(true)));
+        // Frame 0: seq = u64::MAX - 1 (clamped to u32::MAX); Frame 1: (u64::MAX-1 + 1) % u64::MAX = 0;
+        // Frame 2: (u64::MAX-1 + 2) % u64::MAX = 1.
+        assert_eq!(sat_frames[0].seq, Some(u64::from(u32::MAX)));
+        assert_eq!(sat_frames[1].seq, Some(0));
+        assert_eq!(sat_frames[2].seq, Some(1));
+        // Saturated timestamps clamp cleanly to u32::MAX ms on the wire.
+        let expected_ts_ns = u64::from(u32::MAX).saturating_mul(1_000_000);
+        assert!(
+            sat_frames
+                .iter()
+                .all(|f| f.device_ts_ns == Some(expected_ts_ns))
+        );
+
+        // 3. DataSpike targeting FieldRole::Sequence and FieldRole::DeviceTimestampMs
+        let generic = ProtocolTemplate::generic_binary_example();
+        let seq_spike = encode_template_frame(
+            &generic,
+            &TemplateEncodeInput {
+                seq: Some(5),
+                device_ts_ms: Some(1_000),
+                fault: FaultInjection::DataSpike {
+                    field_name: "帧序号".to_string(),
+                    override_value: 200.0,
+                },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("DataSpike on Sequence");
+        assert!(seq_spike.warnings.is_empty());
+        assert!(seq_spike.checksum_detail.contains("合法校验突跳"));
+        let (_ev_sq, rec_sq) = decode_single_frame(&generic, &seq_spike.wire_bytes);
+        let rec_sq = rec_sq.expect("decoded Sequence spike");
+        assert_eq!(rec_sq.checksum_ok, Some(true));
+        assert_eq!(rec_sq.seq, Some(200));
+
+        let ts_spike = encode_template_frame(
+            &generic,
+            &TemplateEncodeInput {
+                seq: Some(6),
+                device_ts_ms: Some(1_000),
+                fault: FaultInjection::DataSpike {
+                    field_name: "设备时间".to_string(),
+                    override_value: 9_876.0,
+                },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("DataSpike on DeviceTimestampMs");
+        assert!(ts_spike.warnings.is_empty());
+        assert!(ts_spike.checksum_detail.contains("合法校验突跳"));
+        let (_ev_ts, rec_ts) = decode_single_frame(&generic, &ts_spike.wire_bytes);
+        let rec_ts = rec_ts.expect("decoded DeviceTimestampMs spike");
+        assert_eq!(rec_ts.checksum_ok, Some(true));
+        assert_eq!(rec_ts.device_ts_ns, Some(9_876_000_000));
+
+        // 4. DataSpike targeting fields overlapping header or LengthField must leave protected
+        //    bytes untouched and NOT falsely claim "合法校验突跳" in checksum_detail.
+        let protected_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "ProtectedSpikeTarget".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 3,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 6, // header(2) + pad(1) + len(1) + crc(2)
+                max_payload: 32,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![
+                TemplateField {
+                    name: "hdr_overlap".to_string(),
+                    offset: 1, // overlaps header 0..2
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "len_overlap".to_string(),
+                    offset: 3, // overlaps LengthField 3..4
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Field,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "good_ch".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        for target in ["hdr_overlap", "len_overlap"] {
+            let spiked = encode_template_frame(
+                &protected_tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![("good_ch".to_string(), 1234.0)],
+                    fault: FaultInjection::DataSpike {
+                        field_name: target.to_string(),
+                        override_value: 255.0,
+                    },
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("protected-field DataSpike encodes intact frame");
+            assert_eq!(&spiked.clean_bytes[0..2], &[0xAA, 0x55]);
+            assert_eq!(spiked.clean_bytes[3], 2);
+            assert!(
+                !spiked.checksum_detail.contains("合法校验突跳"),
+                "skipped protected spike for '{target}' must not claim spike applied: {}",
+                spiked.checksum_detail
+            );
+            assert!(
+                spiked.warnings.iter().any(|w| w.contains(target)),
+                "expected skip warning for '{target}', got {:?}",
+                spiked.warnings
+            );
+            let (_ev_p, rec_p) = decode_single_frame(&protected_tpl, &spiked.wire_bytes);
+            let rec_p = rec_p.expect("decoded intact protected frame");
+            assert_eq!(rec_p.checksum_ok, Some(true));
+            assert_eq!(rec_p.plot_values, vec![1234.0]);
+        }
     }
 }

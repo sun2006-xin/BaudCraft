@@ -849,7 +849,10 @@ impl BaudCraftApp {
                             delta.saturating_add(1)
                         }
                         baudcraft_protocols::FaultInjection::CoalesceSticky { count } => {
-                            count.clamp(2, 5) as u64
+                            count.clamp(
+                                baudcraft_protocols::MIN_COALESCE_STICKY_COUNT,
+                                baudcraft_protocols::MAX_COALESCE_STICKY_COUNT,
+                            ) as u64
                         }
                         _ => 1,
                     };
