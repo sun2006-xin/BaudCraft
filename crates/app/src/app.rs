@@ -848,6 +848,9 @@ impl BaudCraftApp {
                         baudcraft_protocols::FaultInjection::SkipSequence(delta) => {
                             delta.saturating_add(1)
                         }
+                        baudcraft_protocols::FaultInjection::CoalesceSticky { count } => {
+                            count.clamp(2, 5) as u64
+                        }
                         _ => 1,
                     };
                     let next_seq = advance_sequence(seq, step, self.active_template.seq_modulus);

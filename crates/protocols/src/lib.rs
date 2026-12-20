@@ -12,8 +12,10 @@ pub use checksum::{
 };
 pub use firewater::FireWaterCodec;
 pub use frame_encoder::{
-    EncodedFramePreview, FaultInjection, TemplateEncodeInput, encode_firewater_line,
-    encode_justfloat_frame, encode_template_frame,
+    DEFAULT_COALESCE_TIMESTAMP_STEP_MS, EncodedFramePreview, FaultInjection,
+    MAX_COALESCE_STICKY_COUNT, MIN_COALESCE_STICKY_COUNT, SignalWaveformKind, TemplateEncodeInput,
+    deterministic_noise, encode_coalesced_template_frames, encode_firewater_line,
+    encode_justfloat_frame, encode_template_frame, evaluate_signal,
 };
 pub use justfloat::{JUSTFLOAT_TAIL, JustFloatCodec};
 pub use template_codec::TemplateCodec;

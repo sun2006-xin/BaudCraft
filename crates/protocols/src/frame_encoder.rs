@@ -20,8 +20,144 @@ use crate::justfloat::JUSTFLOAT_TAIL;
 /// Exact IEEE 754 `f64` value equal to `2^64` (`u64::MAX as f64` rounds up to this value).
 const U64_MAX_PLUS_ONE_F64: f64 = 18_446_744_073_709_551_616.0;
 
+/// Minimum number of frames packed together by [`FaultInjection::CoalesceSticky`].
+pub const MIN_COALESCE_STICKY_COUNT: usize = 2;
+
+/// Maximum number of frames packed together by [`FaultInjection::CoalesceSticky`].
+pub const MAX_COALESCE_STICKY_COUNT: usize = 5;
+
+/// Default device timestamp step (ms) applied between consecutive extra frames in
+/// [`FaultInjection::CoalesceSticky`].
+pub const DEFAULT_COALESCE_TIMESTAMP_STEP_MS: u64 = 10;
+
+/// Standard waveform synthesis shapes supported by [`evaluate_signal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SignalWaveformKind {
+    #[default]
+    Fixed,
+    Sine,
+    Square,
+    Triangle,
+    Sawtooth,
+    Step,
+    Ramp,
+    Noise,
+}
+
+#[inline]
+const fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Pure deterministic PRNG sample in `[-1.0, 1.0]` derived from `(seed, channel_id, tick)`.
+///
+/// Same inputs produce bit-identical outputs across threads and restarts, using domain-separated
+/// SplitMix64 avalanche rounds so equal or swapped `(seed, channel_id)` inputs never cancel.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn deterministic_noise(seed: u64, channel_id: u64, tick: u64) -> f64 {
+    let s0 = splitmix64(seed ^ 0xA076_1D64_78BD_642F);
+    let s1 = splitmix64(s0 ^ channel_id.wrapping_mul(0xE703_7ED1_A0B4_28DB));
+    let s2 = splitmix64(s1 ^ tick.wrapping_mul(0x8EBC_6AF0_9C88_C6E3));
+    let mixed = splitmix64(s2);
+    let top53 = mixed >> 11;
+    let unit = (top53 as f64) * (1.0 / ((1u64 << 53) as f64));
+    (unit * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn sanitize_finite_result(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val
+    } else if val.is_infinite() {
+        if val.is_sign_negative() {
+            f64::MIN
+        } else {
+            f64::MAX
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Pure deterministic signal evaluator covering 8 standard waveform shapes.
+///
+/// Non-finite `base`, `amplitude`, or `phase_deg` degrade safely to `0.0`, and
+/// `period_frames == 0` is clamped to `1` so division by zero or `NaN` can never occur.
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+pub fn evaluate_signal(
+    kind: SignalWaveformKind,
+    base: f64,
+    amplitude: f64,
+    period_frames: u32,
+    phase_deg: f64,
+    seed: u64,
+    channel_id: u64,
+    tick: u64,
+) -> f64 {
+    let base = if base.is_finite() { base } else { 0.0 };
+    let amp = if amplitude.is_finite() {
+        amplitude
+    } else {
+        0.0
+    };
+    let phase_deg = if phase_deg.is_finite() {
+        phase_deg
+    } else {
+        0.0
+    };
+    let period_u64 = u64::from(period_frames.max(1));
+    let period = period_u64 as f64;
+    let raw_u = (((tick % period_u64) as f64) / period + (phase_deg / 360.0)).rem_euclid(1.0);
+    let u = if !raw_u.is_finite() || raw_u >= 1.0 {
+        0.0
+    } else {
+        raw_u
+    };
+
+    let raw_val = match kind {
+        SignalWaveformKind::Fixed => base,
+        SignalWaveformKind::Sine => base + amp * (std::f64::consts::TAU * u).sin(),
+        SignalWaveformKind::Square => {
+            if u < 0.5 {
+                base + amp
+            } else {
+                base - amp
+            }
+        }
+        SignalWaveformKind::Triangle => {
+            let wave = if u < 0.25 {
+                4.0 * u
+            } else if u < 0.75 {
+                2.0 - 4.0 * u
+            } else {
+                4.0 * u - 4.0
+            };
+            base + amp * wave
+        }
+        SignalWaveformKind::Sawtooth => base + amp * (2.0 * u - 1.0),
+        SignalWaveformKind::Step => {
+            if period_u64 <= 1 {
+                if tick == 0 { base } else { base + amp }
+            } else if (tick % period_u64) >= (period_u64 / 2) {
+                base + amp
+            } else {
+                base
+            }
+        }
+        SignalWaveformKind::Ramp => base + amp * ((tick as f64) / period),
+        SignalWaveformKind::Noise => base + amp * deterministic_noise(seed, channel_id, tick),
+    };
+
+    sanitize_finite_result(raw_val, base)
+}
+
 /// Fault injection mode applied when generating simulated wire bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum FaultInjection {
     #[default]
     None,
@@ -36,6 +172,18 @@ pub enum FaultInjection {
     /// Truncate `drop_tail_bytes` from the end of the encoded frame (tests incomplete frame
     /// handling).
     TruncateTail(usize),
+    /// Pack `count` (clamped to `2..=5`) consecutive valid frames into a single contiguous
+    /// `wire_bytes` buffer to test sticky-packet framing.
+    CoalesceSticky { count: usize },
+    /// Append an identical second copy of the current valid frame (same sequence and valid CRC)
+    /// back-to-back in `wire_bytes`.
+    DuplicateFrame,
+    /// Override `field_name` to `override_value` BEFORE encoding and checksum computation,
+    /// emitting a 100% CRC-valid sensor anomaly frame.
+    DataSpike {
+        field_name: String,
+        override_value: f64,
+    },
 }
 
 /// Input parameters for encoding a single structured binary frame from a [`ProtocolTemplate`].
@@ -94,6 +242,66 @@ fn ranges_overlap(a_start: usize, a_end: usize, b: &Range<usize>) -> bool {
     a_start < b.end && b.start < a_end
 }
 
+struct SingleCleanFrame {
+    clean_bytes: Vec<u8>,
+    checksum_detail: String,
+    warnings: Vec<String>,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn advance_seq_mod(base: u64, delta: u64, seq_modulus: Option<u64>) -> u64 {
+    match seq_modulus {
+        Some(modulus) if modulus > 0 => {
+            let m = u128::from(modulus);
+            let sum = u128::from(base % modulus) + u128::from(delta % modulus);
+            (sum % m) as u64
+        }
+        _ => base.saturating_add(delta),
+    }
+}
+
+fn resolve_base_sequence_for_coalesce(
+    template: &ProtocolTemplate,
+    input: &TemplateEncodeInput,
+) -> Option<u64> {
+    if let Some(seq) = input.seq {
+        return Some(seq);
+    }
+    let seq_field = template
+        .fields
+        .iter()
+        .find(|f| f.role == FieldRole::Sequence)?;
+    if let Some(v) = find_field_value(&input.field_values, &seq_field.name) {
+        let mut ignored = Vec::new();
+        Some(clamp_sequence_f64(seq_field, v, &mut ignored))
+    } else {
+        Some(0)
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn advance_timestamp_field_values(
+    template: &ProtocolTemplate,
+    field_values: &[(String, f64)],
+    step: u64,
+) -> Vec<(String, f64)> {
+    let delta_ms = step.saturating_mul(DEFAULT_COALESCE_TIMESTAMP_STEP_MS) as f64;
+    field_values
+        .iter()
+        .map(|(name, val)| {
+            let is_ts = template
+                .fields
+                .iter()
+                .any(|f| f.name == *name && f.role == FieldRole::DeviceTimestampMs);
+            if is_ts && val.is_finite() {
+                (name.clone(), val + delta_ms)
+            } else {
+                (name.clone(), *val)
+            }
+        })
+        .collect()
+}
+
 /// Encodes a single binary protocol frame matching `template` and applies any requested
 /// [`FaultInjection`].
 ///
@@ -102,6 +310,11 @@ fn ranges_overlap(a_start: usize, a_end: usize, b: &Range<usize>) -> bool {
 /// - [`FaultInjection::SkipSequence(k)`] adds `k` to the base sequence value using overflow-safe
 ///   `u128` modular arithmetic under `template.seq_modulus` (if configured) before writing wire
 ///   bytes.
+/// - [`FaultInjection::DataSpike`] replaces the targeted field's value BEFORE encoding and
+///   checksum calculation, yielding a 100% CRC-valid sensor anomaly frame.
+/// - [`FaultInjection::CoalesceSticky`] packs `2..=5` consecutive valid frames back-to-back into a
+///   single contiguous `wire_bytes` buffer.
+/// - [`FaultInjection::DuplicateFrame`] appends an identical copy of `clean_bytes` back-to-back.
 ///
 /// # Precedence & Protected Regions
 /// - Frame header (`0..header.len()`) and variable length field (`LengthField`) bytes are strictly
@@ -115,7 +328,154 @@ pub fn encode_template_frame(
     input: &TemplateEncodeInput,
 ) -> Result<EncodedFramePreview, String> {
     template.validate()?;
+    let SingleCleanFrame {
+        clean_bytes,
+        mut checksum_detail,
+        mut warnings,
+    } = encode_single_clean_frame(template, input)?;
 
+    // Apply requested fault injection to derive wire_bytes.
+    let wire_bytes = match &input.fault {
+        FaultInjection::None
+        | FaultInjection::SkipSequence(_)
+        | FaultInjection::DataSpike { .. } => clean_bytes.clone(),
+        FaultInjection::CorruptChecksum => {
+            let mut corrupted = clean_bytes.clone();
+            if let Some(last) = corrupted.last_mut() {
+                *last ^= 0xFF;
+            }
+            checksum_detail.push_str(" (已故意破坏校验)");
+            corrupted
+        }
+        FaultInjection::PrependNoise(noise) => {
+            let mut noisy = Vec::with_capacity(noise.len().saturating_add(clean_bytes.len()));
+            noisy.extend_from_slice(noise);
+            noisy.extend_from_slice(&clean_bytes);
+            noisy
+        }
+        FaultInjection::TruncateTail(drop_tail) => {
+            let keep = clean_bytes.len().saturating_sub(*drop_tail);
+            clean_bytes[..keep].to_vec()
+        }
+        FaultInjection::DuplicateFrame => {
+            let mut dup = Vec::with_capacity(clean_bytes.len().saturating_mul(2));
+            dup.extend_from_slice(&clean_bytes);
+            dup.extend_from_slice(&clean_bytes);
+            checksum_detail = format!("重复帧 ×2 (同序号，校验有效) · {checksum_detail}");
+            dup
+        }
+        FaultInjection::CoalesceSticky { count } => {
+            let effective_count =
+                (*count).clamp(MIN_COALESCE_STICKY_COUNT, MAX_COALESCE_STICKY_COUNT);
+            if *count != effective_count {
+                warnings.push(format!(
+                    "粘包合并帧数 {count} 超出支持范围 ({MIN_COALESCE_STICKY_COUNT}..={MAX_COALESCE_STICKY_COUNT})，已钳位至 {effective_count}"
+                ));
+            }
+            let base_seq = resolve_base_sequence_for_coalesce(template, input);
+            let mut sticky = Vec::with_capacity(clean_bytes.len().saturating_mul(effective_count));
+            sticky.extend_from_slice(&clean_bytes);
+
+            for idx in 1..effective_count {
+                let step = idx as u64;
+                let next_seq = base_seq.map(|s| advance_seq_mod(s, step, template.seq_modulus));
+                let next_ts = input.device_ts_ms.map(|ts| {
+                    ts.saturating_add(step.saturating_mul(DEFAULT_COALESCE_TIMESTAMP_STEP_MS))
+                });
+                let next_field_values = if input.device_ts_ms.is_none() {
+                    advance_timestamp_field_values(template, &input.field_values, step)
+                } else {
+                    input.field_values.clone()
+                };
+                let extra_input = TemplateEncodeInput {
+                    field_values: next_field_values,
+                    raw_byte_overrides: input.raw_byte_overrides.clone(),
+                    seq: next_seq,
+                    device_ts_ms: next_ts,
+                    fault: FaultInjection::None,
+                };
+                let extra = encode_single_clean_frame(template, &extra_input)?;
+                sticky.extend_from_slice(&extra.clean_bytes);
+                for w in extra.warnings {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
+                    }
+                }
+            }
+
+            checksum_detail = format!(
+                "粘包合并 {effective_count} 帧 ({} B)，逐帧校验有效",
+                sticky.len()
+            );
+            sticky
+        }
+    };
+
+    Ok(EncodedFramePreview {
+        wire_bytes,
+        clean_bytes,
+        checksum_detail,
+        warnings,
+    })
+}
+
+/// Encodes multiple caller-supplied [`TemplateEncodeInput`]s as clean valid frames and
+/// concatenates all of them into a single contiguous `wire_bytes` buffer (sticky-packet burst).
+///
+/// Allows callers such as the interactive simulator to pass exact per-frame evaluated signals,
+/// sequence numbers, and timestamps for each coalesced frame.
+pub fn encode_coalesced_template_frames(
+    template: &ProtocolTemplate,
+    inputs: &[TemplateEncodeInput],
+) -> Result<EncodedFramePreview, String> {
+    template.validate()?;
+    if inputs.is_empty() {
+        return Err("粘包合并编码失败：至少需要 1 帧输入".to_string());
+    }
+
+    let mut wire_bytes = Vec::new();
+    let mut first_clean_bytes = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (idx, item) in inputs.iter().enumerate() {
+        if !matches!(
+            item.fault,
+            FaultInjection::None
+                | FaultInjection::SkipSequence(_)
+                | FaultInjection::DataSpike { .. }
+        ) {
+            warnings.push(format!(
+                "粘包合并第 {} 帧忽略线缆级故障 {:?}，保持逐帧校验有效",
+                idx + 1,
+                item.fault
+            ));
+        }
+        let frame = encode_single_clean_frame(template, item)?;
+        if idx == 0 {
+            first_clean_bytes = frame.clean_bytes.clone();
+        }
+        wire_bytes.extend_from_slice(&frame.clean_bytes);
+        warnings.extend(frame.warnings);
+    }
+
+    let checksum_detail = format!(
+        "粘包合并 {} 帧 ({} B)，逐帧校验有效",
+        inputs.len(),
+        wire_bytes.len()
+    );
+
+    Ok(EncodedFramePreview {
+        wire_bytes,
+        clean_bytes: first_clean_bytes,
+        checksum_detail,
+        warnings,
+    })
+}
+
+fn encode_single_clean_frame(
+    template: &ProtocolTemplate,
+    input: &TemplateEncodeInput,
+) -> Result<SingleCleanFrame, String> {
     let checksum_len = template.checksum.byte_len();
     let min_frame_len = template.min_frame_len();
     let max_frame_len = template.max_frame_len();
@@ -132,6 +492,29 @@ pub fn encode_template_frame(
     };
 
     let mut warnings = Vec::new();
+
+    // Validate optional pre-encoding DataSpike override BEFORE resolving fields & checksum.
+    let active_spike: Option<(&str, f64)> = match &input.fault {
+        FaultInjection::DataSpike {
+            field_name,
+            override_value,
+        } => {
+            if !override_value.is_finite() {
+                warnings.push(format!(
+                    "合法校验突跳字段 '{field_name}' 的目标值 {override_value} 非有限数值，已忽略本次突跳"
+                ));
+                None
+            } else if !template.fields.iter().any(|f| f.name == *field_name) {
+                warnings.push(format!(
+                    "合法校验突跳指定的字段 '{field_name}' 不存在于当前模板，已忽略本次突跳"
+                ));
+                None
+            } else {
+                Some((field_name.as_str(), *override_value))
+            }
+        }
+        _ => None,
+    };
 
     // Step 1: Validate & deduplicate `raw_byte_overrides` (last override wins per offset).
     // Strictly reject overrides hitting frame header, LengthField, or checksum/out-of-bounds area.
@@ -177,8 +560,13 @@ pub fn encode_template_frame(
         };
 
         let mut resolve_warnings = Vec::new();
-        let explicit_value =
-            resolve_explicit_field_value(field, template, input, &mut resolve_warnings)?;
+        let explicit_value = resolve_explicit_field_value(
+            field,
+            template,
+            input,
+            active_spike,
+            &mut resolve_warnings,
+        )?;
         prepared.push(PreparedField {
             explicit_value,
             resolve_warnings,
@@ -336,6 +724,7 @@ pub fn encode_template_frame(
         required_data_end = required_data_end.max(off.saturating_add(1));
     }
 
+    let mut spike_applied = false;
     for (field, prep) in template.fields.iter().zip(prepared.iter()) {
         if let Some((cond_off, cond_val)) = field.when_byte_eq {
             if cond_off >= max_data_end {
@@ -383,6 +772,10 @@ pub fn encode_template_frame(
                 field.name, field.offset, prep.field_end
             ));
             continue;
+        }
+
+        if active_spike.is_some_and(|(name, _)| name == field.name) {
+            spike_applied = true;
         }
 
         warnings.extend(prep.resolve_warnings.iter().cloned());
@@ -458,34 +851,12 @@ pub fn encode_template_frame(
 
     // Compute and write trailing checksum.
     let mut checksum_detail = write_checksum(template.checksum, &mut buf, data_end);
-    let clean_bytes = buf;
+    if spike_applied && let Some((spike_field, spike_val)) = active_spike {
+        checksum_detail = format!("合法校验突跳 ({spike_field}={spike_val}) · {checksum_detail}");
+    }
 
-    // Apply requested fault injection to derive wire_bytes.
-    let wire_bytes = match &input.fault {
-        FaultInjection::None | FaultInjection::SkipSequence(_) => clean_bytes.clone(),
-        FaultInjection::CorruptChecksum => {
-            let mut corrupted = clean_bytes.clone();
-            if let Some(last) = corrupted.last_mut() {
-                *last ^= 0xFF;
-            }
-            checksum_detail.push_str(" (已故意破坏校验)");
-            corrupted
-        }
-        FaultInjection::PrependNoise(noise) => {
-            let mut noisy = Vec::with_capacity(noise.len().saturating_add(clean_bytes.len()));
-            noisy.extend_from_slice(noise);
-            noisy.extend_from_slice(&clean_bytes);
-            noisy
-        }
-        FaultInjection::TruncateTail(drop_tail) => {
-            let keep = clean_bytes.len().saturating_sub(*drop_tail);
-            clean_bytes[..keep].to_vec()
-        }
-    };
-
-    Ok(EncodedFramePreview {
-        wire_bytes,
-        clean_bytes,
+    Ok(SingleCleanFrame {
+        clean_bytes: buf,
         checksum_detail,
         warnings,
     })
@@ -557,10 +928,22 @@ fn resolve_explicit_field_value(
     field: &TemplateField,
     template: &ProtocolTemplate,
     input: &TemplateEncodeInput,
+    active_spike: Option<(&str, f64)>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<ResolvedFieldValue>, String> {
+    let spike_override = active_spike.and_then(|(name, val)| (name == field.name).then_some(val));
+
     match field.role {
         FieldRole::Sequence => {
+            if let Some(spike_val) = spike_override {
+                let raw_seq = clamp_sequence_f64(field, spike_val, warnings);
+                let effective = advance_seq_mod(raw_seq, 0, template.seq_modulus);
+                return if matches!(field.data_type, FieldDataType::F32 | FieldDataType::F64) {
+                    Ok(Some(ResolvedFieldValue::Physical(effective as f64)))
+                } else {
+                    Ok(Some(ResolvedFieldValue::RawSequence(effective)))
+                };
+            }
             let skip = match input.fault {
                 FaultInjection::SkipSequence(k) => k,
                 _ => 0,
@@ -578,14 +961,7 @@ fn resolve_explicit_field_value(
             let Some(base) = base_opt else {
                 return Ok(None);
             };
-            let effective = match template.seq_modulus {
-                Some(modulus) if modulus > 0 => {
-                    let m = u128::from(modulus);
-                    let sum = u128::from(base % modulus) + u128::from(skip % modulus);
-                    (sum % m) as u64
-                }
-                _ => base.saturating_add(skip),
-            };
+            let effective = advance_seq_mod(base, skip, template.seq_modulus);
             if matches!(field.data_type, FieldDataType::F32 | FieldDataType::F64) {
                 Ok(Some(ResolvedFieldValue::Physical(effective as f64)))
             } else {
@@ -593,6 +969,9 @@ fn resolve_explicit_field_value(
             }
         }
         FieldRole::DeviceTimestampMs => {
+            if let Some(spike_val) = spike_override {
+                return Ok(Some(ResolvedFieldValue::Physical(spike_val)));
+            }
             if let Some(ts_ms) = input.device_ts_ms {
                 return Ok(Some(ResolvedFieldValue::Physical(ts_ms as f64)));
             }
@@ -608,6 +987,9 @@ fn resolve_explicit_field_value(
             Ok(None)
         }
         FieldRole::NodeId | FieldRole::MsgType | FieldRole::PlotChannel | FieldRole::Field => {
+            if let Some(spike_val) = spike_override {
+                return Ok(Some(ResolvedFieldValue::Physical(spike_val)));
+            }
             if let Some(v) = find_field_value(&input.field_values, &field.name) {
                 if !v.is_finite() {
                     return Err(format!("字段 '{}' 的物理值 {v} 非有限数值", field.name));
@@ -2142,5 +2524,530 @@ mod tests {
             e,
             DecodedEvent::WaveformBatch { channels, .. } if channels == &vec![1.0]
         )));
+    }
+
+    fn decode_all_frames(
+        template: &ProtocolTemplate,
+        wire_bytes: &[u8],
+    ) -> (Vec<DecodedEvent>, Vec<baudcraft_core::DecodedFrameRecord>) {
+        let mut codec = TemplateCodec::new(template.clone()).expect("valid template");
+        let mut events = Vec::new();
+        codec.decode(wire_bytes, 1_000_000, &mut events);
+        let frames = events
+            .iter()
+            .filter_map(|ev| match ev {
+                DecodedEvent::StructuredFrame(rec) => Some((**rec).clone()),
+                _ => None,
+            })
+            .collect();
+        (events, frames)
+    }
+
+    #[test]
+    fn test_signal_generator_triangle_sawtooth_ramp_and_deterministic_seeded_noise() {
+        // Fixed
+        for tick in 0..8 {
+            assert_eq!(
+                evaluate_signal(SignalWaveformKind::Fixed, 12.5, 9.0, 4, 45.0, 1, 0, tick),
+                12.5
+            );
+        }
+
+        // Sine anchors (period=4, base=10, amp=5, phase=0)
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sine, 10.0, 5.0, 4, 0.0, 0, 0, 0) - 10.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sine, 10.0, 5.0, 4, 0.0, 0, 0, 1) - 15.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sine, 10.0, 5.0, 4, 0.0, 0, 0, 2) - 10.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sine, 10.0, 5.0, 4, 0.0, 0, 0, 3) - 5.0).abs()
+                < 1e-12
+        );
+
+        // Square anchors (period=4, base=10, amp=5)
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Square, 10.0, 5.0, 4, 0.0, 0, 0, 0),
+            15.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Square, 10.0, 5.0, 4, 0.0, 0, 0, 1),
+            15.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Square, 10.0, 5.0, 4, 0.0, 0, 0, 2),
+            5.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Square, 10.0, 5.0, 4, 0.0, 0, 0, 3),
+            5.0
+        );
+
+        // Triangle anchors: u=0 -> base, u=0.25 -> base+amp, u=0.5 -> base, u=0.75 -> base-amp
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, 0.0, 0, 0, 0) - 10.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, 0.0, 0, 0, 1) - 15.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, 0.0, 0, 0, 2) - 10.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, 0.0, 0, 0, 3) - 5.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Triangle, 10.0, 5.0, 4, 90.0, 0, 0, 0) - 15.0)
+                .abs()
+                < 1e-12
+        );
+
+        // Sawtooth anchors: u=0 -> base-amp, u=0.5 -> base, u=0.75 -> base+0.5*amp
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sawtooth, 10.0, 5.0, 4, 0.0, 0, 0, 0) - 5.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sawtooth, 10.0, 5.0, 4, 0.0, 0, 0, 2) - 10.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Sawtooth, 10.0, 5.0, 4, 0.0, 0, 0, 3) - 12.5)
+                .abs()
+                < 1e-12
+        );
+
+        // Step anchors (consistent with SimFieldConfig::evaluate)
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 4, 0.0, 0, 0, 0),
+            10.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 4, 0.0, 0, 0, 1),
+            10.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 4, 0.0, 0, 0, 2),
+            15.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 4, 0.0, 0, 0, 3),
+            15.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 1, 0.0, 0, 0, 0),
+            10.0
+        );
+        assert_eq!(
+            evaluate_signal(SignalWaveformKind::Step, 10.0, 5.0, 1, 0.0, 0, 0, 1),
+            15.0
+        );
+
+        // Ramp monotonic linear progression
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Ramp, 10.0, 2.0, 4, 0.0, 0, 0, 0) - 10.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Ramp, 10.0, 2.0, 4, 0.0, 0, 0, 2) - 11.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (evaluate_signal(SignalWaveformKind::Ramp, 10.0, 2.0, 4, 0.0, 0, 0, 10) - 15.0).abs()
+                < 1e-12
+        );
+
+        // Deterministic seeded noise: strictly within [-1.0, 1.0], bit-identical across runs,
+        // distinct across seed/channel_id/tick, and asymmetric when seed/channel are swapped.
+        let run_a: Vec<u64> = (0..128)
+            .map(|t| {
+                let s = deterministic_noise(42, 3, t);
+                assert!(
+                    s.is_finite() && (-1.0..=1.0).contains(&s),
+                    "out of range: {s}"
+                );
+                s.to_bits()
+            })
+            .collect();
+        let run_b: Vec<u64> = (0..128)
+            .map(|t| deterministic_noise(42, 3, t).to_bits())
+            .collect();
+        assert_eq!(
+            run_a, run_b,
+            "same (seed, channel_id, tick) must be bit-identical"
+        );
+
+        let diff_seed: Vec<u64> = (0..128)
+            .map(|t| deterministic_noise(43, 3, t).to_bits())
+            .collect();
+        let diff_channel: Vec<u64> = (0..128)
+            .map(|t| deterministic_noise(42, 4, t).to_bits())
+            .collect();
+        assert_ne!(
+            run_a, diff_seed,
+            "different seeds must produce distinct sequences"
+        );
+        assert_ne!(
+            run_a, diff_channel,
+            "different channels must produce distinct sequences"
+        );
+        assert_ne!(
+            deterministic_noise(7, 11, 0).to_bits(),
+            deterministic_noise(11, 7, 0).to_bits(),
+            "swapped (seed, channel_id) must not collide"
+        );
+        assert_ne!(
+            deterministic_noise(0, 0, 0).to_bits(),
+            deterministic_noise(0, 0, 1).to_bits(),
+            "zero seed/channel must still evolve cleanly across ticks"
+        );
+
+        let noise_eval_1 = evaluate_signal(SignalWaveformKind::Noise, 20.0, 2.5, 10, 0.0, 99, 1, 5);
+        let noise_eval_2 = evaluate_signal(SignalWaveformKind::Noise, 20.0, 2.5, 10, 0.0, 99, 1, 5);
+        assert_eq!(noise_eval_1.to_bits(), noise_eval_2.to_bits());
+        assert!((17.5..=22.5).contains(&noise_eval_1));
+
+        // Guard rails: period_frames == 0 and NaN/Inf inputs must never panic or yield NaN.
+        for kind in [
+            SignalWaveformKind::Fixed,
+            SignalWaveformKind::Sine,
+            SignalWaveformKind::Square,
+            SignalWaveformKind::Triangle,
+            SignalWaveformKind::Sawtooth,
+            SignalWaveformKind::Step,
+            SignalWaveformKind::Ramp,
+            SignalWaveformKind::Noise,
+        ] {
+            let v0 = evaluate_signal(kind, 5.0, 2.0, 0, 0.0, 1, 0, 0);
+            assert!(
+                v0.is_finite(),
+                "period=0 yielded non-finite for {kind:?}: {v0}"
+            );
+            let v_nan =
+                evaluate_signal(kind, f64::NAN, f64::INFINITY, 0, f64::NEG_INFINITY, 1, 0, 3);
+            assert!(
+                v_nan.is_finite(),
+                "non-finite inputs yielded non-finite for {kind:?}: {v_nan}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fault_coalesce_sticky_packs_multiple_valid_frames_and_decodes_all() {
+        let tpl = ProtocolTemplate::generic_binary_example();
+
+        // 1. CoalesceSticky { count: 3 } via encode_template_frame
+        let sticky = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("节点地址".to_string(), 2.0),
+                    ("通道 1".to_string(), 15.25),
+                    ("通道 2".to_string(), -4.50),
+                ],
+                seq: Some(10),
+                device_ts_ms: Some(1_000),
+                fault: FaultInjection::CoalesceSticky { count: 3 },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode CoalesceSticky");
+        assert!(
+            sticky.warnings.is_empty(),
+            "warnings: {:?}",
+            sticky.warnings
+        );
+        assert_eq!(sticky.wire_bytes.len(), sticky.clean_bytes.len() * 3);
+        assert!(
+            sticky.checksum_detail.contains("粘包合并 3 帧"),
+            "detail: {}",
+            sticky.checksum_detail
+        );
+
+        let (_ev, frames) = decode_all_frames(&tpl, &sticky.wire_bytes);
+        assert_eq!(frames.len(), 3, "all 3 sticky frames must decode");
+        for (idx, rec) in frames.iter().enumerate() {
+            assert_eq!(rec.checksum_ok, Some(true));
+            assert_eq!(rec.seq, Some(10 + idx as u64));
+            assert_eq!(
+                rec.device_ts_ns,
+                Some((1_000 + idx as u64 * 10) * 1_000_000)
+            );
+            assert!((rec.plot_values[0] - 15.25).abs() < 1e-9);
+            assert!((rec.plot_values[1] - (-4.50)).abs() < 1e-9);
+        }
+
+        // 2. seq_modulus wraparound across 254 -> 255 -> 0 inside a sticky burst
+        let wrap_sticky = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                seq: Some(254),
+                device_ts_ms: Some(500),
+                fault: FaultInjection::CoalesceSticky { count: 3 },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode wrapping sticky burst");
+        let (_ev_w, wrap_frames) = decode_all_frames(&tpl, &wrap_sticky.wire_bytes);
+        let seqs: Vec<Option<u64>> = wrap_frames.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![Some(254), Some(255), Some(0)]);
+        assert!(wrap_frames.iter().all(|r| r.checksum_ok == Some(true)));
+
+        // 3. Out-of-range counts clamp to 2..=5 with clear warnings
+        let clamped_low = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                seq: Some(1),
+                fault: FaultInjection::CoalesceSticky { count: 1 },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode low-clamped sticky");
+        assert!(
+            clamped_low
+                .warnings
+                .iter()
+                .any(|w| w.contains("粘包合并帧数")),
+            "expected clamp warning: {:?}",
+            clamped_low.warnings
+        );
+        assert_eq!(
+            clamped_low.wire_bytes.len(),
+            clamped_low.clean_bytes.len() * 2
+        );
+
+        let clamped_high = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                seq: Some(1),
+                fault: FaultInjection::CoalesceSticky { count: 9 },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode high-clamped sticky");
+        assert!(
+            clamped_high
+                .warnings
+                .iter()
+                .any(|w| w.contains("粘包合并帧数")),
+            "expected clamp warning: {:?}",
+            clamped_high.warnings
+        );
+        assert_eq!(
+            clamped_high.wire_bytes.len(),
+            clamped_high.clean_bytes.len() * 5
+        );
+
+        // 4. Multi-input helper `encode_coalesced_template_frames` with distinct per-frame signals
+        let inputs = vec![
+            TemplateEncodeInput {
+                field_values: vec![("通道 1".to_string(), 1.11), ("通道 2".to_string(), 2.22)],
+                seq: Some(254),
+                device_ts_ms: Some(100),
+                ..TemplateEncodeInput::default()
+            },
+            TemplateEncodeInput {
+                field_values: vec![("通道 1".to_string(), 3.33), ("通道 2".to_string(), 4.44)],
+                seq: Some(255),
+                device_ts_ms: Some(150),
+                ..TemplateEncodeInput::default()
+            },
+            TemplateEncodeInput {
+                field_values: vec![("通道 1".to_string(), 5.55), ("通道 2".to_string(), 6.66)],
+                seq: Some(0),
+                device_ts_ms: Some(200),
+                ..TemplateEncodeInput::default()
+            },
+        ];
+        let multi = encode_coalesced_template_frames(&tpl, &inputs).expect("coalesced multi");
+        assert!(multi.warnings.is_empty(), "warnings: {:?}", multi.warnings);
+        let (_ev_m, multi_frames) = decode_all_frames(&tpl, &multi.wire_bytes);
+        assert_eq!(multi_frames.len(), 3);
+        assert_eq!(multi_frames[0].seq, Some(254));
+        assert_eq!(multi_frames[1].seq, Some(255));
+        assert_eq!(multi_frames[2].seq, Some(0));
+        assert!((multi_frames[0].plot_values[0] - 1.11).abs() < 1e-9);
+        assert!((multi_frames[1].plot_values[0] - 3.33).abs() < 1e-9);
+        assert!((multi_frames[2].plot_values[0] - 5.55).abs() < 1e-9);
+        assert!(encode_coalesced_template_frames(&tpl, &[]).is_err());
+    }
+
+    #[test]
+    fn test_fault_duplicate_frame_emits_same_sequence_without_false_gap() {
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let dup = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("节点地址".to_string(), 1.0),
+                    ("通道 1".to_string(), 22.50),
+                    ("通道 2".to_string(), 44.75),
+                ],
+                seq: Some(42),
+                device_ts_ms: Some(2_000),
+                fault: FaultInjection::DuplicateFrame,
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode DuplicateFrame");
+
+        assert!(dup.warnings.is_empty(), "warnings: {:?}", dup.warnings);
+        assert_eq!(dup.wire_bytes.len(), dup.clean_bytes.len() * 2);
+        assert_eq!(
+            &dup.wire_bytes[..dup.clean_bytes.len()],
+            &dup.clean_bytes[..]
+        );
+        assert_eq!(
+            &dup.wire_bytes[dup.clean_bytes.len()..],
+            &dup.clean_bytes[..]
+        );
+        assert!(
+            dup.checksum_detail.contains("重复帧 ×2"),
+            "detail: {}",
+            dup.checksum_detail
+        );
+
+        let (_ev, frames) = decode_all_frames(&tpl, &dup.wire_bytes);
+        assert_eq!(
+            frames.len(),
+            2,
+            "duplicate fault must decode as 2 identical frames"
+        );
+        assert_eq!(frames[0].checksum_ok, Some(true));
+        assert_eq!(frames[1].checksum_ok, Some(true));
+        assert_eq!(frames[0].seq, Some(42));
+        assert_eq!(frames[1].seq, Some(42));
+        assert_eq!(frames[0].plot_values, frames[1].plot_values);
+
+        // Feed into WaveformStore and confirm NO false missing-frame gap is reported
+        assert_eq!(
+            baudcraft_core::detect_sequence_gap(42, 42, tpl.seq_modulus),
+            0
+        );
+        let mut store = baudcraft_core::WaveformStore::new(256);
+        for rec in &frames {
+            let ts = rec.device_ts_ns.unwrap_or(rec.host_rx_ns);
+            store.push_sample_with_meta(
+                ts,
+                &rec.plot_values,
+                rec.time_source,
+                rec.seq,
+                tpl.seq_modulus,
+                Some(rec.frame_id),
+            );
+        }
+        assert!(
+            store.gaps().is_empty(),
+            "duplicate sequence must not produce false gap: {:?}",
+            store.gaps()
+        );
+        assert_eq!(store.total_missing_frames(), 0);
+    }
+
+    #[test]
+    fn test_fault_data_spike_keeps_valid_crc_and_plots_anomaly_for_traceback() {
+        let tpl = ProtocolTemplate::generic_binary_example();
+
+        let spike = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("节点地址".to_string(), 1.0),
+                    ("通道 1".to_string(), 12.34),
+                    ("通道 2".to_string(), 25.00),
+                ],
+                seq: Some(77),
+                device_ts_ms: Some(3_000),
+                fault: FaultInjection::DataSpike {
+                    field_name: "通道 2".to_string(),
+                    override_value: 99.0,
+                },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode DataSpike");
+
+        assert!(spike.warnings.is_empty(), "warnings: {:?}", spike.warnings);
+        assert_eq!(spike.wire_bytes, spike.clean_bytes);
+        assert!(
+            spike.checksum_detail.contains("合法校验突跳")
+                && spike.checksum_detail.contains("通道 2=99"),
+            "detail: {}",
+            spike.checksum_detail
+        );
+
+        let (_ev, rec) = decode_single_frame(&tpl, &spike.wire_bytes);
+        let rec = rec.expect("decoded DataSpike frame");
+        assert_eq!(
+            rec.checksum_ok,
+            Some(true),
+            "DataSpike must produce 100% valid CRC"
+        );
+        assert_eq!(rec.seq, Some(77));
+        assert_eq!(rec.plot_values.len(), 2);
+        assert!((rec.plot_values[0] - 12.34).abs() < 1e-2);
+        assert!((rec.plot_values[1] - 99.0).abs() < 1e-2);
+
+        // Unknown field_name warns cleanly without panicking and preserves valid CRC
+        let unknown = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("通道 2".to_string(), 25.00)],
+                seq: Some(78),
+                fault: FaultInjection::DataSpike {
+                    field_name: "不存在字段".to_string(),
+                    override_value: 99.0,
+                },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("unknown DataSpike field warns cleanly");
+        assert!(
+            unknown.warnings.iter().any(|w| w.contains("不存在字段")),
+            "expected missing-field warning: {:?}",
+            unknown.warnings
+        );
+        let (_ev_u, rec_u) = decode_single_frame(&tpl, &unknown.wire_bytes);
+        let rec_u = rec_u.expect("decoded intact frame after unknown spike");
+        assert_eq!(rec_u.checksum_ok, Some(true));
+        assert!((rec_u.plot_values[1] - 25.00).abs() < 1e-2);
+
+        // Non-finite override_value warns cleanly without panicking and preserves valid CRC
+        let nan_spike = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("通道 2".to_string(), 25.00)],
+                seq: Some(79),
+                fault: FaultInjection::DataSpike {
+                    field_name: "通道 2".to_string(),
+                    override_value: f64::NAN,
+                },
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("NaN DataSpike warns cleanly");
+        assert!(
+            nan_spike.warnings.iter().any(|w| w.contains("非有限数值")),
+            "expected non-finite warning: {:?}",
+            nan_spike.warnings
+        );
+        let (_ev_n, rec_n) = decode_single_frame(&tpl, &nan_spike.wire_bytes);
+        let rec_n = rec_n.expect("decoded intact frame after NaN spike");
+        assert_eq!(rec_n.checksum_ok, Some(true));
+        assert!((rec_n.plot_values[1] - 25.00).abs() < 1e-2);
     }
 }

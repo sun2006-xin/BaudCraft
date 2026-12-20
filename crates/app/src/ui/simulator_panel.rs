@@ -378,6 +378,7 @@ impl SimStreamConfig {
         if self.auto_increment_seq && self.protocol_kind == ProtocolKind::CustomTemplate {
             let step = match fault {
                 FaultInjection::SkipSequence(delta) => delta.saturating_add(1),
+                FaultInjection::CoalesceSticky { count } => count.clamp(2, 5) as u64,
                 _ => 1,
             };
             let next_seq = advance_sequence(seq, step, self.template.seq_modulus);
@@ -829,6 +830,37 @@ fn apply_non_template_fault(
         FaultInjection::TruncateTail(drop_tail) => {
             let keep = clean_bytes.len().saturating_sub(*drop_tail);
             clean_bytes[..keep].to_vec()
+        }
+        FaultInjection::CoalesceSticky { count } => {
+            let effective_count = (*count).clamp(
+                baudcraft_protocols::MIN_COALESCE_STICKY_COUNT,
+                baudcraft_protocols::MAX_COALESCE_STICKY_COUNT,
+            );
+            if *count != effective_count {
+                warnings.push(format!(
+                    "粘包合并帧数 {count} 超出支持范围 (2..=5)，已钳位至 {effective_count}"
+                ));
+            }
+            let mut sticky = Vec::with_capacity(clean_bytes.len().saturating_mul(effective_count));
+            for _ in 0..effective_count {
+                sticky.extend_from_slice(&clean_bytes);
+            }
+            checksum_detail = format!(
+                "粘包合并 {effective_count} 帧 ({} B) · {base_detail}",
+                sticky.len()
+            );
+            sticky
+        }
+        FaultInjection::DuplicateFrame => {
+            let mut dup = Vec::with_capacity(clean_bytes.len().saturating_mul(2));
+            dup.extend_from_slice(&clean_bytes);
+            dup.extend_from_slice(&clean_bytes);
+            checksum_detail = format!("重复帧 ×2 · {base_detail}");
+            dup
+        }
+        FaultInjection::DataSpike { .. } => {
+            warnings.push("合法校验突跳故障仅在自定义模板下生效".to_string());
+            clean_bytes.clone()
         }
     };
 
