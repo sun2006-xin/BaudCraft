@@ -8,7 +8,7 @@ pub const PRESET_BAUD_RATES: &[u32] = &[
     2000000, 3000000,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DataBits {
     Five,
     Six,
@@ -29,7 +29,7 @@ impl DataBits {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ParityMode {
     #[default]
     None,
@@ -37,14 +37,14 @@ pub enum ParityMode {
     Even,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum StopBitsMode {
     #[default]
     One,
     Two,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FlowControlMode {
     #[default]
     None,
@@ -52,7 +52,8 @@ pub enum FlowControlMode {
     SoftwareXonXoff,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SerialConfig {
     pub port_name: String,
     pub baud_rate: u32,
@@ -177,7 +178,7 @@ pub struct RawChunk {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ProtocolKind {
     #[default]
     Raw,
@@ -205,6 +206,59 @@ impl ProtocolKind {
             3 => Self::CustomTemplate,
             _ => Self::Raw,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSource {
+    #[default]
+    Serial,
+    Simulator,
+    Replay,
+}
+
+impl DataSource {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Serial => "真实串口",
+            Self::Simulator => "仿真模拟",
+            Self::Replay => "离线回放",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_bcrec_str(self) -> &'static str {
+        match self {
+            Self::Serial => "serial",
+            Self::Simulator => "simulator",
+            Self::Replay => "replay",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Serial => 0,
+            Self::Simulator => 1,
+            Self::Replay => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Simulator,
+            2 => Self::Replay,
+            _ => Self::Serial,
+        }
+    }
+}
+
+impl fmt::Display for DataSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
     }
 }
 

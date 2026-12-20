@@ -4,25 +4,31 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use baudcraft_core::{
-    DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES, PortInfo,
-    ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress, SerialConfig,
-    TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
+    DataSource, DecodedEvent, DecodedFrameRecord, FrameHistoryStore, MAX_TEMPLATE_JSON_BYTES,
+    PortInfo, ProtocolCodec, ProtocolKind, ProtocolTemplate, ReplayConfig, ReplayProgress,
+    SerialConfig, TerminalBuffer, TimeSource, TransportError, TransportState, WaveformStore,
 };
 use baudcraft_protocols::try_create_codec_with_template;
 use baudcraft_transports::{
     GenericTransportParts, RepaintHook, SessionCapacities, SessionEngine, SessionStatsSnapshot,
-    SimHandle, TransportParts, enumerate_serial_ports, open_replay_transport,
-    open_serial_transport, open_simulator_transport,
+    SimHandle, TransportParts, enumerate_serial_ports, load_replay_records,
+    open_replay_from_records, open_serial_transport, open_simulator_transport,
+    summarize_replay_source,
 };
 use egui::{ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{
+    AppSettings, SettingsLoadOutcome, default_settings_path, load_settings, save_settings_atomic,
+};
 
 use crate::theme::{self, ThemeMode, ThemePalette};
 use crate::ui::frame_inspector_panel::{
@@ -95,7 +101,7 @@ impl PanelTab {
 }
 
 /// One-click dockable workbench layout presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum WorkspacePreset {
     SerialOnly,
     Oscilloscope,
@@ -169,7 +175,9 @@ struct PendingOpen {
 struct PendingReplayOpen {
     attempt_id: u64,
     source_label: String,
-    rx: std::sync::mpsc::Receiver<Result<GenericTransportParts, TransportError>>,
+    rx: std::sync::mpsc::Receiver<
+        Result<(GenericTransportParts, Option<DataSource>), TransportError>,
+    >,
 }
 
 /// Main `eframe::App` state for the BaudCraft Serial Workbench.
@@ -193,6 +201,7 @@ pub struct BaudCraftApp {
     pending_replay_open: Option<PendingReplayOpen>,
     next_open_attempt_id: u64,
     replay_source_label: Option<String>,
+    replay_data_source: Option<DataSource>,
     cached_replay_progress: Option<ReplayProgress>,
     replay_loop_enabled: bool,
     replay_loop_eof_since: Option<Instant>,
@@ -216,17 +225,30 @@ pub struct BaudCraftApp {
     detached_tabs: HashSet<PanelTab>,
     active_viewports: ViewportRegistry,
     theme_mode: ThemeMode,
+    settings_path: Option<PathBuf>,
+    settings_dirty: bool,
+    last_saved_settings: AppSettings,
     app_icon: Option<Arc<egui::IconData>>,
     main_hwnd: Option<isize>,
     dwm_sync_frames_remaining: u8,
 }
 
 impl BaudCraftApp {
-    /// Creates the workbench app, installs Windows CJK fallback fonts and default Light theme,
-    /// synchronizes the Windows 11 DWM titlebar, and performs initial serial port discovery.
+    /// Creates the workbench app, loads persisted workspace settings, installs Windows CJK
+    /// fallback fonts and active theme, synchronizes the Windows 11 DWM titlebar, and performs
+    /// initial serial port discovery.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, app_icon: Option<Arc<egui::IconData>>) -> Self {
-        let theme_mode = ThemeMode::default();
+        let settings_path = default_settings_path();
+        let (loaded_settings, startup_warning) = match load_settings(&settings_path) {
+            SettingsLoadOutcome::Loaded(settings) => (settings, None),
+            SettingsLoadOutcome::Missing => (AppSettings::default(), None),
+            SettingsLoadOutcome::FallbackWithWarning { settings, warning } => {
+                (settings, Some(warning))
+            }
+        };
+
+        let theme_mode = loaded_settings.theme_mode;
         theme::install_from_creation_context(cc, theme_mode);
 
         let main_hwnd = win_dwm::extract_hwnd(cc);
@@ -239,14 +261,63 @@ impl BaudCraftApp {
                 theme_mode.to_system_theme(),
             ));
 
-        let workspace_preset = WorkspacePreset::default();
-        let active_template = ProtocolTemplate::generic_binary_example();
+        let mut app = Self::from_loaded_settings(
+            loaded_settings,
+            Some(settings_path),
+            app_icon,
+            main_hwnd,
+            // Re-sync DWM titlebar on the first two frames to guard against initial Win11 paint
+            // or async `ViewportCommand::SetTheme` overwriting caption attributes.
+            2,
+        );
+
+        app.refresh_ports();
+        if let Some(warning) = startup_warning {
+            app.status_state.notice = Some(StatusNotice::warning(warning));
+        }
+        app.last_saved_settings = app.capture_settings();
+        app.settings_dirty = false;
+        app
+    }
+
+    fn from_loaded_settings(
+        settings: AppSettings,
+        settings_path: Option<PathBuf>,
+        app_icon: Option<Arc<egui::IconData>>,
+        main_hwnd: Option<isize>,
+        dwm_sync_frames_remaining: u8,
+    ) -> Self {
+        let workspace_preset = settings.workspace_preset;
+        let active_template = settings.active_template;
         let frame_inspector_state = FrameInspectorState::from_template(&active_template);
         let simulator_state = SimulatorPanelState::from_template(&active_template);
+
+        let mut toolbar_state = ToolbarState::default();
+        toolbar_state.sync_baud_from_config(settings.serial_config.baud_rate);
+        toolbar_state.dtr_active = settings.serial_config.initial_dtr;
+        toolbar_state.rts_active = settings.serial_config.initial_rts;
+
+        let terminal_state = TerminalPanelState {
+            display_mode: settings.terminal_display_mode,
+            show_timestamp: settings.terminal_show_timestamp,
+            auto_scroll: settings.terminal_auto_scroll,
+            ..TerminalPanelState::default()
+        };
+
+        let mut history = settings.send_history;
+        history.truncate(MAX_SEND_HISTORY);
+        let send_state = SendPanelState {
+            mode: settings.send_mode,
+            line_ending: settings.send_line_ending,
+            history,
+            macro_library: settings.macro_library,
+            ..SendPanelState::default()
+        };
+
         let mut app = Self {
             app_mode: AppTransportMode::default(),
-            config: SerialConfig::default(),
-            protocol_kind: ProtocolKind::default(),
+            config: settings.serial_config,
+            protocol_kind: settings.protocol_kind,
             active_template,
             last_waveform_protocol: None,
             waveform_origin_ns: None,
@@ -263,6 +334,7 @@ impl BaudCraftApp {
             pending_replay_open: None,
             next_open_attempt_id: 1,
             replay_source_label: None,
+            replay_data_source: None,
             cached_replay_progress: None,
             replay_loop_enabled: false,
             replay_loop_eof_since: None,
@@ -270,9 +342,9 @@ impl BaudCraftApp {
             waveform_store: WaveformStore::default(),
             frame_history: FrameHistoryStore::default(),
             selected_frame_id: None,
-            toolbar_state: ToolbarState::default(),
-            terminal_state: TerminalPanelState::default(),
-            send_state: SendPanelState::default(),
+            toolbar_state,
+            terminal_state,
+            send_state,
             simulator_state,
             oscilloscope_state: OscilloscopeState::new(),
             frame_inspector_state,
@@ -285,16 +357,69 @@ impl BaudCraftApp {
             dock_state: build_dock_preset(workspace_preset),
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
-            theme_mode,
+            theme_mode: settings.theme_mode,
+            settings_path,
+            settings_dirty: false,
+            last_saved_settings: AppSettings::default(),
             app_icon,
             main_hwnd,
-            // Re-sync DWM titlebar on the first two frames to guard against initial Win11 paint
-            // or async `ViewportCommand::SetTheme` overwriting caption attributes.
-            dwm_sync_frames_remaining: 2,
+            dwm_sync_frames_remaining,
         };
-
-        app.refresh_ports();
+        app.last_saved_settings = app.capture_settings();
         app
+    }
+
+    /// Captures a serializable snapshot of all persisted workspace settings.
+    #[must_use]
+    pub fn capture_settings(&self) -> AppSettings {
+        let mut send_history = self.send_state.history.clone();
+        send_history.truncate(MAX_SEND_HISTORY);
+        AppSettings {
+            schema_version: crate::settings::SETTINGS_SCHEMA_VERSION,
+            theme_mode: self.theme_mode,
+            workspace_preset: self.workspace_preset,
+            serial_config: self.config.clone(),
+            protocol_kind: self.protocol_kind,
+            active_template: self.active_template.clone(),
+            terminal_display_mode: self.terminal_state.display_mode,
+            terminal_show_timestamp: self.terminal_state.show_timestamp,
+            terminal_auto_scroll: self.terminal_state.auto_scroll,
+            send_mode: self.send_state.mode,
+            send_line_ending: self.send_state.line_ending,
+            send_history,
+            macro_library: self.send_state.macro_library.clone(),
+        }
+    }
+
+    /// Persists workspace settings atomically when a `settings_path` is configured.
+    fn persist_settings_if_configured(&mut self) {
+        let Some(ref path) = self.settings_path else {
+            return;
+        };
+        let current = self.capture_settings();
+        match save_settings_atomic(path, &current) {
+            Ok(()) => {
+                self.last_saved_settings = current;
+                self.settings_dirty = false;
+            }
+            Err(err) => {
+                self.settings_dirty = true;
+                self.status_state.notice =
+                    Some(StatusNotice::warning(format!("保存工作区配置失败: {err}")));
+            }
+        }
+    }
+
+    /// Persists workspace settings only if marked dirty or if any persisted field changed
+    /// since the last load/save (so untouched corrupt files are never blindly overwritten).
+    fn persist_settings_if_changed(&mut self) {
+        if self.settings_path.is_none() {
+            return;
+        }
+        let current = self.capture_settings();
+        if self.settings_dirty || current != self.last_saved_settings {
+            self.persist_settings_if_configured();
+        }
     }
 
     /// Switches the active workbench theme, updating `egui` styles, native viewport theme commands
@@ -311,6 +436,8 @@ impl BaudCraftApp {
         }
         win_dwm::sync_current_thread_windows_titlebar_theme(mode);
         self.dwm_sync_frames_remaining = 2;
+        self.settings_dirty = true;
+        self.persist_settings_if_configured();
         self.request_repaint_all_viewports(ctx);
     }
 
@@ -459,6 +586,7 @@ impl BaudCraftApp {
         self.pending_open = None;
         self.pending_replay_open = None;
         self.replay_source_label = None;
+        self.replay_data_source = None;
         self.cached_replay_progress = None;
         self.toolbar_state.replay_seek_draft = None;
         self.shutdown_active_session();
@@ -549,6 +677,7 @@ impl BaudCraftApp {
         self.pending_replay_open = None;
         self.shutdown_active_session();
         self.replay_source_label = None;
+        self.replay_data_source = None;
         self.cached_replay_progress = None;
         self.toolbar_state.replay_seek_draft = None;
         self.transport_state = TransportState::Disconnected;
@@ -585,8 +714,12 @@ impl BaudCraftApp {
         let (parts, sim_handle) = open_simulator_transport();
         sim_handle.set_tx_loopback(self.simulator_state.tx_loopback);
 
-        let session =
-            SessionEngine::spawn_with_controls_and_log(parts, SessionCapacities::default(), None);
+        let session = SessionEngine::spawn_with_controls_log_and_source(
+            parts,
+            SessionCapacities::default(),
+            None,
+            DataSource::Simulator,
+        );
         session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
 
         let mut protocol_apply_err: Option<String> = None;
@@ -1017,6 +1150,7 @@ impl BaudCraftApp {
         self.pending_replay_open = None;
         self.shutdown_active_session();
         self.replay_source_label = None;
+        self.replay_data_source = None;
         self.cached_replay_progress = None;
         self.toolbar_state.replay_seek_draft = None;
         self.transport_state = TransportState::Disconnected;
@@ -1044,7 +1178,15 @@ impl BaudCraftApp {
         match thread::Builder::new()
             .name("baudcraft-load-replay".to_string())
             .spawn(move || {
-                let outcome = open_replay_transport(&replay_cfg);
+                let outcome = replay_cfg
+                    .validate()
+                    .and_then(|()| {
+                        load_replay_records(Path::new(replay_cfg.path.trim()), &replay_cfg)
+                    })
+                    .and_then(|records| {
+                        let source = summarize_replay_source(&records);
+                        open_replay_from_records(records, &replay_cfg).map(|parts| (parts, source))
+                    });
                 if let Err(send_err) = tx.send(outcome) {
                     drop(send_err);
                 }
@@ -1071,6 +1213,7 @@ impl BaudCraftApp {
         ctx: &egui::Context,
         source_label: String,
         parts: GenericTransportParts,
+        replay_data_source: Option<DataSource>,
         auto_play: bool,
     ) {
         self.pending_open = None;
@@ -1080,7 +1223,12 @@ impl BaudCraftApp {
         self.terminal_buffer.clear();
         self.terminal_state.selection.clear();
 
-        let session = SessionEngine::spawn_with_controls_default(parts);
+        let session = SessionEngine::spawn_with_controls_log_and_source(
+            parts,
+            SessionCapacities::default(),
+            None,
+            DataSource::Replay,
+        );
         session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
 
         let mut protocol_apply_err: Option<String> = None;
@@ -1109,6 +1257,7 @@ impl BaudCraftApp {
         }
 
         self.replay_source_label = Some(source_label.clone());
+        self.replay_data_source = replay_data_source;
         self.toolbar_state.replay_seek_draft = None;
         self.session = Some(session);
         self.transport_state = TransportState::Connected;
@@ -1180,6 +1329,7 @@ impl BaudCraftApp {
         self.pending_replay_open = None;
         self.shutdown_active_session();
         self.replay_source_label = None;
+        self.replay_data_source = None;
         self.cached_replay_progress = None;
         self.toolbar_state.replay_seek_draft = None;
         self.transport_state = TransportState::Disconnected;
@@ -1244,6 +1394,8 @@ impl BaudCraftApp {
                 "{base_notice}，但已暂停连续仿真：{stream_err}"
             ))),
         };
+        self.settings_dirty = true;
+        self.persist_settings_if_configured();
     }
 
     fn import_template_json(&mut self, path: PathBuf) {
@@ -1542,6 +1694,7 @@ impl BaudCraftApp {
             self.cached_periodic_running = false;
             self.cached_is_logging = false;
             self.cached_replay_progress = None;
+            self.replay_data_source = None;
             self.replay_loop_enabled = false;
             self.replay_loop_eof_since = None;
             self.transport_state = if was_non_serial_session {
@@ -1563,7 +1716,12 @@ impl BaudCraftApp {
             match pending.rx.try_recv() {
                 Ok(Ok((opened_cfg, parts))) => {
                     self.pending_open = None;
-                    let session = SessionEngine::spawn_default(parts);
+                    let session = SessionEngine::spawn_with_controls_log_and_source(
+                        parts.into(),
+                        SessionCapacities::default(),
+                        None,
+                        DataSource::Serial,
+                    );
                     session.set_repaint_hook(Some(self.build_repaint_hook(ctx)));
                     let mut protocol_apply_err: Option<String> = None;
                     if self.protocol_kind != ProtocolKind::Raw {
@@ -1603,6 +1761,8 @@ impl BaudCraftApp {
                             self.config.port_name, self.config.baud_rate
                         )))
                     };
+                    self.settings_dirty = true;
+                    self.persist_settings_if_configured();
                     self.request_repaint_all_viewports(ctx);
                 }
                 Ok(Err(err)) => {
@@ -1634,9 +1794,9 @@ impl BaudCraftApp {
             let attempt_id = pending.attempt_id;
             let source_label = pending.source_label.clone();
             match pending.rx.try_recv() {
-                Ok(Ok(parts)) => {
+                Ok(Ok((parts, replay_source))) => {
                     self.pending_replay_open = None;
-                    self.activate_replay_session(ctx, source_label, parts, true);
+                    self.activate_replay_session(ctx, source_label, parts, replay_source, true);
                 }
                 Ok(Err(err)) => {
                     self.pending_replay_open = None;
@@ -1696,6 +1856,8 @@ impl BaudCraftApp {
                             Ok(()) => {
                                 self.toolbar_state.dtr_active = level;
                                 self.config.initial_dtr = level;
+                                self.settings_dirty = true;
+                                self.persist_settings_if_configured();
                             }
                             Err(err) => {
                                 self.status_state.notice = Some(StatusNotice::error(format!(
@@ -1712,6 +1874,8 @@ impl BaudCraftApp {
                             Ok(()) => {
                                 self.toolbar_state.rts_active = level;
                                 self.config.initial_rts = level;
+                                self.settings_dirty = true;
+                                self.persist_settings_if_configured();
                             }
                             Err(err) => {
                                 self.status_state.notice = Some(StatusNotice::error(format!(
@@ -1731,6 +1895,8 @@ impl BaudCraftApp {
                                 self.status_state.notice = Some(StatusNotice::info(format!(
                                     "波特率已热更新为 {baud} bps"
                                 )));
+                                self.settings_dirty = true;
+                                self.persist_settings_if_configured();
                             }
                             Err(err) => {
                                 self.status_state.notice = Some(StatusNotice::error(format!(
@@ -1942,6 +2108,8 @@ impl BaudCraftApp {
                                         "解码协议已热切换为 {proto_label}，但已暂停连续仿真：{stream_err}"
                                     ))),
                                 };
+                                self.settings_dirty = true;
+                                self.persist_settings_if_configured();
                             }
                             Err(err) => {
                                 if let Some(ref session) = self.session {
@@ -1977,6 +2145,8 @@ impl BaudCraftApp {
                 "已预设解码协议为 {}（打开串口或回放后自动生效）",
                 protocol_kind_label(kind)
             )));
+            self.settings_dirty = true;
+            self.persist_settings_if_configured();
         }
     }
 
@@ -1987,6 +2157,8 @@ impl BaudCraftApp {
                 .unregister(tab.secondary_viewport_id());
         }
         self.dock_state = build_dock_preset(preset);
+        self.settings_dirty = true;
+        self.persist_settings_if_configured();
     }
 
     fn handle_oscilloscope_actions(
@@ -2073,6 +2245,8 @@ impl BaudCraftApp {
                                 &raw_input,
                                 MAX_SEND_HISTORY,
                             );
+                            self.settings_dirty = true;
+                            self.persist_settings_if_configured();
                         } else {
                             self.status_state.notice = Some(StatusNotice::warning(
                                 "发送失败：发送队列已满或会话已断开，请检查设备流控状态",
@@ -2101,6 +2275,8 @@ impl BaudCraftApp {
                                 self.status_state.notice = Some(StatusNotice::info(format!(
                                     "已启动定时发送 (周期 {interval_ms} ms)"
                                 )));
+                                self.settings_dirty = true;
+                                self.persist_settings_if_configured();
                             }
                             Err(err) => {
                                 self.status_state.notice =
@@ -2331,6 +2507,7 @@ impl BaudCraftApp {
 
 impl Drop for BaudCraftApp {
     fn drop(&mut self) {
+        self.persist_settings_if_changed();
         self.shutdown_active_session();
     }
 }
@@ -2431,6 +2608,7 @@ impl eframe::App for BaudCraftApp {
                     sim_view: sim_view_after,
                     replay_loading: self.pending_replay_open.is_some(),
                     replay_progress: self.cached_replay_progress,
+                    replay_data_source: self.replay_data_source,
                 };
                 render_status_bar(ui, &mut self.status_state, &snapshot, &palette)
             })
@@ -2506,6 +2684,7 @@ impl eframe::App for BaudCraftApp {
     }
 
     fn on_exit(&mut self) {
+        self.persist_settings_if_changed();
         self.shutdown_active_session();
     }
 }
@@ -2823,7 +3002,7 @@ mod tests {
 
     use baudcraft_core::ReplayRecord;
     use baudcraft_protocols::{FaultInjection, TemplateEncodeInput, encode_template_frame};
-    use baudcraft_transports::{LogSinkConfig, MockTransport, open_replay_from_records};
+    use baudcraft_transports::{LogSinkConfig, MockTransport};
 
     use super::*;
     use crate::ui::simulator_panel::SimFaultSelection;
@@ -2880,6 +3059,7 @@ mod tests {
                 records.push(ReplayRecord {
                     offset_ns: (seq - 1) * INTERVAL_NS,
                     data: encoded.wire_bytes,
+                    source: None,
                 });
             }
             Ok(records)
@@ -2922,7 +3102,7 @@ mod tests {
                 self.apply_workspace_preset(WorkspacePreset::Workbench);
             }
 
-            self.activate_replay_session(ctx, "离线录制测试流".to_string(), parts, true);
+            self.activate_replay_session(ctx, "离线录制测试流".to_string(), parts, None, true);
         }
     }
 
@@ -2953,6 +3133,7 @@ mod tests {
             pending_replay_open: None,
             next_open_attempt_id: 1,
             replay_source_label: None,
+            replay_data_source: None,
             cached_replay_progress: None,
             replay_loop_enabled: false,
             replay_loop_eof_since: None,
@@ -2976,6 +3157,9 @@ mod tests {
             detached_tabs: HashSet::new(),
             active_viewports: ViewportRegistry::new(),
             theme_mode: ThemeMode::Light,
+            settings_path: None,
+            settings_dirty: false,
+            last_saved_settings: AppSettings::default(),
             app_icon: None,
             main_hwnd: None,
             dwm_sync_frames_remaining: 0,
@@ -3760,6 +3944,7 @@ mod tests {
                                 sim_view: app.simulator_toolbar_view(),
                                 replay_loading: app.pending_replay_open.is_some(),
                                 replay_progress: app.cached_replay_progress,
+                                replay_data_source: app.replay_data_source,
                             };
                             render_status_bar(ui, &mut app.status_state, &snapshot, &palette)
                         })
@@ -4693,6 +4878,7 @@ mod tests {
                         sim_view: app.simulator_toolbar_view(),
                         replay_loading: app.pending_replay_open.is_some(),
                         replay_progress: app.cached_replay_progress,
+                        replay_data_source: app.replay_data_source,
                     };
                     let actions = render_status_bar(ui, &mut app.status_state, &snapshot, &palette);
                     assert!(actions.is_empty());
@@ -5560,10 +5746,12 @@ mod tests {
             ReplayRecord {
                 offset_ns: 0,
                 data: encode_frame(37, 0, 22.0, 52.0),
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 1_000_000,
                 data: encode_frame(38, 15_000, 23.0, 53.0),
+                source: None,
             },
         ];
         let replay_parts = open_replay_from_records(
@@ -5577,7 +5765,13 @@ mod tests {
         .expect("open replay records");
         app.app_mode = AppTransportMode::Replay;
         app.protocol_kind = ProtocolKind::CustomTemplate;
-        app.activate_replay_session(&ctx, "epoch-switch-test".to_string(), replay_parts, true);
+        app.activate_replay_session(
+            &ctx,
+            "epoch-switch-test".to_string(),
+            replay_parts,
+            None,
+            true,
+        );
 
         let d3 = Instant::now() + Duration::from_secs(2);
         while app.waveform_store.len() < 2 && Instant::now() < d3 {
@@ -5684,5 +5878,214 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn test_app_applies_loaded_settings_and_persists_on_save_without_touching_global_appdata() {
+        use baudcraft_core::{
+            DataBits, DisplayMode, FlowControlMode, MacroCommand, MacroGroup, MacroLibrary,
+            MacroLineEnding, MacroSendMode, ParityMode, StopBitsMode,
+        };
+
+        use crate::ui::send_panel::{LineEnding, SendMode};
+        use crate::ui::status_bar::NoticeSeverity;
+
+        // 1. Default test helper must stay 100% hermetic (`settings_path == None`)
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let hermetic_app = new_headless_app_with_session(session);
+        assert!(
+            hermetic_app.settings_path.is_none(),
+            "test constructor must never bind global %APPDATA% settings path"
+        );
+        drop(hermetic_app);
+
+        // 2. Prepare an isolated temporary settings file
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "baudcraft_app_settings_{}_{nanos}",
+            std::process::id()
+        ));
+        let settings_path = temp_dir.join("settings.json");
+
+        let mut custom_tpl = ProtocolTemplate::generic_binary_example();
+        custom_tpl.name = "自定义产线模板".to_string();
+        custom_tpl.header = vec![0x5A, 0xA5];
+
+        let mut macros = MacroLibrary::default_starter();
+        macros.groups.push(MacroGroup {
+            name: "测试组".to_string(),
+            commands: vec![MacroCommand {
+                id: "cmd-reset".to_string(),
+                name: "软复位".to_string(),
+                payload: "RST".to_string(),
+                mode: MacroSendMode::Ascii,
+                line_ending: MacroLineEnding::CrLf,
+                shortcut: Some("Alt+8".to_string()),
+                note: "发送复位指令".to_string(),
+            }],
+        });
+
+        let initial = AppSettings {
+            schema_version: crate::settings::SETTINGS_SCHEMA_VERSION,
+            theme_mode: ThemeMode::Dark,
+            workspace_preset: WorkspacePreset::SerialOnly,
+            serial_config: SerialConfig {
+                port_name: "COM11".to_string(),
+                baud_rate: 460_800,
+                data_bits: DataBits::Eight,
+                parity: ParityMode::Odd,
+                stop_bits: StopBitsMode::Two,
+                flow_control: FlowControlMode::SoftwareXonXoff,
+                initial_dtr: true,
+                initial_rts: true,
+            },
+            protocol_kind: ProtocolKind::CustomTemplate,
+            active_template: custom_tpl.clone(),
+            terminal_display_mode: DisplayMode::Hex,
+            terminal_show_timestamp: false,
+            terminal_auto_scroll: false,
+            send_mode: SendMode::Hex,
+            send_line_ending: LineEnding::None,
+            send_history: vec!["AA 55".to_string(), "01 03".to_string()],
+            macro_library: macros.clone(),
+        };
+        save_settings_atomic(&settings_path, &initial).expect("write initial temp settings");
+
+        let loaded = match load_settings(&settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected Loaded, got {other:?}"),
+        };
+        let mut app =
+            BaudCraftApp::from_loaded_settings(loaded, Some(settings_path.clone()), None, None, 0);
+
+        // Verify all loaded settings propagated into app & child panel states
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+        assert_eq!(app.workspace_preset, WorkspacePreset::SerialOnly);
+        assert!(!dock_contains_tab(&app.dock_state, PanelTab::Oscilloscope));
+        assert_eq!(app.config.port_name, "COM11");
+        assert_eq!(app.config.baud_rate, 460_800);
+        assert_eq!(app.toolbar_state.baud_input, "460800");
+        assert!(app.toolbar_state.dtr_active);
+        assert!(app.toolbar_state.rts_active);
+        assert_eq!(app.protocol_kind, ProtocolKind::CustomTemplate);
+        assert_eq!(app.active_template, custom_tpl);
+        assert_eq!(app.frame_inspector_state.draft_name, "自定义产线模板");
+        assert_eq!(app.terminal_state.display_mode, DisplayMode::Hex);
+        assert!(!app.terminal_state.show_timestamp);
+        assert!(!app.terminal_state.auto_scroll);
+        assert_eq!(app.send_state.mode, SendMode::Hex);
+        assert_eq!(app.send_state.line_ending, LineEnding::None);
+        assert_eq!(app.send_state.history, vec!["AA 55", "01 03"]);
+        assert_eq!(app.send_state.macro_library, macros);
+
+        // Mutate workspace settings & verify persistence on save/drop writes to the isolated path
+        let ctx = egui::Context::default();
+        app.set_theme_mode(&ctx, ThemeMode::Light);
+        app.apply_workspace_preset(WorkspacePreset::Workbench);
+        app.terminal_state.show_timestamp = true;
+        app.send_state.history.insert(0, "DE AD BE EF".to_string());
+        drop(app);
+
+        let reloaded = match load_settings(&settings_path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!("expected reloaded settings, got {other:?}"),
+        };
+        assert_eq!(reloaded.theme_mode, ThemeMode::Light);
+        assert_eq!(reloaded.workspace_preset, WorkspacePreset::Workbench);
+        assert!(reloaded.terminal_show_timestamp);
+        assert_eq!(reloaded.send_history[0], "DE AD BE EF");
+
+        // 3. Corrupt file fallback must warn and NEVER clobber the broken file if user makes no edits
+        let corrupt_path = temp_dir.join("corrupt.json");
+        let broken_text = "{ invalid json";
+        std::fs::write(&corrupt_path, broken_text).expect("write corrupt settings");
+        let (fallback_settings, warning) = match load_settings(&corrupt_path) {
+            SettingsLoadOutcome::FallbackWithWarning { settings, warning } => (settings, warning),
+            other => panic!("expected FallbackWithWarning, got {other:?}"),
+        };
+        let mut corrupt_app = BaudCraftApp::from_loaded_settings(
+            fallback_settings,
+            Some(corrupt_path.clone()),
+            None,
+            None,
+            0,
+        );
+        corrupt_app.status_state.notice = Some(StatusNotice::warning(warning));
+        assert_eq!(
+            corrupt_app.status_state.notice.as_ref().map(|n| n.severity),
+            Some(NoticeSeverity::Warning)
+        );
+        drop(corrupt_app);
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).expect("corrupt file must remain intact"),
+            broken_text
+        );
+
+        std::fs::remove_dir_all(&temp_dir).expect("clean up temp settings dir");
+    }
+
+    #[test]
+    fn test_simulator_bcrec_capture_and_replay_preserves_simulator_data_source() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let bcrec_path = std::env::temp_dir().join(format!(
+            "baudcraft_sim_provenance_{}_{nanos}.bcrec",
+            std::process::id()
+        ));
+
+        let ctx = egui::Context::default();
+        let mut app =
+            BaudCraftApp::from_loaded_settings(AppSettings::default(), None, None, None, 0);
+        app.switch_transport_mode(&ctx, AppTransportMode::Simulator);
+        assert_eq!(
+            app.session.as_ref().map(SessionEngine::data_source),
+            Some(DataSource::Simulator)
+        );
+
+        app.handle_status_actions(
+            &ctx,
+            vec![StatusBarAction::StartLogging {
+                path: bcrec_path.clone(),
+                format: DiskLogFormat::StructuredRec,
+            }],
+        );
+        assert!(app.cached_is_logging);
+
+        app.inject_current_simulator_frame(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.cached_stats.rx_bytes == 0 && Instant::now() < deadline {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.cached_stats.rx_bytes > 0);
+        app.handle_status_actions(&ctx, vec![StatusBarAction::StopLogging]);
+        assert!(!app.cached_is_logging);
+
+        let content = std::fs::read_to_string(&bcrec_path).expect("read simulator .bcrec");
+        assert!(
+            content.contains("\"src\":\"simulator\""),
+            "simulator capture must tag src=simulator: {content}"
+        );
+
+        // Open the captured .bcrec in Replay mode and verify replay_data_source == Some(Simulator)
+        app.initiate_open_replay_file(&ctx, bcrec_path.clone());
+        let load_deadline = Instant::now() + Duration::from_secs(2);
+        while app.pending_replay_open.is_some() && Instant::now() < load_deadline {
+            app.poll_session(&ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.pending_replay_open.is_none());
+        assert_eq!(app.replay_data_source, Some(DataSource::Simulator));
+
+        app.close_replay_session();
+        assert_eq!(app.replay_data_source, None);
+
+        std::fs::remove_file(&bcrec_path).expect("remove temp simulator .bcrec");
     }
 }

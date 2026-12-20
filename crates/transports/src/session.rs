@@ -11,9 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baudcraft_core::{
-    DecodedEvent, Direction, ProtocolCodec, ProtocolKind, RawChunk, ReplayControl, SerialControl,
-    TransportCanceller, TransportError, TransportReader, TransportState, TransportWriter,
-    format_timestamp_prefix,
+    DataSource, DecodedEvent, Direction, ProtocolCodec, ProtocolKind, RawChunk, ReplayControl,
+    SerialControl, TransportCanceller, TransportError, TransportReader, TransportState,
+    TransportWriter, format_timestamp_prefix,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use spin_sleep::SpinSleeper;
@@ -199,7 +199,7 @@ impl ActiveSink {
         }
     }
 
-    fn write_chunk(&mut self, chunk: &RawChunk) -> Result<(), TransportError> {
+    fn write_chunk(&mut self, chunk: &RawChunk, source: DataSource) -> Result<(), TransportError> {
         let result = match self.kind {
             ActiveSinkKind::RawBinary => {
                 if chunk.direction != Direction::Rx {
@@ -225,9 +225,10 @@ impl ActiveSink {
                     Direction::Rx => "Rx",
                     Direction::Tx => "Tx",
                 };
+                let src = source.as_bcrec_str();
                 write!(
                     self.writer,
-                    "{{\"ts_ns\":{},\"dir\":\"{dir}\",\"hex\":\"",
+                    "{{\"ts_ns\":{},\"dir\":\"{dir}\",\"src\":\"{src}\",\"hex\":\"",
                     chunk.timestamp_ns
                 )
                 .and_then(|()| write_compact_hex_upper(&mut self.writer, &chunk.data))
@@ -373,6 +374,7 @@ struct SessionShared {
     rx_rate: Mutex<SlidingRateWindow>,
     tx_rate: Mutex<SlidingRateWindow>,
     log_mode: AtomicU8,
+    data_source: AtomicU8,
     active_protocol: AtomicU8,
     active_codec_gen: AtomicU64,
     shutting_down: AtomicBool,
@@ -386,7 +388,11 @@ struct SessionShared {
 }
 
 impl SessionShared {
-    fn new(state_tx: Sender<TransportState>, initial_log_mode: u8) -> Self {
+    fn new(
+        state_tx: Sender<TransportState>,
+        initial_log_mode: u8,
+        data_source: DataSource,
+    ) -> Self {
         let epoch_instant = Instant::now();
         let epoch_wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -408,6 +414,7 @@ impl SessionShared {
             rx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             tx_rate: Mutex::new(SlidingRateWindow::new(epoch_instant)),
             log_mode: AtomicU8::new(initial_log_mode),
+            data_source: AtomicU8::new(data_source.as_u8()),
             active_protocol: AtomicU8::new(ProtocolKind::Raw.as_u8()),
             active_codec_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
@@ -425,6 +432,14 @@ impl SessionShared {
 
     fn set_log_mode(&self, mode: u8) {
         self.log_mode.store(mode, Ordering::Release);
+    }
+
+    fn data_source(&self) -> DataSource {
+        DataSource::from_u8(self.data_source.load(Ordering::Acquire))
+    }
+
+    fn set_data_source(&self, source: DataSource) {
+        self.data_source.store(source.as_u8(), Ordering::Release);
     }
 
     fn active_protocol(&self) -> ProtocolKind {
@@ -775,11 +790,25 @@ impl SessionEngine {
     }
 
     /// Spawns a session engine with generalized transport parts, explicit capacities, and optional log sink.
+    ///
+    /// Defaults the recorded data source provenance to [`DataSource::Serial`].
     #[must_use]
     pub fn spawn_with_controls_and_log(
         parts: GenericTransportParts,
         caps: SessionCapacities,
         log_sink: Option<LogSinkConfig>,
+    ) -> Self {
+        Self::spawn_with_controls_log_and_source(parts, caps, log_sink, DataSource::Serial)
+    }
+
+    /// Spawns a session engine with generalized transport parts, explicit capacities, optional log
+    /// sink, and explicit [`DataSource`] provenance recorded in `.bcrec` captures.
+    #[must_use]
+    pub fn spawn_with_controls_log_and_source(
+        parts: GenericTransportParts,
+        caps: SessionCapacities,
+        log_sink: Option<LogSinkConfig>,
+        data_source: DataSource,
     ) -> Self {
         let GenericTransportParts {
             reader,
@@ -818,7 +847,7 @@ impl SessionEngine {
         }
 
         let initial_mode = initial_sink.as_ref().map_or(LOG_MODE_OFF, ActiveSink::mode);
-        let shared = Arc::new(SessionShared::new(state_tx, initial_mode));
+        let shared = Arc::new(SessionShared::new(state_tx, initial_mode, data_source));
         shared.emit_state(TransportState::Connected);
         if let Some(err) = initial_open_error {
             shared.record_log_error(err);
@@ -884,6 +913,17 @@ impl SessionEngine {
         log_sink: Option<LogSinkConfig>,
     ) -> Self {
         Self::spawn_with_controls_and_log(parts.into(), caps, log_sink)
+    }
+
+    /// Returns the active [`DataSource`] provenance tagged on `.bcrec` recordings.
+    #[must_use]
+    pub fn data_source(&self) -> DataSource {
+        self.shared.data_source()
+    }
+
+    /// Updates the [`DataSource`] provenance tagged on subsequent `.bcrec` recordings.
+    pub fn set_data_source(&self, source: DataSource) {
+        self.shared.set_data_source(source);
     }
 
     /// Non-blockingly pops the next queued RX or TX-echo [`RawChunk`] for UI display.
@@ -1848,7 +1888,7 @@ fn spawn_logger_thread(
                 match msg {
                     LogMsg::Chunk(chunk) => {
                         if let Some(sink) = active_sink.as_mut()
-                            && let Err(err) = sink.write_chunk(&chunk)
+                            && let Err(err) = sink.write_chunk(&chunk, shared.data_source())
                         {
                             shared.record_log_error(err);
                             active_sink = None;
@@ -3750,8 +3790,62 @@ mod tests {
         assert!(loaded.windows(2).all(|w| w[0].offset_ns <= w[1].offset_ns));
         for (rec, exp) in loaded.iter().zip(expected_rx.iter()) {
             assert_eq!(&rec.data, exp);
+            assert_eq!(rec.source, Some(DataSource::Serial));
         }
 
         remove_temp_file_if_exists(&temp_rec);
+    }
+
+    #[test]
+    fn test_session_structured_rec_writes_simulator_and_serial_source_provenance() {
+        use baudcraft_core::ReplayConfig;
+
+        for (tag, source, expected_src_field) in [
+            ("serial", DataSource::Serial, "\"src\":\"serial\""),
+            ("simulator", DataSource::Simulator, "\"src\":\"simulator\""),
+        ] {
+            let temp_rec = unique_temp_path(&format!("session_provenance_{tag}.bcrec"));
+            remove_temp_file_if_exists(&temp_rec);
+
+            let (parts, harness) = MockTransport::new_pair();
+            let session = SessionEngine::spawn_with_controls_log_and_source(
+                parts.into(),
+                SessionCapacities::default(),
+                Some(LogSinkConfig::StructuredRec(temp_rec.clone())),
+                source,
+            );
+            assert_eq!(session.data_source(), source);
+
+            assert!(session.send_bytes(vec![0xDE, 0xAD]));
+            harness.inject_rx(&[0xAA, 0x55, 0x01]);
+            thread::sleep(Duration::from_millis(2));
+            harness.inject_rx(&[0xAA, 0x55, 0x02]);
+
+            assert!(wait_until(Duration::from_secs(1), || {
+                let s = session.stats();
+                s.rx_bytes == 6 && s.tx_bytes == 2
+            }));
+            session.shutdown_and_flush();
+            assert_eq!(session.log_errors(), 0);
+
+            let raw_text = std::fs::read_to_string(&temp_rec).expect("read .bcrec");
+            let lines: Vec<&str> = raw_text.lines().collect();
+            assert_eq!(lines.len(), 3, "expected 1 Tx + 2 Rx lines:\n{raw_text}");
+            for line in &lines {
+                assert!(
+                    line.contains(expected_src_field),
+                    "expected {expected_src_field} in line: {line}"
+                );
+            }
+
+            let loaded = crate::load_replay_records(&temp_rec, &ReplayConfig::default())
+                .expect("load recorded .bcrec");
+            assert_eq!(loaded.len(), 2);
+            assert_eq!(loaded[0].source, Some(source));
+            assert_eq!(loaded[1].source, Some(source));
+            assert_eq!(crate::summarize_replay_source(&loaded), Some(source));
+
+            remove_temp_file_if_exists(&temp_rec);
+        }
     }
 }

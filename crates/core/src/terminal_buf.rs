@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::hex::format_hex_upper;
 use crate::types::{Direction, RawChunk};
 
@@ -8,7 +10,7 @@ pub const DEFAULT_MAX_LINES: usize = 50_000;
 pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DisplayMode {
     #[default]
     Ascii,

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use baudcraft_core::{
-    DataBits, ParityMode, ReplayProgress, SerialConfig, StopBitsMode, TransportState,
+    DataBits, DataSource, ParityMode, ReplayProgress, SerialConfig, StopBitsMode, TransportState,
 };
 use baudcraft_transports::{LogSinkConfig, SessionStatsSnapshot};
 use egui::{CornerRadius, RichText, Stroke, Vec2};
@@ -187,6 +187,7 @@ pub struct StatusSnapshot<'a> {
     pub sim_view: SimulatorToolbarView,
     pub replay_loading: bool,
     pub replay_progress: Option<ReplayProgress>,
+    pub replay_data_source: Option<DataSource>,
 }
 
 /// Formats a byte count using compact binary units (`B`, `KB`, `MB`, `GB`).
@@ -403,6 +404,41 @@ fn render_telemetry_section(
         }
         #[cfg(not(test))]
         drop(resp);
+
+        if snapshot.replay_progress.is_some()
+            && let Some(src) = snapshot.replay_data_source
+        {
+            let (badge_text, badge_color, badge_hover) = match src {
+                DataSource::Simulator => (
+                    "仿真录制回放",
+                    palette.tx_amber,
+                    "当前回放的 .bcrec 录制文件来源于内置虚拟模拟串口（非真实硬件采集）",
+                ),
+                DataSource::Serial => (
+                    "实测录制回放",
+                    palette.rx_green,
+                    "当前回放的 .bcrec 录制文件来源于真实物理串口采集",
+                ),
+                DataSource::Replay => (
+                    "二次回放录制",
+                    palette.text_muted,
+                    "当前回放的 .bcrec 录制文件是在离线回放期间二次录制的",
+                ),
+            };
+            let src_resp = nowrap_label(
+                ui,
+                RichText::new(format!("[{badge_text}]"))
+                    .strong()
+                    .color(badge_color),
+            )
+            .on_hover_text(badge_hover);
+            #[cfg(test)]
+            if let Some(p) = probe.as_deref_mut() {
+                p.record("replay_source_badge", src_resp.rect);
+            }
+            #[cfg(not(test))]
+            drop(src_resp);
+        }
     } else {
         match snapshot.transport_state {
             TransportState::Connected => {
@@ -1012,6 +1048,7 @@ mod tests {
                 sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
+                replay_data_source: None,
             };
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1138,6 +1175,7 @@ mod tests {
                 sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
+                replay_data_source: None,
             };
             let screen_rect =
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
@@ -1274,6 +1312,7 @@ mod tests {
                 sim_view: SimulatorToolbarView::default(),
                 replay_loading: false,
                 replay_progress: None,
+                replay_data_source: None,
             };
             let screen_rect =
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
@@ -1405,6 +1444,7 @@ mod tests {
                     sim_view: SimulatorToolbarView::default(),
                     replay_loading: false,
                     replay_progress: Some(progress),
+                    replay_data_source: None,
                 };
                 let screen_rect =
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
@@ -1496,6 +1536,7 @@ mod tests {
                 sim_view: SimulatorToolbarView::default(),
                 replay_loading,
                 replay_progress: None,
+                replay_data_source: None,
             };
             let screen_rect =
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 120.0));
@@ -1602,6 +1643,7 @@ mod tests {
                         sim_view,
                         replay_loading: false,
                         replay_progress: None,
+                        replay_data_source: None,
                     };
                     let screen_rect =
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
@@ -1665,6 +1707,157 @@ mod tests {
                     assert!(
                         (btn_y - path_y).abs() < 6.0 && (path_y - fmt_y).abs() < 6.0,
                         "{mode:?} sim {tag} w={width}: disk capture controls split across rows"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_status_bar_replay_data_source_provenance_badge_light_and_dark_zero_overlap() {
+        let progress = ReplayProgress {
+            current_index: 15,
+            total_records: 40,
+            elapsed_ns: 2_250_000_000,
+            total_duration_ns: 6_000_000_000,
+            playing: true,
+            speed: 1.0,
+            loop_enabled: false,
+        };
+
+        for mode in [
+            crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Dark,
+        ] {
+            for width in [900.0_f32, 1280.0_f32, 1600.0_f32, 1920.0_f32] {
+                for (tag, source, expected_text) in [
+                    (
+                        "simulator",
+                        Some(DataSource::Simulator),
+                        Some("仿真录制回放"),
+                    ),
+                    ("serial", Some(DataSource::Serial), Some("实测录制回放")),
+                    ("untagged", None, None),
+                ] {
+                    let ctx = egui::Context::default();
+                    theme::install_fonts_and_theme(&ctx, mode);
+                    let palette = ThemePalette::for_mode(mode);
+                    let mut state = StatusBarState::default();
+                    state.set_log_format(DiskLogFormat::StructuredRec);
+                    let config = SerialConfig::default();
+                    let transport_state = TransportState::Connected;
+                    let snapshot = StatusSnapshot {
+                        app_mode: AppTransportMode::Replay,
+                        transport_state: &transport_state,
+                        config: &config,
+                        available_port_count: 0,
+                        stats: SessionStatsSnapshot {
+                            rx_bytes: 1024,
+                            tx_bytes: 0,
+                            rx_bps: 512.0,
+                            tx_bps: 0.0,
+                            rx_dropped: 0,
+                            tx_dropped: 0,
+                            waveform_dropped: 0,
+                            decode_errors: 0,
+                        },
+                        log_dropped: 0,
+                        log_errors: 0,
+                        is_logging: false,
+                        has_session: true,
+                        sim_view: SimulatorToolbarView::default(),
+                        replay_loading: false,
+                        replay_progress: Some(progress),
+                        replay_data_source: source,
+                    };
+                    let screen_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
+                    let mut probe = StatusBarLayoutProbe::default();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::Panel::bottom("test_status_replay_source")
+                                .frame(
+                                    egui::Frame::side_top_panel(ui.style())
+                                        .fill(palette.bg_panel)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .inner_margin(egui::Margin::symmetric(12, 7)),
+                                )
+                                .show(ui, |ui| {
+                                    render_status_bar_inner(
+                                        ui,
+                                        &mut state,
+                                        &snapshot,
+                                        &palette,
+                                        Some(&mut probe),
+                                    )
+                                });
+                        },
+                    );
+
+                    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+                        match shape {
+                            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                            egui::Shape::Vec(children) => {
+                                for c in children {
+                                    collect_texts(c, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut rendered_texts = Vec::new();
+                    for clipped in &out.shapes {
+                        collect_texts(&clipped.shape, &mut rendered_texts);
+                    }
+                    out.textures_delta.clear();
+
+                    if let Some(expected) = expected_text {
+                        assert!(
+                            probe.rect_of("replay_source_badge").is_some(),
+                            "{mode:?} {tag} w={width}: replay_source_badge must be rendered"
+                        );
+                        assert!(
+                            rendered_texts.iter().any(|t| t.contains(expected)),
+                            "{mode:?} {tag} w={width}: expected '{expected}' in rendered status bar texts: {rendered_texts:?}"
+                        );
+                    } else {
+                        assert!(
+                            probe.rect_of("replay_source_badge").is_none(),
+                            "{mode:?} {tag} w={width}: untagged replay must not render replay_source_badge"
+                        );
+                    }
+
+                    for (name, rect) in &probe.controls {
+                        assert!(
+                            rect.left() >= screen_rect.left() - 0.5
+                                && rect.right() <= screen_rect.right() + 0.5,
+                            "{mode:?} {tag} w={width}: '{name}' overflowed screen_rect: {rect:?}"
+                        );
+                    }
+                    for i in 0..probe.controls.len() {
+                        for j in (i + 1)..probe.controls.len() {
+                            let (na, ra) = probe.controls[i];
+                            let (nb, rb) = probe.controls[j];
+                            assert!(
+                                !ra.intersects(rb),
+                                "{mode:?} {tag} w={width}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                            );
+                        }
+                    }
+                    let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
+                    let path_y = probe.rect_of("log_path").expect("log_path").center().y;
+                    let btn_y = probe
+                        .rect_of("log_action_btn")
+                        .expect("log_action_btn")
+                        .center()
+                        .y;
+                    assert!(
+                        (btn_y - path_y).abs() < 6.0 && (path_y - fmt_y).abs() < 6.0,
+                        "{mode:?} {tag} w={width}: disk capture controls split across rows"
                     );
                 }
             }

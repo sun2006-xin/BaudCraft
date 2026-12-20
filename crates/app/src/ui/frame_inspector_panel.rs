@@ -1829,6 +1829,7 @@ mod tests {
             let rec = ReplayRecord {
                 offset_ns: (seq - 1) * 150_000_000,
                 data: encoded.wire_bytes,
+                source: None,
             };
             events.clear();
             codec.decode(&rec.data, rec.offset_ns, &mut events);

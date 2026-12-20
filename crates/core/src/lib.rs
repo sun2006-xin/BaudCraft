@@ -29,12 +29,12 @@ pub use traits::{
 };
 pub use types::{
     DEFAULT_REPLAY_BIN_INTERVAL_MS, DEFAULT_REPLAY_CHUNK_SIZE, DEFAULT_TCP_CONNECT_TIMEOUT_MS,
-    DEFAULT_TCP_PORT, DataBits, DecodedEvent, DecodedField, DecodedFrameRecord, Direction,
-    FlowControlMode, MAX_REPLAY_BIN_INTERVAL_MS, MAX_REPLAY_CHUNK_SIZE, MAX_REPLAY_SPEED,
-    MAX_TCP_CONNECT_TIMEOUT_MS, MIN_REPLAY_SPEED, MIN_TCP_CONNECT_TIMEOUT_MS, PRESET_BAUD_RATES,
-    ParityMode, PortInfo, ProtocolKind, RawChunk, ReplayConfig, ReplayProgress, SerialConfig,
-    StopBitsMode, TcpConfig, TimeSource, TransportError, TransportKind, TransportState, UdpConfig,
-    WaveformSample,
+    DEFAULT_TCP_PORT, DataBits, DataSource, DecodedEvent, DecodedField, DecodedFrameRecord,
+    Direction, FlowControlMode, MAX_REPLAY_BIN_INTERVAL_MS, MAX_REPLAY_CHUNK_SIZE,
+    MAX_REPLAY_SPEED, MAX_TCP_CONNECT_TIMEOUT_MS, MIN_REPLAY_SPEED, MIN_TCP_CONNECT_TIMEOUT_MS,
+    PRESET_BAUD_RATES, ParityMode, PortInfo, ProtocolKind, RawChunk, ReplayConfig, ReplayProgress,
+    SerialConfig, StopBitsMode, TcpConfig, TimeSource, TransportError, TransportKind,
+    TransportState, UdpConfig, WaveformSample,
 };
 pub use waveform::{
     CursorMeasurement, DEFAULT_MAX_WAVEFORM_POINTS, FrameGap, MAX_WAVEFORM_CHANNELS, SnappedPoint,

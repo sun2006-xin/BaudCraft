@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+pub mod settings;
 mod theme;
 mod ui;
 mod win_dwm;

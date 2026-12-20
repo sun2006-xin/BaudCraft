@@ -10,7 +10,7 @@ pub mod win_serial;
 use std::sync::Arc;
 
 pub use baudcraft_core::{
-    DecodedEvent, PortInfo, ProtocolCodec, ProtocolKind, ReplayConfig, ReplayControl,
+    DataSource, DecodedEvent, PortInfo, ProtocolCodec, ProtocolKind, ReplayConfig, ReplayControl,
     ReplayProgress, ReplayRecord, SerialConfig, SerialControl, TransportCanceller, TransportError,
     TransportReader, TransportState, TransportWriter,
 };
@@ -18,6 +18,7 @@ pub use enumerate::enumerate_serial_ports;
 pub use mock::{MockHarness, MockTransport};
 pub use replay::{
     MAX_REPLAY_FILE_BYTES, load_replay_records, open_replay_from_records, open_replay_transport,
+    summarize_replay_source,
 };
 pub use session::{
     DEFAULT_DECODER_IN_CAP, DEFAULT_LOG_CAP, DEFAULT_RX_CAP, DEFAULT_TX_CAP, DEFAULT_WAVEFORM_CAP,

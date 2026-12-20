@@ -11,11 +11,12 @@ use std::sync::Arc;
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Stroke, Vec2,
 };
+use serde::{Deserialize, Serialize};
 
 /// Active visual theme mode for the BaudCraft workbench.
 ///
 /// Defaults to [`ThemeMode::Light`] (clean Apple/Linear minimalist white).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
     Light,

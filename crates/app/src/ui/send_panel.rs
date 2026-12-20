@@ -1,8 +1,9 @@
 //! IME-safe transmit control panel: ASCII/Hex mode, read-only Hex validation, line endings,
 //! deduplicated send history, and generation-guarded periodic transmission controls.
 
-use baudcraft_core::{HexParseError, TransportState, validate_and_parse_hex};
+use baudcraft_core::{HexParseError, MacroLibrary, TransportState, validate_and_parse_hex};
 use egui::{CornerRadius, RichText, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, ThemePalette};
 
@@ -23,7 +24,7 @@ pub fn should_right_align_byte_count(available_width: f32) -> bool {
 }
 
 /// Transmit encoding mode for the send input box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SendMode {
     #[default]
     Ascii,
@@ -31,7 +32,7 @@ pub enum SendMode {
 }
 
 /// Optional line terminator appended after encoding the send payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LineEnding {
     None,
     #[default]
@@ -87,6 +88,7 @@ pub struct SendPanelState {
     pub line_ending: LineEnding,
     pub history: Vec<String>,
     pub periodic_interval_input: String,
+    pub macro_library: MacroLibrary,
 }
 
 impl Default for SendPanelState {
@@ -97,6 +99,7 @@ impl Default for SendPanelState {
             line_ending: LineEnding::CrLf,
             history: Vec::new(),
             periodic_interval_input: "1000".to_string(),
+            macro_library: MacroLibrary::default(),
         }
     }
 }

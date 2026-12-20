@@ -192,7 +192,11 @@ fn build_generic_diagnostic_records() -> Vec<ReplayRecord> {
             FaultInjection::None
         };
         let data = build_generic_sample_frame(&tpl, 0x01, seq, device_ts_ms, ch1, ch2, fault);
-        records.push(ReplayRecord { offset_ns, data });
+        records.push(ReplayRecord {
+            offset_ns,
+            data,
+            source: None,
+        });
     }
     records
 }

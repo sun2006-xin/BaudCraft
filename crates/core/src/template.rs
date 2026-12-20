@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::types::DataSource;
+
 pub const PROTOCOL_TEMPLATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TEMPLATE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_TEMPLATE_FRAME_BYTES: usize = 4096;
@@ -387,6 +389,8 @@ impl Default for ProtocolTemplate {
 pub struct ReplayRecord {
     pub offset_ns: u64,
     pub data: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DataSource>,
 }
 
 #[cfg(test)]

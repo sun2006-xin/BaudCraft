@@ -7,9 +7,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use baudcraft_core::{
-    MAX_REPLAY_BIN_INTERVAL_MS, MAX_REPLAY_CHUNK_SIZE, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED,
-    ReplayConfig, ReplayControl, ReplayProgress, ReplayRecord, TransportCanceller, TransportError,
-    TransportReader, TransportWriter, validate_and_parse_hex,
+    DataSource, MAX_REPLAY_BIN_INTERVAL_MS, MAX_REPLAY_CHUNK_SIZE, MAX_REPLAY_SPEED,
+    MIN_REPLAY_SPEED, ReplayConfig, ReplayControl, ReplayProgress, ReplayRecord,
+    TransportCanceller, TransportError, TransportReader, TransportWriter, validate_and_parse_hex,
 };
 use serde::Deserialize;
 use spin_sleep::SpinSleeper;
@@ -48,6 +48,8 @@ enum ReplayFileFormat {
 struct BcrecLine {
     ts_ns: u64,
     dir: String,
+    #[serde(default)]
+    src: Option<DataSource>,
     hex: String,
 }
 
@@ -202,6 +204,7 @@ fn parse_bcrec_bytes(bytes: &[u8], path: &Path) -> Result<Vec<ReplayRecord>, Tra
         records.push(ReplayRecord {
             offset_ns,
             data: payload,
+            source: entry.src,
         });
     }
 
@@ -378,6 +381,7 @@ fn parse_log_bytes(bytes: &[u8], path: &Path) -> Result<Vec<ReplayRecord>, Trans
         records.push(ReplayRecord {
             offset_ns,
             data: payload,
+            source: None,
         });
     }
 
@@ -406,10 +410,31 @@ fn parse_bin_bytes(
         records.push(ReplayRecord {
             offset_ns: (idx as u64).saturating_mul(step_ns),
             data: chunk.to_vec(),
+            source: None,
         });
     }
 
     Ok(records)
+}
+
+/// Summarizes the [`DataSource`] provenance across a loaded replay recording.
+///
+/// Returns `Some(src)` when at least one record carries a source tag and all tagged records agree
+/// on `src`. Returns `None` for legacy untagged recordings (`.log`, `.bin`, or pre-v0.5 `.bcrec`)
+/// as well as mixed-source recordings where distinct sources appear in the same file.
+#[must_use]
+pub fn summarize_replay_source(records: &[ReplayRecord]) -> Option<DataSource> {
+    let mut found: Option<DataSource> = None;
+    for rec in records {
+        if let Some(src) = rec.source {
+            match found {
+                None => found = Some(src),
+                Some(prev) if prev == src => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 /// Loads replay records from a `.bcrec`/`.jsonl`, `.log`, or `.bin` recording file.
@@ -1276,6 +1301,7 @@ mod tests {
             records.push(ReplayRecord {
                 offset_ns,
                 data: encoded.wire_bytes,
+                source: None,
             });
         }
         records
@@ -1396,6 +1422,7 @@ mod tests {
             .map(|i| ReplayRecord {
                 offset_ns: i * 40_000_000,
                 data: vec![i as u8],
+                source: None,
             })
             .collect();
 
@@ -1470,18 +1497,22 @@ mod tests {
             ReplayRecord {
                 offset_ns: 0,
                 data: b"AAAA".to_vec(),
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 20_000_000,
                 data: b"BBBB".to_vec(),
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 40_000_000,
                 data: b"CCCC".to_vec(),
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 60_000_000,
                 data: b"DDDD".to_vec(),
+                source: None,
             },
         ];
         let cfg = ReplayConfig {
@@ -1562,6 +1593,7 @@ mod tests {
             vec![ReplayRecord {
                 offset_ns: 0,
                 data: long_payload.clone(),
+                source: None,
             }],
             &ReplayConfig::default(),
         )
@@ -1585,14 +1617,17 @@ mod tests {
                 ReplayRecord {
                     offset_ns: 0,
                     data: vec![10],
+                    source: None,
                 },
                 ReplayRecord {
                     offset_ns: 0,
                     data: vec![20],
+                    source: None,
                 },
                 ReplayRecord {
                     offset_ns: 0,
                     data: vec![30],
+                    source: None,
                 },
             ],
             &ReplayConfig::default(),
@@ -1610,10 +1645,12 @@ mod tests {
                 ReplayRecord {
                     offset_ns: 0,
                     data: vec![1],
+                    source: None,
                 },
                 ReplayRecord {
                     offset_ns: 5_000_000_000, // 5s gap
                     data: vec![2],
+                    source: None,
                 },
             ],
             &ReplayConfig::default(),
@@ -1647,10 +1684,12 @@ mod tests {
                 ReplayRecord {
                     offset_ns: 0,
                     data: vec![1],
+                    source: None,
                 },
                 ReplayRecord {
                     offset_ns: 200_000_000, // 200ms
                     data: vec![2],
+                    source: None,
                 },
             ],
             &ReplayConfig {
@@ -1761,10 +1800,12 @@ mod tests {
             ReplayRecord {
                 offset_ns: 0,
                 data: vec![0xA1],
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 400_000_000, // 400ms sparse gap
                 data: vec![0xA2],
+                source: None,
             },
         ];
         let sparse_parts =
@@ -1798,10 +1839,12 @@ mod tests {
             ReplayRecord {
                 offset_ns: 0,
                 data: vec![1],
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 200_000_000, // total_duration = 200ms, tail_gap = 200ms
                 data: vec![2],
+                source: None,
             },
         ];
         let loop_parts = open_replay_from_records(
@@ -1914,10 +1957,12 @@ mod tests {
             ReplayRecord {
                 offset_ns: 0,
                 data: vec![0x11],
+                source: None,
             },
             ReplayRecord {
                 offset_ns: 7_000_000, // 7ms -> enters <= 8ms SpinSleeper window directly
                 data: vec![0x22],
+                source: None,
             },
         ];
         let spin_parts = open_replay_from_records(spin_records, &ReplayConfig::default()).unwrap();
@@ -1950,5 +1995,92 @@ mod tests {
             spin_total >= Duration::from_millis(38),
             "pause/resume during SpinSleeper window must honor pause duration (~47ms) without early emit, got {spin_total:?}"
         );
+    }
+
+    #[test]
+    fn test_bcrec_source_provenance_roundtrip_and_legacy_compat() {
+        let cfg = ReplayConfig::default();
+
+        // 1. Tagged simulator .bcrec restores DataSource::Simulator
+        let sim_path = unique_temp_path("provenance_sim", "bcrec");
+        std::fs::write(
+            &sim_path,
+            concat!(
+                "{\"ts_ns\":1000,\"dir\":\"Tx\",\"src\":\"simulator\",\"hex\":\"0102\"}\n",
+                "{\"ts_ns\":2000,\"dir\":\"Rx\",\"src\":\"simulator\",\"hex\":\"AA5501\"}\n",
+                "{\"ts_ns\":3000,\"dir\":\"Rx\",\"src\":\"simulator\",\"hex\":\"AA5502\"}\n",
+            ),
+        )
+        .unwrap();
+        let sim_records = load_replay_records(&sim_path, &cfg).expect("load simulator .bcrec");
+        assert_eq!(sim_records.len(), 2);
+        assert_eq!(sim_records[0].source, Some(DataSource::Simulator));
+        assert_eq!(sim_records[1].source, Some(DataSource::Simulator));
+        assert_eq!(
+            summarize_replay_source(&sim_records),
+            Some(DataSource::Simulator)
+        );
+        remove_if_exists(&sim_path);
+
+        // 2. Tagged serial .bcrec restores DataSource::Serial
+        let serial_path = unique_temp_path("provenance_serial", "bcrec");
+        std::fs::write(
+            &serial_path,
+            concat!(
+                "{\"ts_ns\":1000,\"dir\":\"Rx\",\"src\":\"serial\",\"hex\":\"1122\"}\n",
+                "{\"ts_ns\":2000,\"dir\":\"Rx\",\"src\":\"serial\",\"hex\":\"3344\"}\n",
+            ),
+        )
+        .unwrap();
+        let serial_records = load_replay_records(&serial_path, &cfg).expect("load serial .bcrec");
+        assert_eq!(serial_records.len(), 2);
+        assert_eq!(serial_records[0].source, Some(DataSource::Serial));
+        assert_eq!(serial_records[1].source, Some(DataSource::Serial));
+        assert_eq!(
+            summarize_replay_source(&serial_records),
+            Some(DataSource::Serial)
+        );
+        remove_if_exists(&serial_path);
+
+        // 3. Legacy .bcrec without "src" parses losslessly with source == None
+        let legacy_path = unique_temp_path("provenance_legacy", "bcrec");
+        std::fs::write(
+            &legacy_path,
+            concat!(
+                "{\"ts_ns\":1000,\"dir\":\"Rx\",\"hex\":\"DEAD\"}\n",
+                "{\"ts_ns\":2000,\"dir\":\"Rx\",\"hex\":\"BEEF\"}\n",
+            ),
+        )
+        .unwrap();
+        let legacy_records = load_replay_records(&legacy_path, &cfg).expect("load legacy .bcrec");
+        assert_eq!(legacy_records.len(), 2);
+        assert_eq!(legacy_records[0].source, None);
+        assert_eq!(legacy_records[1].source, None);
+        assert_eq!(summarize_replay_source(&legacy_records), None);
+        remove_if_exists(&legacy_path);
+
+        // 4. Mixed sources summarize to None so real/simulated captures are never mislabeled
+        let mixed_path = unique_temp_path("provenance_mixed", "bcrec");
+        std::fs::write(
+            &mixed_path,
+            concat!(
+                "{\"ts_ns\":1000,\"dir\":\"Rx\",\"src\":\"serial\",\"hex\":\"AA\"}\n",
+                "{\"ts_ns\":2000,\"dir\":\"Rx\",\"src\":\"simulator\",\"hex\":\"BB\"}\n",
+            ),
+        )
+        .unwrap();
+        let mixed_records = load_replay_records(&mixed_path, &cfg).expect("load mixed .bcrec");
+        assert_eq!(mixed_records[0].source, Some(DataSource::Serial));
+        assert_eq!(mixed_records[1].source, Some(DataSource::Simulator));
+        assert_eq!(summarize_replay_source(&mixed_records), None);
+        remove_if_exists(&mixed_path);
+
+        // 5. .log and .bin always produce source == None
+        let bin_path = unique_temp_path("provenance_bin", "bin");
+        std::fs::write(&bin_path, [0x01u8, 0x02, 0x03, 0x04]).unwrap();
+        let bin_records = load_replay_records(&bin_path, &cfg).expect("load .bin");
+        assert_eq!(bin_records[0].source, None);
+        assert_eq!(summarize_replay_source(&bin_records), None);
+        remove_if_exists(&bin_path);
     }
 }

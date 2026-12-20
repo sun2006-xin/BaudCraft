@@ -767,6 +767,7 @@ mod tests {
             records.push(ReplayRecord {
                 offset_ns,
                 data: encoded.wire_bytes,
+                source: None,
             });
         }
         records
