@@ -9,6 +9,7 @@ pub struct FrameHistoryStore {
     max_frames: usize,
     frames: VecDeque<DecodedFrameRecord>,
     checksum_errors: u64,
+    in_buffer_checksum_errors: usize,
     total_frames_seen: u64,
     monotonic_ids: bool,
 }
@@ -26,6 +27,7 @@ impl FrameHistoryStore {
             max_frames,
             frames: VecDeque::new(),
             checksum_errors: 0,
+            in_buffer_checksum_errors: 0,
             total_frames_seen: 0,
             monotonic_ids: true,
         }
@@ -38,7 +40,8 @@ impl FrameHistoryStore {
 
     pub fn push(&mut self, record: DecodedFrameRecord) {
         self.total_frames_seen = self.total_frames_seen.saturating_add(1);
-        if record.checksum_ok == Some(false) {
+        let is_bad_checksum = record.checksum_ok == Some(false);
+        if is_bad_checksum {
             self.checksum_errors = self.checksum_errors.saturating_add(1);
         }
         if self.max_frames == 0 {
@@ -52,7 +55,14 @@ impl FrameHistoryStore {
             self.monotonic_ids = false;
         }
         while self.frames.len() >= self.max_frames {
-            self.frames.pop_front();
+            if let Some(evicted) = self.frames.pop_front()
+                && evicted.checksum_ok == Some(false)
+            {
+                self.in_buffer_checksum_errors = self.in_buffer_checksum_errors.saturating_sub(1);
+            }
+        }
+        if is_bad_checksum {
+            self.in_buffer_checksum_errors = self.in_buffer_checksum_errors.saturating_add(1);
         }
         self.frames.push_back(record);
     }
@@ -70,6 +80,7 @@ impl FrameHistoryStore {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.checksum_errors = 0;
+        self.in_buffer_checksum_errors = 0;
         self.total_frames_seen = 0;
         self.monotonic_ids = true;
     }
@@ -113,6 +124,11 @@ impl FrameHistoryStore {
     #[must_use]
     pub fn checksum_error_count(&self) -> u64 {
         self.checksum_errors
+    }
+
+    #[must_use]
+    pub fn in_buffer_checksum_error_count(&self) -> usize {
+        self.in_buffer_checksum_errors
     }
 
     #[must_use]
@@ -204,5 +220,39 @@ mod tests {
 
         let default_store = FrameHistoryStore::default();
         assert_eq!(default_store.max_frames(), DEFAULT_MAX_FRAME_HISTORY);
+    }
+
+    #[test]
+    fn test_in_buffer_checksum_error_count_tracks_eviction_and_clear() {
+        let mut store = FrameHistoryStore::new(3);
+        assert_eq!(store.in_buffer_checksum_error_count(), 0);
+        assert_eq!(store.checksum_error_count(), 0);
+
+        // Push bad-CRC frame #1 and two good frames #2, #3
+        store.push(make_record(1, Some(1), Some(false)));
+        store.push(make_record(2, Some(2), Some(true)));
+        store.push(make_record(3, Some(3), Some(true)));
+        assert_eq!(store.in_buffer_checksum_error_count(), 1);
+        assert_eq!(store.checksum_error_count(), 1);
+
+        // Push good frame #4 -> evicts bad-CRC frame #1; in-buffer count drops to 0, lifetime stays 1
+        store.push(make_record(4, Some(4), Some(true)));
+        assert_eq!(store.in_buffer_checksum_error_count(), 0);
+        assert_eq!(store.checksum_error_count(), 1);
+
+        // Push another bad-CRC frame #5, then clear -> both counters reset to 0
+        store.push(make_record(5, Some(5), Some(false)));
+        assert_eq!(store.in_buffer_checksum_error_count(), 1);
+        assert_eq!(store.checksum_error_count(), 2);
+
+        store.clear();
+        assert_eq!(store.in_buffer_checksum_error_count(), 0);
+        assert_eq!(store.checksum_error_count(), 0);
+
+        // Zero-capacity store never retains frames in buffer
+        let mut zero = FrameHistoryStore::new(0);
+        zero.push(make_record(1, Some(1), Some(false)));
+        assert_eq!(zero.in_buffer_checksum_error_count(), 0);
+        assert_eq!(zero.checksum_error_count(), 1);
     }
 }

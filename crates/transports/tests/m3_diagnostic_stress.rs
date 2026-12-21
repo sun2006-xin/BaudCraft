@@ -319,7 +319,7 @@ fn run_generic_replay_pass(
             DecodedEvent::ChannelTopologyChanged { channel_count } => {
                 topology_events.push(channel_count);
             }
-            DecodedEvent::WaveformBatch { .. } => {
+            DecodedEvent::WaveformBatch { .. } | DecodedEvent::WaveformBatchWithNames { .. } => {
                 panic!("{label}: unexpected WaveformBatch while running TemplateCodec");
             }
             DecodedEvent::CodecWarning(msg) => {
@@ -346,7 +346,9 @@ fn run_generic_replay_pass(
         DecodedEvent::ChannelTopologyChanged { channel_count } => {
             topology_events.push(channel_count);
         }
-        DecodedEvent::WaveformBatch { .. } | DecodedEvent::CodecWarning(_) => {
+        DecodedEvent::WaveformBatch { .. }
+        | DecodedEvent::WaveformBatchWithNames { .. }
+        | DecodedEvent::CodecWarning(_) => {
             panic!("{label}: unexpected trailing decoded event");
         }
     });
@@ -1216,7 +1218,7 @@ fn test_m3_10k_custom_template_frames_and_100k_gapped_minmax_performance() {
             DecodedEvent::ChannelTopologyChanged { channel_count } => {
                 topology_events.push(channel_count);
             }
-            DecodedEvent::WaveformBatch { .. } => {
+            DecodedEvent::WaveformBatch { .. } | DecodedEvent::WaveformBatchWithNames { .. } => {
                 panic!("Part A: unexpected WaveformBatch during CustomTemplate stream");
             }
             DecodedEvent::CodecWarning(msg) => {

@@ -92,6 +92,7 @@ pub struct WaveformStore {
     max_points: usize,
     timestamps_sec: VecDeque<f64>,
     channels: Vec<VecDeque<f64>>,
+    last_finite: Vec<Option<(u64, f64)>>,
     frame_ids: VecDeque<Option<u64>>,
     seqs: VecDeque<Option<u64>>,
     gap_flags: VecDeque<bool>,
@@ -116,6 +117,7 @@ impl WaveformStore {
             max_points,
             timestamps_sec: VecDeque::new(),
             channels: Vec::new(),
+            last_finite: Vec::new(),
             frame_ids: VecDeque::new(),
             seqs: VecDeque::new(),
             gap_flags: VecDeque::new(),
@@ -192,6 +194,47 @@ impl WaveformStore {
         self.push_slot(t, Some(values), frame_id, seq, false);
     }
 
+    /// Advances protocol sequence tracking for a valid non-plotted frame (e.g., `ACK`, `READ_INFO`,
+    /// or `HEARTBEAT`) without fabricating a waveform sample.
+    ///
+    /// If a real missing-frame gap occurred *before* this non-plotted frame, the gap and polyline
+    /// break sentinel are still recorded accurately; consecutive non-plotted frames simply advance
+    /// `last_seq` so the next plotted frame produces zero phantom gaps.
+    pub fn observe_sequence_only(&mut self, seq: u64, seq_modulus: Option<u64>) {
+        let eff_mod = seq_modulus.or(self.last_seq_modulus);
+        if let Some(prev_seq) = self.last_seq {
+            let missing = detect_sequence_gap(prev_seq, seq, eff_mod);
+            if missing > 0 {
+                if self.max_points > 0
+                    && let Some(gap_t) = self.timestamps_sec.back().copied()
+                {
+                    let sentinel_idx = self.push_slot(gap_t, None, None, None, true);
+                    self.gaps.push_back(FrameGap {
+                        sample_index: sentinel_idx,
+                        time_s: gap_t,
+                        prev_seq,
+                        next_seq: seq,
+                        missing_count: missing,
+                    });
+                }
+                self.total_missing_frames = self.total_missing_frames.saturating_add(missing);
+            }
+        }
+        self.last_seq = Some(seq);
+        self.last_seq_modulus = eff_mod;
+    }
+
+    /// Returns the plotted timestamp (seconds) associated with `frame_id`, scanning from the most
+    /// recent sample backward so recent lookups are `O(1)`.
+    #[must_use]
+    pub fn time_for_frame_id(&self, frame_id: u64) -> Option<f64> {
+        self.frame_ids
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, &fid)| (fid == Some(frame_id)).then(|| self.timestamps_sec[idx]))
+    }
+
     #[must_use]
     pub fn snap_nearest_with_meta(
         &self,
@@ -225,6 +268,11 @@ impl WaveformStore {
             self.seqs.pop_front();
             self.gap_flags.pop_front();
             self.evicted_count = self.evicted_count.saturating_add(1);
+            for entry in &mut self.last_finite {
+                if entry.is_some_and(|(abs_idx, _)| abs_idx < self.evicted_count) {
+                    *entry = None;
+                }
+            }
             while let Some(front) = self.gaps.front() {
                 if (front.sample_index as u64) < self.evicted_count {
                     self.gaps.pop_front();
@@ -242,13 +290,15 @@ impl WaveformStore {
                     let mut ch = VecDeque::with_capacity(existing_len.saturating_add(1));
                     ch.resize(existing_len, f64::NAN);
                     self.channels.push(ch);
+                    self.last_finite.push(None);
                 }
             }
         }
 
-        let abs_index = self
+        let abs_index_u64 = self
             .evicted_count
-            .saturating_add(self.timestamps_sec.len() as u64) as usize;
+            .saturating_add(self.timestamps_sec.len() as u64);
+        let abs_index = abs_index_u64 as usize;
 
         self.timestamps_sec.push_back(t);
         self.frame_ids.push_back(frame_id);
@@ -264,6 +314,9 @@ impl WaveformStore {
                     .unwrap_or(f64::NAN),
                 None => f64::NAN,
             };
+            if val.is_finite() {
+                self.last_finite[idx] = Some((abs_index_u64, val));
+            }
             ch.push_back(val);
         }
 
@@ -292,11 +345,9 @@ impl WaveformStore {
 
     #[must_use]
     pub fn latest_value(&self, channel: usize) -> Option<f64> {
-        self.channels
-            .get(channel)?
-            .back()
-            .copied()
-            .filter(|v| v.is_finite())
+        self.last_finite
+            .get(channel)
+            .and_then(|entry| entry.map(|(_, v)| v))
     }
 
     pub fn push_sample(&mut self, timestamp_ns: u64, values: &[f64]) {
@@ -306,6 +357,7 @@ impl WaveformStore {
     pub fn clear(&mut self) {
         self.timestamps_sec.clear();
         self.channels.clear();
+        self.last_finite.clear();
         self.frame_ids.clear();
         self.seqs.clear();
         self.gap_flags.clear();
@@ -898,9 +950,9 @@ mod tests {
             assert_eq!(ch.len(), 4);
         }
 
-        // Channel 0 finite values: [1.0 @ 0.001, 2.0 @ 0.003]
+        // Channel 0 finite values: [1.0 @ 0.001, 2.0 @ 0.003] -> latest_value retains last finite 2.0
         assert_eq!(store.channel_min_max(0, 0.0, 0.010), Some((1.0, 2.0)));
-        assert_eq!(store.latest_value(0), None);
+        assert_eq!(store.latest_value(0), Some(2.0));
         // Channel 1 finite values: [4.0 @ 0.004]
         assert_eq!(store.channel_min_max(1, 0.0, 0.010), Some((4.0, 4.0)));
         assert_eq!(store.latest_value(1), Some(4.0));
@@ -1564,5 +1616,97 @@ mod tests {
                 .all(|w| !(w[0][1].is_nan() && w[1][1].is_nan())),
             "must never emit consecutive NaNs"
         );
+    }
+
+    #[test]
+    fn test_observe_sequence_only_sparse_latest_value_eviction_and_time_for_frame_id() {
+        let mut store = WaveformStore::new(4);
+
+        // 1) Consecutive non-plotted frame (#11 READ_INFO) between #10 and #12 produces ZERO phantom gaps
+        store.push_sample_with_meta(
+            1_000_000_000,
+            &[25.5, 60.0, f64::NAN],
+            TimeSource::DeviceSample,
+            Some(10),
+            Some(256),
+            Some(100),
+        );
+        store.observe_sequence_only(11, Some(256));
+        store.push_sample_with_meta(
+            1_200_000_000,
+            &[f64::NAN, f64::NAN, 3.7],
+            TimeSource::DeviceSample,
+            Some(12),
+            Some(256),
+            Some(102),
+        );
+        assert!(store.gaps().is_empty());
+        assert_eq!(store.total_missing_frames(), 0);
+
+        // Sparse channels retain their latest real finite value without flickering to None
+        assert_eq!(store.latest_value(0), Some(25.5));
+        assert_eq!(store.latest_value(1), Some(60.0));
+        assert_eq!(store.latest_value(2), Some(3.7));
+
+        // Exact frame_id -> plotted timestamp lookup
+        assert_eq!(store.time_for_frame_id(100), Some(1.0));
+        assert_eq!(store.time_for_frame_id(102), Some(1.2));
+        assert_eq!(store.time_for_frame_id(999), None);
+
+        // CSV export writes empty cells for sparse NaN slots (never "NaN")
+        let mut csv = Vec::new();
+        let rows = store
+            .export_csv(
+                &mut csv,
+                &[
+                    "温度 (°C)".to_string(),
+                    "湿度 (%RH)".to_string(),
+                    "电池电压 (V)".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        let csv_text = String::from_utf8(csv).unwrap();
+        assert_eq!(
+            csv_text,
+            "time_s,温度 (°C),湿度 (%RH),电池电压 (V)\n1,25.5,60,\n1.2,,,3.7\n"
+        );
+        assert!(!csv_text.contains("NaN"));
+
+        // 2) Real missing frame (#13 dropped before non-plotted #14 READ_INFO) MUST still record gap
+        store.observe_sequence_only(14, Some(256));
+        assert_eq!(store.gaps().len(), 1);
+        assert_eq!(store.gaps()[0].prev_seq, 12);
+        assert_eq!(store.gaps()[0].next_seq, 14);
+        assert_eq!(store.gaps()[0].missing_count, 1);
+        assert_eq!(store.total_missing_frames(), 1);
+
+        // 3) Evicting the only finite sample of channels 0 & 1 clears their latest_value back to None
+        store.push_sample_with_meta(
+            1_400_000_000,
+            &[f64::NAN, f64::NAN, 3.8],
+            TimeSource::DeviceSample,
+            Some(15),
+            Some(256),
+            Some(105),
+        );
+        // Buffer now has 4 slots: [f100(25.5,60,NaN), f102(NaN,NaN,3.7), gap, f105(NaN,NaN,3.8)]
+        assert_eq!(store.latest_value(0), Some(25.5));
+        assert_eq!(store.time_for_frame_id(100), Some(1.0));
+
+        // Push one more NaN-for-ch0 sample -> evicts f100 from the 4-slot ring
+        store.push_sample_with_meta(
+            1_600_000_000,
+            &[f64::NAN, f64::NAN, 3.9],
+            TimeSource::DeviceSample,
+            Some(16),
+            Some(256),
+            Some(106),
+        );
+        assert_eq!(store.latest_value(0), None);
+        assert_eq!(store.latest_value(1), None);
+        assert_eq!(store.latest_value(2), Some(3.9));
+        assert_eq!(store.time_for_frame_id(100), None);
+        assert_eq!(store.time_for_frame_id(106), Some(1.6));
     }
 }

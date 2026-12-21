@@ -129,7 +129,28 @@ impl ProtocolTemplate {
     pub const fn min_frame_len(&self) -> usize {
         match self.length_mode {
             FrameLengthMode::Fixed { total_bytes } => total_bytes,
-            FrameLengthMode::LengthField { extra_bytes, .. } => extra_bytes,
+            FrameLengthMode::LengthField {
+                offset,
+                width,
+                extra_bytes,
+                ..
+            } => {
+                let checksum_len = self.checksum.byte_len();
+                let header_min = self.header.len().saturating_add(checksum_len);
+                let len_field_min = offset
+                    .saturating_add(width.byte_len())
+                    .saturating_add(checksum_len);
+                let structural_min = if header_min > len_field_min {
+                    header_min
+                } else {
+                    len_field_min
+                };
+                if extra_bytes > structural_min {
+                    extra_bytes
+                } else {
+                    structural_min
+                }
+            }
         }
     }
 
@@ -200,17 +221,27 @@ impl ProtocolTemplate {
                 let Some(max_total) = extra_bytes.checked_add(max_payload) else {
                     return Err("length mode extra_bytes + max_payload overflows usize".to_string());
                 };
-                if extra_bytes == 0 || max_total > MAX_TEMPLATE_FRAME_BYTES {
+                let Some(len_field_min) = len_end.checked_add(checksum_len) else {
+                    return Err("length field end + checksum length overflows usize".to_string());
+                };
+                let Some(header_min) = self.header.len().checked_add(checksum_len) else {
+                    return Err("header length + checksum length overflows usize".to_string());
+                };
+                let min_valid_frame = extra_bytes.max(len_field_min).max(header_min);
+                if max_total == 0
+                    || max_total > MAX_TEMPLATE_FRAME_BYTES
+                    || min_valid_frame > MAX_TEMPLATE_FRAME_BYTES
+                {
                     return Err(format!(
-                        "variable frame length bounds ({extra_bytes}..={max_total}) exceed allowed range (1..={MAX_TEMPLATE_FRAME_BYTES} bytes)"
+                        "variable frame length bounds ({min_valid_frame}..={max_total}) exceed allowed range (1..={MAX_TEMPLATE_FRAME_BYTES} bytes)"
                     ));
                 }
-                if len_end > extra_bytes.saturating_sub(checksum_len) {
+                if max_total < min_valid_frame {
                     return Err(format!(
-                        "length field range {offset}..{len_end} does not fit before checksum in minimum frame length {extra_bytes}"
+                        "maximum frame length ({max_total} = extra_bytes {extra_bytes} + max_payload {max_payload}) is smaller than minimum structural frame length ({min_valid_frame} bytes)"
                     ));
                 }
-                (extra_bytes, max_total)
+                (min_valid_frame, max_total)
             }
         };
 
@@ -578,5 +609,53 @@ mod tests {
 
         let oversized_json = " ".repeat(MAX_TEMPLATE_JSON_BYTES + 1);
         assert!(ProtocolTemplate::from_json_str(&oversized_json).is_err());
+
+        // Flexible LengthField: extra_bytes = 0 (LEN = total frame length) and extra_bytes = 3 (LEN = payload + CRC)
+        let total_len_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "TotalLen Extra0".to_string(),
+            description: String::new(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 0,
+                max_payload: 64,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: None,
+            fields: vec![],
+        };
+        assert_eq!(total_len_tpl.validate(), Ok(()));
+        assert_eq!(total_len_tpl.min_frame_len(), 5);
+        assert_eq!(total_len_tpl.max_frame_len(), 64);
+
+        let payload_plus_crc_tpl = ProtocolTemplate {
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 3,
+                max_payload: 64,
+            },
+            ..total_len_tpl.clone()
+        };
+        assert_eq!(payload_plus_crc_tpl.validate(), Ok(()));
+        assert_eq!(payload_plus_crc_tpl.min_frame_len(), 5);
+        assert_eq!(payload_plus_crc_tpl.max_frame_len(), 67);
+
+        // Must still reject when max_total < structural minimum (e.g., extra_bytes=0, max_payload=4 < 5)
+        let impossible_len_tpl = ProtocolTemplate {
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 0,
+                max_payload: 4,
+            },
+            ..total_len_tpl
+        };
+        assert!(impossible_len_tpl.validate().is_err());
     }
 }

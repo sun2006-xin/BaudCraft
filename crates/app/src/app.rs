@@ -3403,6 +3403,31 @@ fn apply_decoded_event(
                 *last_waveform_protocol = Some(active_protocol);
             }
         }
+        DecodedEvent::WaveformBatchWithNames {
+            timestamp_ns,
+            channel_names,
+            channels,
+        } => {
+            if waveform_origin_time_source.is_some_and(|src| src != TimeSource::HostRx) {
+                waveform_store.clear();
+                *waveform_origin_ns = None;
+                *waveform_origin_time_source = None;
+                *waveform_host_origin_ns = None;
+                oscilloscope_state.on_waveform_cleared();
+            }
+            let origin_ns = *waveform_origin_ns.get_or_insert(timestamp_ns);
+            waveform_origin_time_source.get_or_insert(TimeSource::HostRx);
+            waveform_host_origin_ns.get_or_insert(timestamp_ns);
+            let rel_ts_ns = timestamp_ns.saturating_sub(origin_ns);
+            waveform_store.push_sample(rel_ts_ns, &channels);
+            oscilloscope_state.ensure_channels(waveform_store.channel_count());
+            if !channel_names.is_empty() {
+                oscilloscope_state.set_channel_names(&channel_names);
+            }
+            if active_protocol != ProtocolKind::Raw {
+                *last_waveform_protocol = Some(active_protocol);
+            }
+        }
         DecodedEvent::ChannelTopologyChanged { channel_count } => {
             oscilloscope_state.ensure_channels(channel_count);
             if active_protocol != ProtocolKind::Raw {

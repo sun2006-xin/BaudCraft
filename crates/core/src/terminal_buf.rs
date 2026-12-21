@@ -110,10 +110,13 @@ pub struct TerminalBuffer {
     segment_bytes: usize,
     active_direction: Option<Direction>,
     pending_cr: bool,
+    pending_cr_line_id: Option<u64>,
     pending_utf8: [u8; 4],
     pending_utf8_len: usize,
     pending_utf8_ts: u64,
     filter: String,
+    filter_mode: DisplayMode,
+    normalized_hex_filter: String,
     filtered_indices: VecDeque<u64>,
 }
 
@@ -139,10 +142,13 @@ impl TerminalBuffer {
             segment_bytes: 0,
             active_direction: None,
             pending_cr: false,
+            pending_cr_line_id: None,
             pending_utf8: [0; 4],
             pending_utf8_len: 0,
             pending_utf8_ts: 0,
             filter: String::new(),
+            filter_mode: DisplayMode::Ascii,
+            normalized_hex_filter: String::new(),
             filtered_indices: VecDeque::new(),
         }
     }
@@ -184,6 +190,11 @@ impl TerminalBuffer {
         &self.filter
     }
 
+    #[must_use]
+    pub fn filter_mode(&self) -> DisplayMode {
+        self.filter_mode
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
         self.filtered_indices.clear();
@@ -195,16 +206,31 @@ impl TerminalBuffer {
         self.segment_bytes = 0;
         self.active_direction = None;
         self.pending_cr = false;
+        self.pending_cr_line_id = None;
         self.pending_utf8_len = 0;
         self.pending_utf8_ts = 0;
     }
 
     pub fn set_filter(&mut self, filter: &str) {
-        if self.filter == filter {
+        self.set_filter_with_mode(filter, self.filter_mode);
+    }
+
+    pub fn set_filter_with_mode(&mut self, filter: &str, mode: DisplayMode) {
+        if self.filter == filter && self.filter_mode == mode {
             return;
         }
         self.filter.clear();
         self.filter.push_str(filter);
+        self.filter_mode = mode;
+        self.normalized_hex_filter = if mode == DisplayMode::Hex && !filter.is_empty() {
+            normalize_hex_query(filter)
+        } else {
+            String::new()
+        };
+        self.rebuild_filter_index();
+    }
+
+    fn rebuild_filter_index(&mut self) {
         self.filtered_indices.clear();
 
         if self.filter.is_empty() {
@@ -212,7 +238,12 @@ impl TerminalBuffer {
         }
 
         for line in &self.lines {
-            if line.ascii_cache.contains(&self.filter) {
+            if line_matches_filter(
+                line,
+                &self.filter,
+                &self.normalized_hex_filter,
+                self.filter_mode,
+            ) {
                 self.filtered_indices.push_back(line.id);
             }
         }
@@ -262,6 +293,7 @@ impl TerminalBuffer {
         {
             self.flush_pending_utf8(prev_dir);
             self.pending_cr = false;
+            self.pending_cr_line_id = None;
             self.close_logical_line();
         }
         self.active_direction = Some(chunk.direction);
@@ -269,7 +301,11 @@ impl TerminalBuffer {
         for &byte in &chunk.data {
             if self.pending_cr {
                 self.pending_cr = false;
+                let cr_line_id = self.pending_cr_line_id.take();
                 if byte == b'\n' {
+                    if let Some(target_id) = cr_line_id {
+                        self.append_lf_to_closed_cr_line(target_id);
+                    }
                     continue;
                 }
             }
@@ -280,14 +316,17 @@ impl TerminalBuffer {
                     if !self.in_logical_line {
                         self.push_empty_line(chunk.timestamp_ns, chunk.direction);
                     }
+                    let closed_id = self.append_delimiter_byte(b'\r');
                     self.close_logical_line();
                     self.pending_cr = true;
+                    self.pending_cr_line_id = closed_id;
                 }
                 b'\n' => {
                     self.flush_pending_utf8(chunk.direction);
                     if !self.in_logical_line {
                         self.push_empty_line(chunk.timestamp_ns, chunk.direction);
                     }
+                    self.append_delimiter_byte(b'\n');
                     self.close_logical_line();
                 }
                 _ => {
@@ -603,6 +642,31 @@ impl TerminalBuffer {
         self.evict_if_needed();
     }
 
+    fn append_delimiter_byte(&mut self, byte: u8) -> Option<u64> {
+        if self.tail_segment_dropped || !self.tail_line_open {
+            return None;
+        }
+        let tail = self.lines.back_mut()?;
+        tail.raw.push(byte);
+        let id = tail.id;
+        self.segment_bytes = self.segment_bytes.saturating_add(1);
+        self.stored_bytes = self.stored_bytes.saturating_add(1);
+        Some(id)
+    }
+
+    fn append_lf_to_closed_cr_line(&mut self, expected_line_id: u64) {
+        let Some(tail) = self.lines.back_mut() else {
+            return;
+        };
+        if tail.id != expected_line_id {
+            return;
+        }
+        tail.raw.push(b'\n');
+        self.stored_bytes = self.stored_bytes.saturating_add(1);
+        self.index_tail_line_if_matching();
+        self.evict_if_needed();
+    }
+
     fn push_empty_line(&mut self, ts_ns: u64, dir: Direction) {
         let id = self.next_line_id;
         self.next_line_id += 1;
@@ -636,7 +700,12 @@ impl TerminalBuffer {
             return;
         };
         if self.filtered_indices.back().copied() != Some(tail.id)
-            && tail.ascii_cache.contains(&self.filter)
+            && line_matches_filter(
+                tail,
+                &self.filter,
+                &self.normalized_hex_filter,
+                self.filter_mode,
+            )
         {
             self.filtered_indices.push_back(tail.id);
         }
@@ -665,6 +734,38 @@ impl TerminalBuffer {
                 self.filtered_indices.pop_front();
             } else {
                 break;
+            }
+        }
+    }
+}
+
+fn normalize_hex_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (idx, token) in query.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        for ch in token.chars() {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+fn line_matches_filter(
+    line: &TerminalLine,
+    raw_filter: &str,
+    normalized_hex_filter: &str,
+    mode: DisplayMode,
+) -> bool {
+    match mode {
+        DisplayMode::Ascii => line.ascii_cache.contains(raw_filter),
+        DisplayMode::Hex => {
+            let hex = line.format_hex();
+            if normalized_hex_filter.is_empty() {
+                hex.contains(raw_filter)
+            } else {
+                hex.contains(normalized_hex_filter)
             }
         }
     }
@@ -780,7 +881,7 @@ mod tests {
 
         assert_eq!(buf.lines().len(), 1);
         assert_eq!(buf.lines()[0].as_ascii_text(), "🚀!");
-        assert_eq!(buf.lines()[0].raw_bytes(), "🚀!".as_bytes());
+        assert_eq!(buf.lines()[0].raw_bytes(), rocket);
         assert_eq!(buf.lines()[0].timestamp_ns, 1_000);
     }
 
@@ -818,7 +919,7 @@ mod tests {
 
         assert_eq!(buf.lines().len(), 3);
         assert_eq!(buf.lines()[0].as_ascii_text(), "\u{FFFD}A");
-        assert_eq!(buf.lines()[0].raw_bytes(), &[0xE6, 0xB3, b'A']);
+        assert_eq!(buf.lines()[0].raw_bytes(), &[0xE6, 0xB3, b'A', b'\n']);
         assert_eq!(buf.lines()[1].as_ascii_text(), "\u{FFFD}特");
         assert_eq!(buf.lines()[2].as_ascii_text(), "\u{FFFD}");
     }
@@ -919,7 +1020,8 @@ mod tests {
             data: exact_line,
         });
         assert_eq!(buf.lines().len(), 1);
-        assert_eq!(buf.lines()[0].raw_bytes().len(), MAX_LINE_BYTES);
+        assert_eq!(buf.lines()[0].raw_bytes().len(), MAX_LINE_BYTES + 1);
+        assert_eq!(buf.lines()[0].as_ascii_text().len(), MAX_LINE_BYTES);
     }
 
     #[test]
@@ -1067,7 +1169,7 @@ mod tests {
             ""
         );
 
-        // 4) Hex mode selection across lines 2 ("CD" -> "43 44") and 3 ("EFGH" -> "45 46 47 48")
+        // 4) Hex mode selection across lines 2 ("CD\n" -> "43 44 0A") and 3 ("EFGH\n" -> "45 46 47 48 0A")
         let hex_sel = buf.extract_selection(
             TextCursor {
                 line_id: 2,
@@ -1080,7 +1182,7 @@ mod tests {
             DisplayMode::Hex,
             false,
         );
-        assert_eq!(hex_sel, "43 44\n45 46");
+        assert_eq!(hex_sel, "43 44 0A\n45 46");
 
         // 5) Timestamp prefix formatting in Ascii & Hex modes
         let ts_sel = buf.extract_selection(
@@ -1108,16 +1210,16 @@ mod tests {
             direction: Direction::Rx,
             data: b"12345\n67890\n".to_vec(),
         });
-        assert_eq!(buf.current_bytes(), 10);
+        assert_eq!(buf.current_bytes(), 12);
         assert_eq!(buf.lines().len(), 2);
 
-        // Pushing another 5-byte line triggers byte-cap eviction (15 > 12 -> evicts first 5 bytes)
+        // Pushing another 6-byte line triggers byte-cap eviction (18 > 12 -> evicts first 6 bytes)
         buf.push_chunk(&RawChunk {
             timestamp_ns: 0,
             direction: Direction::Rx,
             data: b"ABCDE\n".to_vec(),
         });
-        assert_eq!(buf.current_bytes(), 10);
+        assert_eq!(buf.current_bytes(), 12);
         assert_eq!(buf.lines().len(), 2);
         assert_eq!(buf.lines()[0].as_ascii_text(), "67890");
         assert_eq!(buf.lines()[1].as_ascii_text(), "ABCDE");
@@ -1239,5 +1341,93 @@ mod tests {
             false,
         );
         assert_eq!(unfiltered, "ERR first_hit\nDEBUG");
+    }
+
+    #[test]
+    fn test_terminal_hex_preserves_0d_0a_bytes_and_hex_filter_matches() {
+        let mut buf = TerminalBuffer::new(100, 64 * 1024);
+
+        // 1) Modbus RTU frame containing 0x0A byte must remain 100% lossless across lines
+        let modbus_wire = vec![0x01, 0x03, 0x00, 0x0A, 0x00, 0x01, 0xA4, 0x08];
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 1_000,
+            direction: Direction::Rx,
+            data: modbus_wire.clone(),
+        });
+        let reconstructed: Vec<u8> = buf
+            .lines()
+            .iter()
+            .flat_map(|line| line.raw_bytes().iter().copied())
+            .collect();
+        assert_eq!(reconstructed, modbus_wire);
+        assert_eq!(buf.lines()[0].format_hex(), "01 03 00 0A");
+        assert_eq!(buf.lines()[1].format_hex(), "00 01 A4 08");
+        assert_eq!(buf.current_bytes(), modbus_wire.len());
+
+        // 2) Split CRLF across chunks preserves 0D 0A in raw/HEX while keeping ASCII clean
+        buf.clear();
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 2_000,
+            direction: Direction::Rx,
+            data: b"OK\r".to_vec(),
+        });
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 3_000,
+            direction: Direction::Rx,
+            data: b"\nAA\x55\x0D\x0A".to_vec(),
+        });
+        assert_eq!(buf.lines().len(), 2);
+        assert_eq!(buf.lines()[0].as_ascii_text(), "OK");
+        assert_eq!(buf.lines()[0].raw_bytes(), b"OK\r\n");
+        assert_eq!(buf.lines()[0].format_hex(), "4F 4B 0D 0A");
+        assert_eq!(buf.lines()[1].as_ascii_text(), "AAU");
+        assert_eq!(buf.lines()[1].raw_bytes(), &[0x41, 0x41, 0x55, 0x0D, 0x0A]);
+        assert_eq!(buf.lines()[1].format_hex(), "41 41 55 0D 0A");
+        assert_eq!(buf.current_bytes(), 9);
+
+        // 3) HEX-mode filtering matches case-insensitively with whitespace normalization,
+        //    including 0D 0A delimiters and newly arriving incremental chunks
+        buf.clear();
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 10_000,
+            direction: Direction::Rx,
+            data: vec![0xAA, 0x55, 0x01, 0x0D, 0x0A],
+        });
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 20_000,
+            direction: Direction::Rx,
+            data: vec![0x01, 0x03, 0x00, 0x0A],
+        });
+
+        buf.set_filter_with_mode("aa   55", DisplayMode::Hex);
+        assert_eq!(buf.filter_mode(), DisplayMode::Hex);
+        assert_eq!(buf.visible_len(), 1);
+        assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+
+        buf.set_filter_with_mode("0d 0a", DisplayMode::Hex);
+        assert_eq!(buf.visible_len(), 1);
+        assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+
+        // Incremental split CRLF match in HEX mode: "0D" arrives first, then "0A" completes "0D 0A"
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 30_000,
+            direction: Direction::Rx,
+            data: b"HIT\r".to_vec(),
+        });
+        assert_eq!(buf.visible_len(), 1);
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 40_000,
+            direction: Direction::Rx,
+            data: b"\n".to_vec(),
+        });
+        assert_eq!(buf.visible_len(), 2);
+        assert_eq!(buf.visible_line(1).unwrap().format_hex(), "48 49 54 0D 0A");
+        assert_eq!(buf.visible_line(1).unwrap().as_ascii_text(), "HIT");
+
+        // Switching to ASCII mode re-indexes against ascii_cache
+        buf.set_filter_with_mode("HIT", DisplayMode::Ascii);
+        assert_eq!(buf.filter_mode(), DisplayMode::Ascii);
+        assert_eq!(buf.visible_len(), 1);
+        assert_eq!(buf.visible_line(0).unwrap().as_ascii_text(), "HIT");
     }
 }

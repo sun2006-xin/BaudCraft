@@ -1346,7 +1346,9 @@ mod tests {
                 DecodedEvent::ChannelTopologyChanged { channel_count } => {
                     topology_events.push(channel_count);
                 }
-                DecodedEvent::WaveformBatch { .. } | DecodedEvent::CodecWarning(_) => {}
+                DecodedEvent::WaveformBatch { .. }
+                | DecodedEvent::WaveformBatchWithNames { .. }
+                | DecodedEvent::CodecWarning(_) => {}
             });
             if frames.len() < 37 {
                 thread::sleep(Duration::from_millis(2));

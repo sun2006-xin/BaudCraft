@@ -165,6 +165,11 @@ fn test_m2_justfloat_8ch_1khz_sustained_zero_error_zero_drop() {
             DecodedEvent::WaveformBatch {
                 timestamp_ns,
                 channels,
+            }
+            | DecodedEvent::WaveformBatchWithNames {
+                timestamp_ns,
+                channels,
+                ..
             } => {
                 store.push_sample(timestamp_ns, &channels);
             }

@@ -387,6 +387,51 @@ struct SessionShared {
     tx_timer_wakeup_cvar: Condvar,
 }
 
+/// Returns the host's current local-minus-UTC offset in seconds (e.g., `+28_800` for UTC+8).
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i64 {
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+    // SAFETY: `TIME_ZONE_INFORMATION` is a plain Win32 C struct of integer/array POD fields;
+    // zero-initializing it and passing a valid mutable pointer to `GetTimeZoneInformation`
+    // upholds all Win32 FFI invariants.
+    let mut tzi: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let tz_id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if tz_id == TIME_ZONE_ID_INVALID {
+        return 0;
+    }
+    let active_bias = if tz_id == TIME_ZONE_ID_DAYLIGHT {
+        tzi.DaylightBias
+    } else if tz_id == TIME_ZONE_ID_STANDARD {
+        tzi.StandardBias
+    } else {
+        0
+    };
+    // Win32 defines `UTC = local + bias`, so `local - UTC = -(Bias + active_bias) * 60`.
+    let total_bias_mins = i64::from(tzi.Bias).saturating_add(i64::from(active_bias));
+    total_bias_mins.saturating_neg().saturating_mul(60)
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}
+
+fn apply_utc_offset_ns(utc_ns: u64, offset_secs: i64) -> u64 {
+    if offset_secs >= 0 {
+        let offset_ns = offset_secs.unsigned_abs().saturating_mul(1_000_000_000);
+        utc_ns.saturating_add(offset_ns)
+    } else {
+        let offset_ns = offset_secs.unsigned_abs().saturating_mul(1_000_000_000);
+        utc_ns.saturating_sub(offset_ns)
+    }
+}
+
 impl SessionShared {
     fn new(
         state_tx: Sender<TransportState>,
@@ -394,10 +439,11 @@ impl SessionShared {
         data_source: DataSource,
     ) -> Self {
         let epoch_instant = Instant::now();
-        let epoch_wall_ns = SystemTime::now()
+        let utc_wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
+        let epoch_wall_ns = apply_utc_offset_ns(utc_wall_ns, local_utc_offset_secs());
         Self {
             epoch_instant,
             epoch_wall_ns,
@@ -1147,7 +1193,11 @@ impl SessionEngine {
             match self.waveform_rx.recv_deadline(deadline) {
                 Ok(envelope)
                     if envelope.generation == self.shared.active_codec_gen()
-                        && matches!(envelope.event, DecodedEvent::WaveformBatch { .. }) =>
+                        && matches!(
+                            envelope.event,
+                            DecodedEvent::WaveformBatch { .. }
+                                | DecodedEvent::WaveformBatchWithNames { .. }
+                        ) =>
                 {
                     return Some(envelope.event);
                 }
@@ -1739,6 +1789,7 @@ fn spawn_decoder_thread(
                         for event in events.drain(..) {
                             match event {
                                 DecodedEvent::WaveformBatch { .. }
+                                | DecodedEvent::WaveformBatchWithNames { .. }
                                 | DecodedEvent::ChannelTopologyChanged { .. }
                                 | DecodedEvent::StructuredFrame(_) => {
                                     match waveform_tx.try_send(WaveformEnvelope {
@@ -2875,8 +2926,8 @@ mod tests {
             )
             .unwrap();
 
-        // 3 malformed FireWater lines (non-numeric, NaN, inf) followed by 1 valid line
-        harness.inject_rx(b"garble_abc\nNaN,1.0\ninf,2.0\n12.5,25.0\n");
+        // 3 malformed FireWater lines (prefixed non-numeric, NaN, inf) followed by 1 valid line
+        harness.inject_rx(b"sensor:garble_abc\nNaN,1.0\ninf,2.0\n12.5,25.0\n");
 
         let wf = session
             .wait_for_waveform_timeout(Duration::from_millis(500))
@@ -3460,7 +3511,8 @@ mod tests {
                         "stale 6-channel FireWater topology event must be discarded"
                     );
                 }
-                DecodedEvent::WaveformBatch { channels, .. } => {
+                DecodedEvent::WaveformBatch { channels, .. }
+                | DecodedEvent::WaveformBatchWithNames { channels, .. } => {
                     assert_eq!(
                         channels.len(),
                         2,
@@ -3847,5 +3899,86 @@ mod tests {
 
             remove_temp_file_if_exists(&temp_rec);
         }
+    }
+
+    #[test]
+    fn test_local_utc_offset_sane_range_midnight_wraparound_and_replay_unaffected() {
+        let offset = local_utc_offset_secs();
+        assert!(
+            (-14 * 3_600..=14 * 3_600).contains(&offset),
+            "host UTC offset {offset}s outside valid timezone range (-14h..=+14h)"
+        );
+
+        // Realistic 2026 Unix epoch base (2026-01-01 00:00:00 UTC) so negative offsets never underflow
+        let day_base_ns: u64 = 1_767_225_600u64 * 1_000_000_000;
+
+        // 1) Beijing UTC+8: 06:30:00.123 UTC -> [14:30:00.123]
+        let utc_morning = day_base_ns + (6 * 3_600 + 30 * 60) * 1_000_000_000 + 123_000_000;
+        let local_beijing = apply_utc_offset_ns(utc_morning, 8 * 3_600);
+        assert_eq!(format_timestamp_prefix(local_beijing), "[14:30:00.123] ");
+
+        // 2) Positive wrap across midnight: 20:30:00.456 UTC + 8h -> [04:30:00.456]
+        let utc_evening = day_base_ns + (20 * 3_600 + 30 * 60) * 1_000_000_000 + 456_000_000;
+        let local_next_day = apply_utc_offset_ns(utc_evening, 8 * 3_600);
+        assert_eq!(format_timestamp_prefix(local_next_day), "[04:30:00.456] ");
+
+        // 3) Negative wrap backward across midnight: 02:15:00.789 UTC - 8h -> [18:15:00.789]
+        let utc_early = day_base_ns + (2 * 3_600 + 15 * 60) * 1_000_000_000 + 789_000_000;
+        let local_prev_day = apply_utc_offset_ns(utc_early, -8 * 3_600);
+        assert_eq!(format_timestamp_prefix(local_prev_day), "[18:15:00.789] ");
+
+        // 4) Replay timestamps bypass local wall-clock offset and remain 0-based relative (00:00:00.xxx)
+        let records = vec![
+            baudcraft_core::ReplayRecord {
+                offset_ns: 0,
+                data: b"R0\n".to_vec(),
+                source: Some(DataSource::Replay),
+            },
+            baudcraft_core::ReplayRecord {
+                offset_ns: 250_000_000,
+                data: b"R1\n".to_vec(),
+                source: Some(DataSource::Replay),
+            },
+        ];
+        let replay_cfg = baudcraft_core::ReplayConfig {
+            path: "in-memory-tz-check.bcrec".to_string(),
+            speed: 100.0,
+            loop_enabled: false,
+            ..baudcraft_core::ReplayConfig::default()
+        };
+        let parts =
+            crate::open_replay_from_records(records, &replay_cfg).expect("open in-memory replay");
+        let replay_ctrl = parts
+            .replay_control
+            .clone()
+            .expect("replay must expose ReplayControl");
+        let session = SessionEngine::spawn_with_controls_log_and_source(
+            parts,
+            SessionCapacities::default(),
+            None,
+            DataSource::Replay,
+        );
+        replay_ctrl.play();
+
+        let mut chunks = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && chunks.len() < 2 {
+            session.drain_rx_with_budget(Duration::from_millis(10), |chunk| {
+                chunks.push(chunk);
+            });
+            if chunks.len() < 2 {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        session.shutdown_and_flush();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            format_timestamp_prefix(chunks[0].timestamp_ns),
+            "[00:00:00.000] "
+        );
+        assert_eq!(
+            format_timestamp_prefix(chunks[1].timestamp_ns),
+            "[00:00:00.250] "
+        );
     }
 }

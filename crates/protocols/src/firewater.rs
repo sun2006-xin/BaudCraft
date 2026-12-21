@@ -205,6 +205,102 @@ fn format_token_preview(token: &str) -> String {
     }
 }
 
+fn is_clean_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && !prefix.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_valid_kv_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().count() <= 32
+        && !key.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '[' | ']' | '{' | '}' | '<' | '>' | ';')
+        })
+}
+
+fn has_non_tab_control_char(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\t')
+}
+
+enum KvParseOutcome {
+    NotKeyValue,
+    PlainTextLog,
+    Warn(String),
+    Decoded {
+        channel_names: Vec<String>,
+        channels: Vec<f64>,
+    },
+}
+
+fn try_parse_key_value_payload(
+    payload: &str,
+    has_prefix: bool,
+    max_abs_value: f64,
+) -> KvParseOutcome {
+    let mut channel_names = Vec::new();
+    let mut channels = Vec::new();
+    let mut any_numeric_or_special = false;
+    let mut first_bad_token: Option<&str> = None;
+    let mut first_outlier: Option<f64> = None;
+
+    for token in payload.split(',') {
+        let Some((raw_key, raw_val)) = token.split_once('=') else {
+            return KvParseOutcome::NotKeyValue;
+        };
+        let key = raw_key.trim();
+        if !is_valid_kv_key(key) {
+            return KvParseOutcome::NotKeyValue;
+        }
+        if channel_names.len() >= MAX_WAVEFORM_CHANNELS {
+            return KvParseOutcome::Warn(format!(
+                "FireWater line exceeded maximum {MAX_WAVEFORM_CHANNELS} channels; dropped"
+            ));
+        }
+
+        let val_str = raw_val.trim();
+        match val_str.parse::<f64>() {
+            Ok(value) => {
+                any_numeric_or_special = true;
+                if !value.is_finite() || value.abs() > max_abs_value {
+                    if first_outlier.is_none() {
+                        first_outlier = Some(value);
+                    }
+                } else {
+                    channel_names.push(key.to_string());
+                    channels.push(value);
+                }
+            }
+            Err(_) => {
+                if first_bad_token.is_none() {
+                    first_bad_token = Some(val_str);
+                }
+            }
+        }
+    }
+
+    if let Some(outlier) = first_outlier {
+        return KvParseOutcome::Warn(format!(
+            "FireWater rejected non-finite or out-of-range sample ({outlier}); dropped line"
+        ));
+    }
+
+    if let Some(bad) = first_bad_token {
+        if any_numeric_or_special || has_prefix || has_non_tab_control_char(payload) {
+            let preview = format_token_preview(bad);
+            return KvParseOutcome::Warn(format!(
+                "FireWater failed to parse float token {preview}; dropped line"
+            ));
+        }
+        return KvParseOutcome::PlainTextLog;
+    }
+
+    KvParseOutcome::Decoded {
+        channel_names,
+        channels,
+    }
+}
+
 fn decode_line(
     line: &[u8],
     ts_ns: u64,
@@ -220,11 +316,10 @@ fn decode_line(
         return;
     };
 
-    let payload = match text.split_once(':') {
-        Some((_prefix, rest)) => rest,
-        None => text,
-    }
-    .trim();
+    let (has_prefix, payload) = match text.split_once(':') {
+        Some((prefix, rest)) if is_clean_prefix(prefix) => (true, rest.trim()),
+        _ => (false, text.trim()),
+    };
 
     if payload.is_empty() {
         out.push(DecodedEvent::CodecWarning(
@@ -233,29 +328,89 @@ fn decode_line(
         return;
     }
 
+    match try_parse_key_value_payload(payload, has_prefix, max_abs_value) {
+        KvParseOutcome::Decoded {
+            channel_names,
+            channels,
+        } => {
+            let channel_count = channels.len();
+            if *last_channel_count != Some(channel_count) {
+                *last_channel_count = Some(channel_count);
+                out.push(DecodedEvent::ChannelTopologyChanged { channel_count });
+            }
+            out.push(DecodedEvent::WaveformBatchWithNames {
+                timestamp_ns: ts_ns,
+                channel_names,
+                channels,
+            });
+            return;
+        }
+        KvParseOutcome::PlainTextLog => return,
+        KvParseOutcome::Warn(msg) => {
+            out.push(DecodedEvent::CodecWarning(msg));
+            return;
+        }
+        KvParseOutcome::NotKeyValue => {}
+    }
+
     let mut channels = Vec::new();
+    let mut any_numeric_or_special = false;
+    let mut first_bad_token: Option<&str> = None;
+    let mut first_outlier: Option<f64> = None;
+
     for token in payload.split(',') {
-        if channels.len() >= MAX_WAVEFORM_CHANNELS {
+        if channels.len() >= MAX_WAVEFORM_CHANNELS
+            && first_bad_token.is_none()
+            && first_outlier.is_none()
+        {
             out.push(DecodedEvent::CodecWarning(format!(
                 "FireWater line exceeded maximum {MAX_WAVEFORM_CHANNELS} channels; dropped"
             )));
             return;
         }
         let trimmed = token.trim();
-        let Ok(value) = trimmed.parse::<f64>() else {
-            let preview = format_token_preview(trimmed);
+        match trimmed.parse::<f64>() {
+            Ok(value) => {
+                any_numeric_or_special = true;
+                if !value.is_finite() || value.abs() > max_abs_value {
+                    if first_outlier.is_none() {
+                        first_outlier = Some(value);
+                    }
+                } else {
+                    channels.push(value);
+                }
+            }
+            Err(_) => {
+                if first_bad_token.is_none() {
+                    first_bad_token = Some(trimmed);
+                }
+            }
+        }
+    }
+
+    if let Some(outlier) = first_outlier {
+        out.push(DecodedEvent::CodecWarning(format!(
+            "FireWater rejected non-finite or out-of-range sample ({outlier}); dropped line"
+        )));
+        return;
+    }
+
+    if let Some(bad) = first_bad_token {
+        // Emit a warning only when the line looks like a broken data frame:
+        // - partially numeric CSV (e.g. `1.25,bad,3.0` or `1.0,`),
+        // - explicit compact FireWater `prefix:token` (e.g. `sensor:abc`), or
+        // - binary/control-character garbage (e.g. 0x1B ESC flood).
+        // Ordinary printable plain-text printf logs (e.g. `[INFO] wifi connected`, `OK`,
+        // `System ready`, `AT+CGMR`, `INFO: boot complete`) are silently ignored so mixed UART
+        // logging never spams decode errors.
+        let compact_prefixed_frame = has_prefix && !payload.chars().any(char::is_whitespace);
+        if any_numeric_or_special || compact_prefixed_frame || has_non_tab_control_char(text) {
+            let preview = format_token_preview(bad);
             out.push(DecodedEvent::CodecWarning(format!(
                 "FireWater failed to parse float token {preview}; dropped line"
             )));
-            return;
-        };
-        if !value.is_finite() || value.abs() > max_abs_value {
-            out.push(DecodedEvent::CodecWarning(format!(
-                "FireWater rejected non-finite or out-of-range sample ({value}); dropped line"
-            )));
-            return;
         }
-        channels.push(value);
+        return;
     }
 
     let channel_count = channels.len();
@@ -324,7 +479,11 @@ mod tests {
     fn test_firewater_topology_ordering_and_reset() {
         let mut codec = FireWaterCodec::default();
         let mut out = Vec::new();
-        codec.decode(b"1.0,2.0\n3.0,4.0\nbad_line\n5.0,6.0\n", 10, &mut out);
+        codec.decode(
+            b"1.0,2.0\n3.0,4.0\nsensor:bad_line\n5.0,6.0\n",
+            10,
+            &mut out,
+        );
         assert_eq!(out.len(), 5);
         assert_eq!(
             out[0],
@@ -537,12 +696,12 @@ mod tests {
         //    the 48-byte escaped cap to verify UTF-8 char-boundary safety (zero panic).
         for prefix in ["", "a", "ab", "abc"] {
             out.clear();
-            let mut utf8_line = String::from(prefix);
+            let mut token = String::from(prefix);
             for _ in 0..40 {
-                utf8_line.push_str("中文波形🚀");
+                token.push_str("中文波形🚀");
             }
-            let expected_token_bytes = utf8_line.len();
-            utf8_line.push('\n');
+            let expected_token_bytes = token.len();
+            let utf8_line = format!("ch:{token}\n");
             codec.decode(utf8_line.as_bytes(), 2_000, &mut out);
 
             assert_eq!(out.len(), 1);
@@ -560,7 +719,7 @@ mod tests {
 
         // 3) Short invalid token stays intact without truncation marker
         out.clear();
-        codec.decode(b"bad_tok\n", 3_000, &mut out);
+        codec.decode(b"ch:bad_tok\n", 3_000, &mut out);
         assert_eq!(out.len(), 1);
         let DecodedEvent::CodecWarning(ref short_msg) = out[0] else {
             panic!("expected CodecWarning for short invalid token");
@@ -584,5 +743,83 @@ mod tests {
             .count();
         assert_eq!(batch_count, 10_000);
         assert_eq!(codec.remainder_len(), 0);
+    }
+
+    #[test]
+    fn test_firewater_parses_key_value_named_channels_and_ignores_plain_printf_logs() {
+        let mut codec = FireWaterCodec::default();
+        let mut out = Vec::new();
+
+        // 1) Mixed plain-text MCU printf logs + key=value named channels + classic CSV
+        let stream = concat!(
+            "[INFO] wifi connected\r\n",
+            "System ready\n",
+            "OK\r\n",
+            "AT+CGMR\n",
+            "INFO: boot complete\n",
+            "[INFO] retry=3\n",
+            "status=ok, mode=idle\n",
+            "temp=25.6, humi=68.2\r\n",
+            "d:v_bat=3.72, i_load=-0.45\n",
+            "1.25, 2.50\n",
+        );
+        codec.decode(stream.as_bytes(), 5_000, &mut out);
+
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, DecodedEvent::CodecWarning(_))),
+            "ordinary plain-text MCU printf logs must NOT emit CodecWarning: {out:?}"
+        );
+        assert_eq!(
+            out,
+            vec![
+                DecodedEvent::ChannelTopologyChanged { channel_count: 2 },
+                DecodedEvent::WaveformBatchWithNames {
+                    timestamp_ns: 5_000,
+                    channel_names: vec!["temp".to_string(), "humi".to_string()],
+                    channels: vec![25.6, 68.2],
+                },
+                DecodedEvent::WaveformBatchWithNames {
+                    timestamp_ns: 5_000,
+                    channel_names: vec!["v_bat".to_string(), "i_load".to_string()],
+                    channels: vec![3.72, -0.45],
+                },
+                DecodedEvent::WaveformBatch {
+                    timestamp_ns: 5_000,
+                    channels: vec![1.25, 2.50],
+                },
+            ]
+        );
+
+        // 2) Corrupt key=value, NaN/inf/outlier, partial numeric CSV, and prefixed bad tokens
+        //    MUST still emit CodecWarning!
+        let broken_lines: &[&[u8]] = &[
+            b"temp=NaN, humi=68.2\n",
+            b"temp=inf, humi=68.2\n",
+            b"temp=1e20, humi=68.2\n",
+            b"temp=25.6, humi=bad\n",
+            b"1.25,abc,3.0\n",
+            b"sensor:abc\n",
+            b"NaN\n",
+            b"inf\n",
+        ];
+        for &line in broken_lines {
+            out.clear();
+            codec.decode(line, 6_000, &mut out);
+            assert!(
+                out.iter()
+                    .any(|e| matches!(e, DecodedEvent::CodecWarning(_))),
+                "expected CodecWarning for broken line {:?}",
+                String::from_utf8_lossy(line)
+            );
+            assert!(
+                !out.iter().any(|e| matches!(
+                    e,
+                    DecodedEvent::WaveformBatch { .. }
+                        | DecodedEvent::WaveformBatchWithNames { .. }
+                )),
+                "broken line must not emit waveform batch: {out:?}"
+            );
+        }
     }
 }

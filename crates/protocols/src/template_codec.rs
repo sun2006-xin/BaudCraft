@@ -2,8 +2,8 @@
 
 use baudcraft_core::{
     ByteEndian, ChecksumKind, DecodedEvent, DecodedField, DecodedFrameRecord, FieldDataType,
-    FieldRole, FrameLengthMode, LengthFieldWidth, MAX_WAVEFORM_CHANNELS, ProtocolCodec,
-    ProtocolTemplate, TemplateField, TimeSource, format_hex_upper,
+    FieldRole, FrameLengthMode, LengthFieldWidth, MAX_TEMPLATE_FRAME_BYTES, MAX_WAVEFORM_CHANNELS,
+    ProtocolCodec, ProtocolTemplate, TemplateField, TimeSource, format_hex_upper,
 };
 
 use crate::checksum::{checksum_matches, verify_checksum};
@@ -29,6 +29,8 @@ const MAX_LOOKAHEAD_CRC_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone)]
 pub struct TemplateCodec {
     template: ProtocolTemplate,
+    plot_field_to_slot: Vec<Option<usize>>,
+    plot_slot_labels: Vec<String>,
     remainder: Vec<u8>,
     lookahead_checked_len: usize,
     next_frame_id: u64,
@@ -40,8 +42,11 @@ impl TemplateCodec {
     /// Creates a new `TemplateCodec` after validating `template`.
     pub fn new(template: ProtocolTemplate) -> Result<Self, String> {
         template.validate()?;
+        let (plot_field_to_slot, plot_slot_labels) = build_plot_slot_mapping(&template);
         Ok(Self {
             template,
+            plot_field_to_slot,
+            plot_slot_labels,
             remainder: Vec::new(),
             lookahead_checked_len: 0,
             next_frame_id: 1,
@@ -54,8 +59,12 @@ impl TemplateCodec {
     /// [`ProtocolTemplate::generic_binary_example`] protocol template.
     #[must_use]
     pub fn generic_binary_example() -> Self {
+        let template = ProtocolTemplate::generic_binary_example();
+        let (plot_field_to_slot, plot_slot_labels) = build_plot_slot_mapping(&template);
         Self {
-            template: ProtocolTemplate::generic_binary_example(),
+            template,
+            plot_field_to_slot,
+            plot_slot_labels,
             remainder: Vec::new(),
             lookahead_checked_len: 0,
             next_frame_id: 1,
@@ -235,12 +244,12 @@ impl TemplateCodec {
         let mut device_ts_ns: Option<u64> = None;
         let mut time_source = TimeSource::HostRx;
         let mut fields = Vec::with_capacity(self.template.fields.len());
-        let mut plot_channel_names = Vec::new();
-        let mut plot_values = Vec::new();
+        let mut slot_values = vec![f64::NAN; self.plot_slot_labels.len()];
+        let mut any_plotted = false;
         let mut plot_field_indices = Vec::new();
         let mut plot_outlier_warning: Option<String> = None;
 
-        for tpl_field in &self.template.fields {
+        for (tpl_idx, tpl_field) in self.template.fields.iter().enumerate() {
             if let Some((cond_offset, expected_byte)) = tpl_field.when_byte_eq
                 && (cond_offset >= payload_end || frame[cond_offset] != expected_byte)
             {
@@ -292,11 +301,14 @@ impl TemplateCodec {
                     }
                 }
                 FieldRole::PlotChannel => {
-                    if !checksum_failed && plot_values.len() < MAX_WAVEFORM_CHANNELS {
+                    if !checksum_failed
+                        && let Some(slot_idx) =
+                            self.plot_field_to_slot.get(tpl_idx).copied().flatten()
+                    {
                         if phys.is_finite() && phys.abs() <= self.max_abs_value {
                             plotted = true;
-                            plot_channel_names.push(tpl_field.name.clone());
-                            plot_values.push(phys);
+                            slot_values[slot_idx] = phys;
+                            any_plotted = true;
                             plot_field_indices.push(fields.len());
                         } else if plot_outlier_warning.is_none() {
                             plot_outlier_warning = Some(format!(
@@ -323,16 +335,19 @@ impl TemplateCodec {
 
         // If any plot channel was non-finite or out of range, drop all plot values for this frame
         // so downstream channels never shift indices or pollute the Y-axis.
-        if let Some(warning) = plot_outlier_warning {
-            plot_channel_names.clear();
-            plot_values.clear();
+        let (plot_channel_names, plot_values) = if let Some(warning) = plot_outlier_warning {
             for idx in plot_field_indices {
                 if let Some(field) = fields.get_mut(idx) {
                     field.plotted = false;
                 }
             }
             out.push(DecodedEvent::CodecWarning(warning));
-        }
+            (Vec::new(), Vec::new())
+        } else if any_plotted {
+            (self.plot_slot_labels.clone(), slot_values)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         if !checksum_failed && !plot_values.is_empty() {
             let channel_count = plot_values.len();
@@ -477,12 +492,40 @@ fn candidate_frame_len(template: &ProtocolTemplate, buf: &[u8], start: usize) ->
             let Some(frame_len) = extra_bytes.checked_add(payload_len) else {
                 return FrameLenStatus::InvalidLength;
             };
-            if frame_len < template.min_frame_len() || frame_len > template.max_frame_len() {
+            let checksum_len = template.checksum.byte_len();
+            let len_field_end = offset.saturating_add(width.byte_len());
+            let min_valid = template
+                .min_frame_len()
+                .max(len_field_end.saturating_add(checksum_len))
+                .max(template.header.len().saturating_add(checksum_len));
+            let max_valid = template.max_frame_len().min(MAX_TEMPLATE_FRAME_BYTES);
+            if frame_len < min_valid || frame_len > max_valid {
                 return FrameLenStatus::InvalidLength;
             }
             FrameLenStatus::Len(frame_len)
         }
     }
+}
+
+fn build_plot_slot_mapping(template: &ProtocolTemplate) -> (Vec<Option<usize>>, Vec<String>) {
+    let mut field_to_slot = Vec::with_capacity(template.fields.len());
+    let mut labels = Vec::new();
+    for field in &template.fields {
+        if field.role == FieldRole::PlotChannel && labels.len() < MAX_WAVEFORM_CHANNELS {
+            let slot_idx = labels.len();
+            let unit = field.unit.trim();
+            let label = if unit.is_empty() {
+                field.name.clone()
+            } else {
+                format!("{} ({unit})", field.name)
+            };
+            labels.push(label);
+            field_to_slot.push(Some(slot_idx));
+        } else {
+            field_to_slot.push(None);
+        }
+    }
+    (field_to_slot, labels)
 }
 
 #[inline]
@@ -1364,5 +1407,311 @@ mod tests {
         assert_eq!(frames_b[0].seq, Some(77));
         assert_eq!(frames_b[0].raw_bytes, real_u16_frame);
         assert_eq!(u16_codec.remainder_len(), 0);
+    }
+
+    #[test]
+    fn test_length_field_total_frame_len_extra_bytes_zero_and_payload_plus_crc_roundtrip() {
+        // Case 1: extra_bytes = 0 (LEN = total frame length including header + len + payload + CRC)
+        let total_len_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "TotalLenFrame".to_string(),
+            description: "LEN equals total frame bytes (extra_bytes = 0)".to_string(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 0,
+                max_payload: 64,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(256),
+            fields: vec![
+                TemplateField {
+                    name: "Seq".to_string(),
+                    offset: 3,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Sequence,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "Temp".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::I16,
+                    endian: ByteEndian::Big,
+                    scale: 0.1,
+                    bias: 0.0,
+                    unit: "°C".to_string(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        let encoded_total = encode_template_frame(
+            &total_len_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("Temp".to_string(), 25.6)],
+                seq: Some(7),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode extra_bytes=0 template");
+        // [AA 55][LEN=8][SEQ=7][TEMP=01 00][CRC16:2] -> total 8 bytes, LEN byte = 8
+        assert_eq!(encoded_total.wire_bytes.len(), 8);
+        assert_eq!(encoded_total.wire_bytes[2], 8);
+
+        // Prepend corrupt undersized LEN frames (LEN=0, LEN=1, LEN=4 < min_valid 5) before valid frame
+        let mut stream = vec![0xAA, 0x55, 0x00, 0xAA, 0x55, 0x01, 0xAA, 0x55, 0x04];
+        stream.extend_from_slice(&encoded_total.wire_bytes);
+
+        let mut codec = TemplateCodec::new(total_len_tpl).expect("valid extra_bytes=0 codec");
+        let mut out = Vec::new();
+        for &b in &stream {
+            codec.decode(&[b], 10_000, &mut out);
+        }
+        let frames = extract_frames(&out);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].checksum_ok, Some(true));
+        assert_eq!(frames[0].seq, Some(7));
+        assert_eq!(frames[0].plot_channel_names, vec!["Temp (°C)".to_string()]);
+        assert!((frames[0].plot_values[0] - 25.6).abs() < 1e-9);
+        assert_eq!(frames[0].raw_bytes, encoded_total.wire_bytes);
+
+        // Case 2: extra_bytes = 3 (LEN = payload + CRC, i.e., total = 3 + LEN)
+        let payload_crc_tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "PayloadPlusCrcFrame".to_string(),
+            description: "LEN equals payload + CRC (extra_bytes = 3)".to_string(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::LengthField {
+                offset: 2,
+                width: LengthFieldWidth::U8,
+                endian: ByteEndian::Big,
+                extra_bytes: 3,
+                max_payload: 64,
+            },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(256),
+            fields: vec![
+                TemplateField {
+                    name: "Seq".to_string(),
+                    offset: 3,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Sequence,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "Pressure".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 0.01,
+                    bias: 0.0,
+                    unit: "kPa".to_string(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        let encoded_pc = encode_template_frame(
+            &payload_crc_tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("Pressure".to_string(), 101.32)],
+                seq: Some(9),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode payload+CRC template");
+        // [AA 55][LEN=5][SEQ=9][PRESS=27 94][CRC16:2] -> total 8 bytes, LEN = 8 - 3 = 5
+        assert_eq!(encoded_pc.wire_bytes.len(), 8);
+        assert_eq!(encoded_pc.wire_bytes[2], 5);
+
+        let mut codec_pc = TemplateCodec::new(payload_crc_tpl).expect("valid payload+CRC codec");
+        let mut out_pc = Vec::new();
+        codec_pc.decode(&encoded_pc.wire_bytes, 20_000, &mut out_pc);
+        let frames_pc = extract_frames(&out_pc);
+        assert_eq!(frames_pc.len(), 1);
+        assert_eq!(frames_pc[0].checksum_ok, Some(true));
+        assert_eq!(frames_pc[0].seq, Some(9));
+        assert_eq!(
+            frames_pc[0].plot_channel_names,
+            vec!["Pressure (kPa)".to_string()]
+        );
+        assert!((frames_pc[0].plot_values[0] - 101.32).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_conditional_multi_message_template_preserves_fixed_plot_slots_and_units() {
+        let tpl = ProtocolTemplate {
+            version: PROTOCOL_TEMPLATE_SCHEMA_VERSION,
+            name: "MultiMsg".to_string(),
+            description: "Conditional multi-message telemetry with fixed plot slots".to_string(),
+            header: vec![0xAA, 0x55],
+            length_mode: FrameLengthMode::Fixed { total_bytes: 10 },
+            checksum: ChecksumKind::Crc16ModbusLe,
+            seq_modulus: Some(256),
+            fields: vec![
+                TemplateField {
+                    name: "Seq".to_string(),
+                    offset: 2,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::Sequence,
+                    when_byte_eq: None,
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "MsgType".to_string(),
+                    offset: 3,
+                    data_type: FieldDataType::U8,
+                    endian: ByteEndian::Big,
+                    scale: 1.0,
+                    bias: 0.0,
+                    unit: String::new(),
+                    role: FieldRole::MsgType,
+                    when_byte_eq: None,
+                    value_labels: vec![
+                        (1, "ENV".to_string()),
+                        (2, "POWER".to_string()),
+                        (3, "ACK".to_string()),
+                    ],
+                },
+                TemplateField {
+                    name: "温度".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::I16,
+                    endian: ByteEndian::Big,
+                    scale: 0.1,
+                    bias: 0.0,
+                    unit: "°C".to_string(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: Some((3, 1)),
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "湿度".to_string(),
+                    offset: 6,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 0.1,
+                    bias: 0.0,
+                    unit: "%RH".to_string(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: Some((3, 1)),
+                    value_labels: Vec::new(),
+                },
+                TemplateField {
+                    name: "电池电压".to_string(),
+                    offset: 4,
+                    data_type: FieldDataType::U16,
+                    endian: ByteEndian::Big,
+                    scale: 0.01,
+                    bias: 0.0,
+                    unit: "V".to_string(),
+                    role: FieldRole::PlotChannel,
+                    when_byte_eq: Some((3, 2)),
+                    value_labels: Vec::new(),
+                },
+            ],
+        };
+
+        let frame_a = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![
+                    ("MsgType".to_string(), 1.0),
+                    ("温度".to_string(), 25.5),
+                    ("湿度".to_string(), 60.0),
+                ],
+                seq: Some(1),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode frame A")
+        .wire_bytes;
+
+        let frame_b = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("MsgType".to_string(), 2.0), ("电池电压".to_string(), 3.70)],
+                seq: Some(2),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode frame B")
+        .wire_bytes;
+
+        let frame_ack = encode_template_frame(
+            &tpl,
+            &TemplateEncodeInput {
+                field_values: vec![("MsgType".to_string(), 3.0)],
+                seq: Some(3),
+                ..TemplateEncodeInput::default()
+            },
+        )
+        .expect("encode ACK frame")
+        .wire_bytes;
+
+        let mut codec = TemplateCodec::new(tpl).expect("valid multi-msg codec");
+        let mut out = Vec::new();
+        codec.decode(&frame_a, 1_000, &mut out);
+        codec.decode(&frame_b, 2_000, &mut out);
+        codec.decode(&frame_ack, 3_000, &mut out);
+
+        let expected_names = vec![
+            "温度 (°C)".to_string(),
+            "湿度 (%RH)".to_string(),
+            "电池电压 (V)".to_string(),
+        ];
+        let topo: Vec<usize> = out
+            .iter()
+            .filter_map(|e| match e {
+                DecodedEvent::ChannelTopologyChanged { channel_count } => Some(*channel_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            topo,
+            vec![3],
+            "topology must stabilize once to 3 fixed slots"
+        );
+
+        let frames = extract_frames(&out);
+        assert_eq!(frames.len(), 3);
+
+        // Frame A: slots 0 & 1 active, slot 2 = NaN
+        assert_eq!(frames[0].plot_channel_names, expected_names);
+        assert_eq!(frames[0].plot_values.len(), 3);
+        assert!((frames[0].plot_values[0] - 25.5).abs() < 1e-9);
+        assert!((frames[0].plot_values[1] - 60.0).abs() < 1e-9);
+        assert!(frames[0].plot_values[2].is_nan());
+
+        // Frame B: slots 0 & 1 = NaN, slot 2 = 3.70 (ZERO aliasing onto slot 0!)
+        assert_eq!(frames[1].plot_channel_names, expected_names);
+        assert_eq!(frames[1].plot_values.len(), 3);
+        assert!(frames[1].plot_values[0].is_nan());
+        assert!(frames[1].plot_values[1].is_nan());
+        assert!((frames[1].plot_values[2] - 3.70).abs() < 1e-9);
+
+        // Frame C (ACK): no PlotChannel matched -> plot_values & plot_channel_names stay empty
+        assert!(frames[2].plot_values.is_empty());
+        assert!(frames[2].plot_channel_names.is_empty());
     }
 }

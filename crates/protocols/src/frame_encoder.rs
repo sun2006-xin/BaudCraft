@@ -802,22 +802,24 @@ fn encode_single_clean_frame(
             max_payload,
             ..
         } => {
-            let base_data_len = extra_bytes.saturating_sub(checksum_len);
-            let payload_len = required_data_end.saturating_sub(base_data_len);
-            if payload_len > max_payload {
+            let required_total = required_data_end
+                .checked_add(checksum_len)
+                .ok_or_else(|| "模板总帧长计算溢出".to_string())?;
+            let total = required_total.max(min_frame_len);
+            let raw_len_val = total.checked_sub(extra_bytes).ok_or_else(|| {
+                format!("计算所得总帧长 {total} 小于固定附加字节数 {extra_bytes}")
+            })?;
+            if raw_len_val > max_payload {
                 return Err(format!(
-                    "计算所得载荷长度 {payload_len} 字节超过模板允许上限 {max_payload} 字节"
+                    "计算所得长度字段值 {raw_len_val} 超过模板允许上限 {max_payload}"
                 ));
             }
-            let total = extra_bytes
-                .checked_add(payload_len)
-                .ok_or_else(|| "模板总帧长计算溢出".to_string())?;
             if total < min_frame_len || total > max_frame_len {
                 return Err(format!(
                     "计算所得总帧长 {total} 字节超出模板范围 ({min_frame_len}..={max_frame_len})"
                 ));
             }
-            (total, Some(payload_len))
+            (total, Some(raw_len_val))
         }
     };
 

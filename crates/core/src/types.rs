@@ -373,6 +373,11 @@ pub enum DecodedEvent {
         timestamp_ns: u64,
         channels: Vec<f64>,
     },
+    WaveformBatchWithNames {
+        timestamp_ns: u64,
+        channel_names: Vec<String>,
+        channels: Vec<f64>,
+    },
     ChannelTopologyChanged {
         channel_count: usize,
     },
