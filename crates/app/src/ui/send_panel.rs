@@ -728,208 +728,213 @@ fn render_send_panel_inner(
         return actions;
     }
 
-    // Pure read-only validation of current input & periodic interval
-    let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
-    let hex_error = if state.mode == SendMode::Hex {
-        payload_res.as_ref().err().cloned()
-    } else {
-        state.checksum_error = None;
-        None
-    };
+    // Pure read-only validation of periodic interval
     let interval_res = parse_periodic_interval_ms(&state.periodic_interval_input);
 
     let editor_editable = !is_periodic_running;
     let compact_row1 = panel_width < 480.0;
 
     // Row 1: Encoding mode, line ending, send history dropdown (locked while periodic TX runs)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(if compact_row1 { 4.0 } else { 6.0 }, 3.0);
-        ui.spacing_mut().button_padding = Vec2::new(if compact_row1 { 6.0 } else { 8.0 }, 3.0);
+    let row1_payload_res = ui
+        .horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(if compact_row1 { 4.0 } else { 6.0 }, 3.0);
+            ui.spacing_mut().button_padding = Vec2::new(if compact_row1 { 6.0 } else { 8.0 }, 3.0);
 
-        ui.add(
-            egui::Label::new(
-                RichText::new(if compact_row1 {
-                    "格式"
-                } else {
-                    "发送格式"
-                })
-                .color(palette.text_muted),
-            )
-            .wrap_mode(egui::TextWrapMode::Extend),
-        );
-        ui.add_enabled_ui(editor_editable, |ui| {
-            let mut chosen_mode = state.mode;
-            let ascii_resp = ui
-                .selectable_value(&mut chosen_mode, SendMode::Ascii, "ASCII")
-                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-            let hex_resp = ui
-                .selectable_value(&mut chosen_mode, SendMode::Hex, "HEX")
-                .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-            if chosen_mode != state.mode {
-                state.set_mode(chosen_mode);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if compact_row1 {
+                        "格式"
+                    } else {
+                        "发送格式"
+                    })
+                    .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            ui.add_enabled_ui(editor_editable, |ui| {
+                let mut chosen_mode = state.mode;
+                let ascii_resp = ui
+                    .selectable_value(&mut chosen_mode, SendMode::Ascii, "ASCII")
+                    .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+                let hex_resp = ui
+                    .selectable_value(&mut chosen_mode, SendMode::Hex, "HEX")
+                    .on_disabled_hover_text(PERIODIC_LOCK_HINT);
+                if chosen_mode != state.mode {
+                    state.set_mode(chosen_mode);
+                }
+                #[cfg(test)]
+                if let Some(p) = probe.as_deref_mut() {
+                    p.row1_controls.push(("ascii", ascii_resp.rect));
+                    p.row1_controls.push(("hex", hex_resp.rect));
+                }
+                #[cfg(not(test))]
+                {
+                    drop(ascii_resp);
+                    drop(hex_resp);
+                }
+            });
+
+            if !compact_row1 {
+                ui.separator();
+            }
+
+            ui.add(
+                egui::Label::new(RichText::new("尾缀").color(palette.text_muted))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            let ending_width = if compact_row1 { 88.0 } else { 98.0 };
+            let prev_ending = state.line_ending;
+            let ending_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(ending_width, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(ending_width);
+                        ui.add_enabled_ui(editor_editable, |ui| {
+                            egui::ComboBox::from_id_salt("send_line_ending_combo")
+                                .selected_text(state.line_ending.label())
+                                .width(ending_width)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for ending in [
+                                        LineEnding::None,
+                                        LineEnding::CrLf,
+                                        LineEnding::Lf,
+                                        LineEnding::Cr,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.line_ending,
+                                            ending,
+                                            ending.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_disabled_hover_text(PERIODIC_LOCK_HINT)
+                        })
+                        .inner
+                    },
+                )
+                .inner;
+            if state.line_ending != prev_ending && state.mode == SendMode::Ascii {
+                state.last_ascii_line_ending = state.line_ending;
             }
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
-                p.row1_controls.push(("ascii", ascii_resp.rect));
-                p.row1_controls.push(("hex", hex_resp.rect));
+                p.row1_controls.push(("line_ending", ending_resp.rect));
             }
             #[cfg(not(test))]
-            {
-                drop(ascii_resp);
-                drop(hex_resp);
+            drop(ending_resp);
+
+            if !compact_row1 {
+                ui.separator();
             }
-        });
 
-        if !compact_row1 {
-            ui.separator();
-        }
-
-        ui.add(
-            egui::Label::new(RichText::new("尾缀").color(palette.text_muted))
-                .wrap_mode(egui::TextWrapMode::Extend),
-        );
-        let ending_width = if compact_row1 { 88.0 } else { 98.0 };
-        let prev_ending = state.line_ending;
-        let ending_resp = ui
-            .allocate_ui_with_layout(
-                Vec2::new(ending_width, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(ending_width);
-                    ui.add_enabled_ui(editor_editable, |ui| {
-                        egui::ComboBox::from_id_salt("send_line_ending_combo")
-                            .selected_text(state.line_ending.label())
-                            .width(ending_width)
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                for ending in [
-                                    LineEnding::None,
-                                    LineEnding::CrLf,
-                                    LineEnding::Lf,
-                                    LineEnding::Cr,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut state.line_ending,
-                                        ending,
-                                        ending.label(),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_disabled_hover_text(PERIODIC_LOCK_HINT)
-                    })
-                    .inner
-                },
-            )
-            .inner;
-        if state.line_ending != prev_ending && state.mode == SendMode::Ascii {
-            state.last_ascii_line_ending = state.line_ending;
-        }
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.row1_controls.push(("line_ending", ending_resp.rect));
-        }
-        #[cfg(not(test))]
-        drop(ending_resp);
-
-        if !compact_row1 {
-            ui.separator();
-        }
-
-        let history_width = if compact_row1 { 100.0 } else { 124.0 };
-        let history_resp = ui
-            .allocate_ui_with_layout(
-                Vec2::new(history_width, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(history_width);
-                    ui.add_enabled_ui(editor_editable, |ui| {
-                        egui::ComboBox::from_id_salt("send_history_combo")
-                            .selected_text(format!("发送历史 ({})", state.history.len()))
-                            .width(history_width)
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                if state.history.is_empty() {
-                                    ui.label(
-                                        RichText::new("暂无发送历史").color(palette.text_muted),
-                                    );
-                                } else {
-                                    let mut picked_idx: Option<usize> = None;
-                                    for (idx, item) in state.history.iter().enumerate() {
-                                        let mode_tag = match state
-                                            .history_modes
-                                            .get(idx)
-                                            .copied()
-                                            .unwrap_or(SendMode::Ascii)
-                                        {
-                                            SendMode::Ascii => "[ASC]",
-                                            SendMode::Hex => "[HEX]",
-                                        };
-                                        let preview =
-                                            format!("{mode_tag} {}", truncate_preview(item, 36));
-                                        if ui.selectable_label(false, preview).clicked() {
-                                            picked_idx = Some(idx);
+            let history_width = if compact_row1 { 100.0 } else { 124.0 };
+            let history_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(history_width, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(history_width);
+                        ui.add_enabled_ui(editor_editable, |ui| {
+                            egui::ComboBox::from_id_salt("send_history_combo")
+                                .selected_text(format!("发送历史 ({})", state.history.len()))
+                                .width(history_width)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    if state.history.is_empty() {
+                                        ui.label(
+                                            RichText::new("暂无发送历史").color(palette.text_muted),
+                                        );
+                                    } else {
+                                        let mut picked_idx: Option<usize> = None;
+                                        for (idx, item) in state.history.iter().enumerate() {
+                                            let mode_tag = match state
+                                                .history_modes
+                                                .get(idx)
+                                                .copied()
+                                                .unwrap_or(SendMode::Ascii)
+                                            {
+                                                SendMode::Ascii => "[ASC]",
+                                                SendMode::Hex => "[HEX]",
+                                            };
+                                            let preview = format!(
+                                                "{mode_tag} {}",
+                                                truncate_preview(item, 36)
+                                            );
+                                            if ui.selectable_label(false, preview).clicked() {
+                                                picked_idx = Some(idx);
+                                            }
+                                        }
+                                        if let Some(idx) = picked_idx {
+                                            state.select_history_entry(idx);
                                         }
                                     }
-                                    if let Some(idx) = picked_idx {
-                                        state.select_history_entry(idx);
-                                    }
-                                }
-                            })
-                            .response
-                            .on_disabled_hover_text(PERIODIC_LOCK_HINT)
-                    })
-                    .inner
-                },
-            )
-            .inner;
-        #[cfg(test)]
-        if let Some(p) = probe.as_deref_mut() {
-            p.row1_controls.push(("history", history_resp.rect));
-        }
-        #[cfg(not(test))]
-        drop(history_resp);
-
-        let row1_payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
-        if let Ok(ref payload) = row1_payload_res {
-            let byte_text = format!("{} 字节", payload.len());
-            let digits = payload.len().to_string().len() as f32;
-            let required_right_width = BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH.max(digits * 8.0 + 36.0);
-            let remaining_x = ui.available_size_before_wrap().x;
-            let right_align =
-                should_right_align_byte_count(remaining_x) && remaining_x >= required_right_width;
+                                })
+                                .response
+                                .on_disabled_hover_text(PERIODIC_LOCK_HINT)
+                        })
+                        .inner
+                    },
+                )
+                .inner;
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
-                p.byte_count_right_aligned = right_align;
-            }
-            let byte_widget = egui::Label::new(
-                RichText::new(byte_text)
-                    .monospace()
-                    .color(palette.text_muted),
-            )
-            .wrap_mode(egui::TextWrapMode::Extend);
-            let byte_resp = if right_align {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(byte_widget)
-                })
-                .inner
-            } else {
-                ui.add(byte_widget)
-            };
-            #[cfg(test)]
-            if let Some(p) = probe.as_deref_mut() {
-                p.row1_controls.push(("byte_count", byte_resp.rect));
+                p.row1_controls.push(("history", history_resp.rect));
             }
             #[cfg(not(test))]
-            drop(byte_resp);
-        }
-    });
+            drop(history_resp);
+
+            let row1_payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
+            if let Ok(ref payload) = row1_payload_res {
+                let byte_text = format!("{} 字节", payload.len());
+                let digits = payload.len().to_string().len() as f32;
+                let required_right_width =
+                    BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH.max(digits * 8.0 + 36.0);
+                let remaining_x = ui.available_size_before_wrap().x;
+                let right_align = should_right_align_byte_count(remaining_x)
+                    && remaining_x >= required_right_width;
+                #[cfg(test)]
+                if let Some(p) = probe.as_deref_mut() {
+                    p.byte_count_right_aligned = right_align;
+                }
+                let byte_widget = egui::Label::new(
+                    RichText::new(byte_text)
+                        .monospace()
+                        .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend);
+                let byte_resp = if right_align {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(byte_widget)
+                    })
+                    .inner
+                } else {
+                    ui.add(byte_widget)
+                };
+                #[cfg(test)]
+                if let Some(p) = probe.as_deref_mut() {
+                    p.row1_controls.push(("byte_count", byte_resp.rect));
+                }
+                #[cfg(not(test))]
+                drop(byte_resp);
+            }
+            row1_payload_res
+        })
+        .inner;
 
     // Row 2: IME-safe input box (red border on Hex/checksum error; NEVER mutates `state.input`;
     // locked while periodic TX is active so displayed payload stays 100% consistent with wire TX).
+    let row1_hex_error = if state.mode == SendMode::Hex {
+        row1_payload_res.as_ref().err()
+    } else {
+        state.checksum_error = None;
+        None
+    };
     let has_inline_error =
-        hex_error.is_some() || state.checksum_error.is_some() || state.macro_error.is_some();
-    let input_stroke = if hex_error.is_some() || state.checksum_error.is_some() {
+        row1_hex_error.is_some() || state.checksum_error.is_some() || state.macro_error.is_some();
+    let input_stroke = if row1_hex_error.is_some() || state.checksum_error.is_some() {
         Stroke::new(1.5, palette.alert_red)
     } else if is_periodic_running {
         Stroke::new(1.0, palette.tx_amber)

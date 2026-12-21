@@ -2421,25 +2421,22 @@ impl BaudCraftApp {
                 });
             }
             let origin_src = self.waveform_origin_time_source.unwrap_or(rec.time_source);
+            let same_unreset_epoch = rec.time_source == origin_src
+                && !(origin_src == TimeSource::DeviceSample && self.waveform_device_offset_ns > 0);
             #[allow(clippy::cast_precision_loss)]
-            let rel_s = if rec.time_source == origin_src {
+            let rel_s = if same_unreset_epoch {
                 let rec_ts = match rec.time_source {
                     TimeSource::DeviceSample => rec.device_ts_ns.unwrap_or(rec.host_rx_ns),
                     TimeSource::HostRx => rec.host_rx_ns,
                 };
                 let origin_ns = self.waveform_origin_ns.unwrap_or(rec_ts);
-                let base_offset_ns = if origin_src == TimeSource::DeviceSample {
-                    self.waveform_device_offset_ns
-                } else {
-                    0
-                };
-                (i128::from(base_offset_ns) + (i128::from(rec_ts) - i128::from(origin_ns))) as f64
-                    / 1_000_000_000.0
+                (i128::from(rec_ts) - i128::from(origin_ns)) as f64 / 1_000_000_000.0
             } else if let Some((anchor_host_ns, anchor_plot_ns)) = self.waveform_last_synced_anchor
             {
-                // Mixed-epoch fallback (e.g. HostRx-only bad-CRC or control frame on a DeviceSample
-                // stream): anchor relative to the latest synced (host_rx_ns, plotted_rel_ns) pair
-                // so the highlight stays accurate even after MCU timestamp resets.
+                // Mixed-epoch or post-MCU-reset fallback (e.g. HostRx-only bad-CRC or non-plotted
+                // / evicted DeviceSample frame after a device timestamp rollback): anchor relative
+                // to the latest synced (host_rx_ns, plotted_rel_ns) pair so both pre-reset and
+                // post-reset non-plotted frames map accurately without jumping into the future.
                 (i128::from(anchor_plot_ns)
                     + (i128::from(rec.host_rx_ns) - i128::from(anchor_host_ns)))
                     as f64
@@ -7569,13 +7566,24 @@ mod tests {
             }
         };
 
-        // Pre-reset frames: 0 ms -> 30_000 ms (30.0 s), then MCU resets -> 100 ms, 200 ms, 300 ms
+        // Pre-reset plotted frames (0ms -> 30_000ms) with an intermediate pre-reset non-plotted
+        // DeviceSample control frame at 10_000ms, followed by Reset #1 (100ms..300ms -> 5_000ms)
+        // and Reset #2 (50ms -> 150ms).
+        let mut pre_reset_ctrl = make_dev_frame(2, 10_000, 10_000, 2, 0.0);
+        pre_reset_ctrl.msg_type = Some("CTRL_INFO".to_string());
+        pre_reset_ctrl.plot_channel_names.clear();
+        pre_reset_ctrl.plot_values.clear();
+
         let frames = [
             make_dev_frame(1, 0, 0, 1, 25.0),
-            make_dev_frame(2, 30_000, 30_000, 2, 26.0),
-            make_dev_frame(1, 100, 30_250, 0, 24.0), // MCU reset rollback!
+            pre_reset_ctrl,
+            make_dev_frame(3, 30_000, 30_000, 3, 26.0),
+            make_dev_frame(1, 100, 30_250, 0, 24.0), // MCU reset #1 rollback!
             make_dev_frame(2, 200, 30_350, 1, 24.5),
             make_dev_frame(3, 300, 30_450, 2, 25.2),
+            make_dev_frame(4, 5_000, 35_150, 3, 25.8),
+            make_dev_frame(1, 50, 35_400, 0, 23.1), // MCU reset #2 rollback!
+            make_dev_frame(2, 150, 35_500, 1, 23.9),
         ];
 
         for rec in frames {
@@ -7597,48 +7605,65 @@ mod tests {
             );
         }
 
-        // Extract all finite plotted points on channel 0 across [0.0, 40.0]
+        // Extract all finite plotted points on channel 0 across [0.0, 50.0]
         let mut pts = Vec::new();
         app.waveform_store
-            .downsample_minmax(0, 0.0, 40.0, 64, &mut pts);
+            .downsample_minmax(0, 0.0, 50.0, 64, &mut pts);
         let finite_pts: Vec<[f64; 2]> = pts
             .into_iter()
             .filter(|p| p[0].is_finite() && p[1].is_finite())
             .collect();
-        assert_eq!(finite_pts.len(), 5, "all 5 samples must be plotted");
-
-        // Pre-reset samples at 0.0s and 30.0s
-        assert!((finite_pts[0][0] - 0.0).abs() < 1e-9);
-        assert!((finite_pts[1][0] - 30.0).abs() < 1e-9);
-
-        // Post-reset samples MUST advance strictly monotonically past 30.0s (no 30.0s vertical wall!)
-        assert!(
-            finite_pts[2][0] > 30.0 && (finite_pts[2][0] - 30.25).abs() < 1e-9,
-            "first post-reset sample must advance to 30.25s, got {:?}",
-            finite_pts[2]
-        );
-        assert!(
-            finite_pts[3][0] > finite_pts[2][0] && (finite_pts[3][0] - 30.35).abs() < 1e-9,
-            "second post-reset sample must advance to 30.35s, got {:?}",
-            finite_pts[3]
-        );
-        assert!(
-            finite_pts[4][0] > finite_pts[3][0] && (finite_pts[4][0] - 30.45).abs() < 1e-9,
-            "third post-reset sample must advance to 30.45s, got {:?}",
-            finite_pts[4]
+        assert_eq!(
+            finite_pts.len(),
+            8,
+            "all 8 plotted samples must be retained"
         );
 
-        // Clicking post-reset frame #5 in Frame Inspector highlights its exact > 30.0s X coordinate!
-        let last_frame = app.frame_history.iter().last().expect("5th frame");
-        assert_eq!(last_frame.frame_id, 5);
+        let expected_times = [0.0, 30.0, 30.25, 30.35, 30.45, 35.15, 35.40, 35.50];
+        for (idx, (&pt, &exp_t)) in finite_pts.iter().zip(expected_times.iter()).enumerate() {
+            assert!(
+                (pt[0] - exp_t).abs() < 1e-9,
+                "plotted sample #{idx}: expected {exp_t}s, got {:?}",
+                pt
+            );
+            if idx > 0 {
+                assert!(
+                    pt[0] > finite_pts[idx - 1][0],
+                    "sample #{idx} must advance strictly monotonically across double MCU reset"
+                );
+            }
+        }
+
+        // Selecting the pre-reset non-plotted DeviceSample control frame (#2, dev=10s, host=+10s)
+        // AFTER double MCU reset must highlight near ~10.0s via synced host anchor (NEVER ~45s!).
+        let pre_ctrl_frame = app
+            .frame_history
+            .iter()
+            .nth(1)
+            .expect("pre-reset control frame");
+        assert_eq!(pre_ctrl_frame.frame_id, 2);
+        app.selected_frame_id = Some(pre_ctrl_frame.frame_id);
+        let hl_pre_ctrl = app
+            .highlighted_frame()
+            .expect("pre-reset non-plotted DeviceSample frame must highlight");
+        assert_eq!(hl_pre_ctrl.frame_id, 2);
+        assert!(
+            (hl_pre_ctrl.time_s - 10.0).abs() < 1e-6,
+            "pre-reset non-plotted DeviceSample frame must anchor near 10.0s after resets, got {}",
+            hl_pre_ctrl.time_s
+        );
+
+        // Clicking final post-double-reset frame (#9) highlights its exact plotted 35.50s X coordinate!
+        let last_frame = app.frame_history.iter().last().expect("9th frame");
+        assert_eq!(last_frame.frame_id, 9);
         app.selected_frame_id = Some(last_frame.frame_id);
         let hl = app
             .highlighted_frame()
             .expect("post-reset frame must produce HighlightedFrame");
-        assert_eq!(hl.frame_id, 5);
+        assert_eq!(hl.frame_id, 9);
         assert!(
-            hl.time_s > 30.0 && (hl.time_s - 30.45).abs() < 1e-9,
-            "highlighted_frame must use exact plotted time 30.45s, got {}",
+            hl.time_s > 35.0 && (hl.time_s - 35.50).abs() < 1e-9,
+            "highlighted_frame must use exact plotted time 35.50s, got {}",
             hl.time_s
         );
 
@@ -7652,8 +7677,8 @@ mod tests {
         );
         assert_eq!(resolved.marker_channel, Some(0));
         let (_, [pt]) = resolved.marker.expect("marker dot must resolve on ch 0");
-        assert!((pt.x - 30.45).abs() < 1e-9);
-        assert!((pt.y - 25.2).abs() < 1e-9);
+        assert!((pt.x - 35.50).abs() < 1e-9);
+        assert!((pt.y - 23.9).abs() < 1e-9);
     }
 
     #[test]
