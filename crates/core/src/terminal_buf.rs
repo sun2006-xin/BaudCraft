@@ -740,13 +740,24 @@ impl TerminalBuffer {
 }
 
 fn normalize_hex_query(query: &str) -> String {
-    let mut out = String::with_capacity(query.len());
+    let mut out = String::with_capacity(query.len().saturating_add(query.len() / 2));
     for (idx, token) in query.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
-        for ch in token.chars() {
-            out.push(ch.to_ascii_uppercase());
+        if token.len() > 2 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            for (chunk_idx, pair) in token.as_bytes().chunks(2).enumerate() {
+                if chunk_idx > 0 {
+                    out.push(' ');
+                }
+                for &b in pair {
+                    out.push(char::from(b.to_ascii_uppercase()));
+                }
+            }
+        } else {
+            for ch in token.chars() {
+                out.push(ch.to_ascii_uppercase());
+            }
         }
     }
     out
@@ -1398,15 +1409,34 @@ mod tests {
             direction: Direction::Rx,
             data: vec![0x01, 0x03, 0x00, 0x0A],
         });
+        // Unaligned bytes "0A A5 50" contain nibble-shifted A-A-5-5 across byte boundaries;
+        // contiguous "AA55" MUST NOT falsely match this line!
+        buf.push_chunk(&RawChunk {
+            timestamp_ns: 25_000,
+            direction: Direction::Rx,
+            data: vec![0x0A, 0xA5, 0x50, 0x0A],
+        });
 
-        buf.set_filter_with_mode("aa   55", DisplayMode::Hex);
-        assert_eq!(buf.filter_mode(), DisplayMode::Hex);
-        assert_eq!(buf.visible_len(), 1);
-        assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+        for query in ["aa   55", "AA55", "aa55", "aa5501", "AA5"] {
+            buf.set_filter_with_mode(query, DisplayMode::Hex);
+            assert_eq!(buf.filter_mode(), DisplayMode::Hex);
+            assert_eq!(
+                buf.visible_len(),
+                1,
+                "HEX query {query:?} should match only aligned AA 55 frame"
+            );
+            assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+        }
 
-        buf.set_filter_with_mode("0d 0a", DisplayMode::Hex);
-        assert_eq!(buf.visible_len(), 1);
-        assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+        for query in ["0d 0a", "0d0a"] {
+            buf.set_filter_with_mode(query, DisplayMode::Hex);
+            assert_eq!(
+                buf.visible_len(),
+                1,
+                "HEX query {query:?} should match 0D 0A delimiter"
+            );
+            assert_eq!(buf.visible_line(0).unwrap().format_hex(), "AA 55 01 0D 0A");
+        }
 
         // Incremental split CRLF match in HEX mode: "0D" arrives first, then "0A" completes "0D 0A"
         buf.push_chunk(&RawChunk {

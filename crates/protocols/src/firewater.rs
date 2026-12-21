@@ -252,7 +252,10 @@ fn try_parse_key_value_payload(
         if !is_valid_kv_key(key) {
             return KvParseOutcome::NotKeyValue;
         }
-        if channel_names.len() >= MAX_WAVEFORM_CHANNELS {
+        if channel_names.len() >= MAX_WAVEFORM_CHANNELS
+            && first_bad_token.is_none()
+            && first_outlier.is_none()
+        {
             return KvParseOutcome::Warn(format!(
                 "FireWater line exceeded maximum {MAX_WAVEFORM_CHANNELS} channels; dropped"
             ));
@@ -266,7 +269,7 @@ fn try_parse_key_value_payload(
                     if first_outlier.is_none() {
                         first_outlier = Some(value);
                     }
-                } else {
+                } else if first_bad_token.is_none() && first_outlier.is_none() {
                     channel_names.push(key.to_string());
                     channels.push(value);
                 }
@@ -286,7 +289,8 @@ fn try_parse_key_value_payload(
     }
 
     if let Some(bad) = first_bad_token {
-        if any_numeric_or_special || has_prefix || has_non_tab_control_char(payload) {
+        let compact_prefixed = has_prefix && !payload.chars().any(char::is_whitespace);
+        if any_numeric_or_special || compact_prefixed || has_non_tab_control_char(payload) {
             let preview = format_token_preview(bad);
             return KvParseOutcome::Warn(format!(
                 "FireWater failed to parse float token {preview}; dropped line"
@@ -376,7 +380,7 @@ fn decode_line(
                     if first_outlier.is_none() {
                         first_outlier = Some(value);
                     }
-                } else {
+                } else if first_bad_token.is_none() && first_outlier.is_none() {
                     channels.push(value);
                 }
             }
@@ -757,6 +761,7 @@ mod tests {
             "OK\r\n",
             "AT+CGMR\n",
             "INFO: boot complete\n",
+            "INFO: status=ok, mode=idle\n",
             "[INFO] retry=3\n",
             "status=ok, mode=idle\n",
             "temp=25.6, humi=68.2\r\n",
@@ -798,6 +803,8 @@ mod tests {
             b"temp=inf, humi=68.2\n",
             b"temp=1e20, humi=68.2\n",
             b"temp=25.6, humi=bad\n",
+            b"d:temp=25.6, humi=bad\n",
+            b"sensor:temp=bad\n",
             b"1.25,abc,3.0\n",
             b"sensor:abc\n",
             b"NaN\n",
