@@ -282,6 +282,10 @@ fn render_terminal_panel_inner(
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
 
+    // Keep TerminalBuffer's filter mode synchronized with the active DisplayMode on every frame
+    // (O(1) no-op when unchanged) so HEX-mode byte filters such as "AA 55" always match live rows.
+    buffer.set_filter_with_mode(&state.filter_input, state.display_mode);
+
     // Auto-clear expired selection before rendering toolbar buttons or checking Ctrl+C so
     // "复制选中" is never shown enabled when all selected lines have been evicted.
     state.selection.prune_expired(buffer);
@@ -305,6 +309,7 @@ fn render_terminal_panel_inner(
         }
         if ascii_resp.clicked() && state.display_mode != DisplayMode::Ascii {
             state.display_mode = DisplayMode::Ascii;
+            buffer.set_filter_with_mode(&state.filter_input, state.display_mode);
             state.selection.clear();
         }
 
@@ -317,6 +322,7 @@ fn render_terminal_panel_inner(
         }
         if hex_resp.clicked() && state.display_mode != DisplayMode::Hex {
             state.display_mode = DisplayMode::Hex;
+            buffer.set_filter_with_mode(&state.filter_input, state.display_mode);
             state.selection.clear();
         }
 
@@ -376,18 +382,24 @@ fn render_terminal_panel_inner(
         #[cfg(not(test))]
         drop(filter_label_resp);
 
-        let filter_resp = ui.add(
-            egui::TextEdit::singleline(&mut state.filter_input)
-                .id_salt("terminal_filter_input")
-                .desired_width(filter_width)
-                .hint_text("关键字过滤..."),
-        );
+        let filter_resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut state.filter_input)
+                    .id_salt("terminal_filter_input")
+                    .desired_width(filter_width)
+                    .hint_text(if state.display_mode == DisplayMode::Hex {
+                        "Hex 过滤 (如 AA 55)..."
+                    } else {
+                        "关键字过滤..."
+                    }),
+            )
+            .on_hover_text("ASCII 模式按文本过滤；HEX 模式按十六进制字节序列过滤（如 AA 55）");
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record("filter_input", filter_resp.rect);
         }
         if filter_resp.changed() {
-            buffer.set_filter(&state.filter_input);
+            buffer.set_filter_with_mode(&state.filter_input, state.display_mode);
             state.selection.clear();
         }
         if !state.filter_input.is_empty() {
@@ -398,7 +410,7 @@ fn render_terminal_panel_inner(
             }
             if clear_filter_resp.clicked() {
                 state.filter_input.clear();
-                buffer.set_filter("");
+                buffer.set_filter_with_mode("", state.display_mode);
                 state.selection.clear();
             }
             let count_resp = ui.add(
@@ -503,9 +515,10 @@ fn render_terminal_panel_inner(
             ui.spacing_mut().item_spacing.y = 2.0;
             let row_stride = row_height + ui.spacing().item_spacing.y;
 
-            // Render virtual list via ScrollArea::show_rows (zero off-screen layout cost,
-            // O(1) visible row lookup, and drag_to_scroll disabled so drags select text cleanly).
-            let scroll_output = egui::ScrollArea::vertical()
+            // Render virtual list via ScrollArea::both + show_rows so long HEX frames and
+            // ESP-IDF/JSON logs can scroll horizontally without clipping while preserving O(1)
+            // vertical row lookup and drag-to-select (drag_to_scroll disabled).
+            let scroll_output = egui::ScrollArea::both()
                 .id_salt("baudcraft_terminal_virtual_scroll")
                 .auto_shrink([false, false])
                 .scroll_source(egui::scroll_area::ScrollSource {
@@ -528,12 +541,6 @@ fn render_terminal_panel_inner(
                             continue;
                         };
 
-                        let row_width = ui.available_width().max(1.0);
-                        let (row_rect, row_resp) = ui.allocate_exact_size(
-                            Vec2::new(row_width, row_height),
-                            Sense::click_and_drag(),
-                        );
-
                         let display_text = format_sanitized_display_line(
                             line,
                             state.display_mode,
@@ -555,6 +562,13 @@ fn render_terminal_panel_inner(
                                 text_color,
                             )
                         });
+
+                        let content_width = GUTTER_WIDTH + GUTTER_GAP + galley.size().x + 8.0;
+                        let row_width = ui.available_width().max(content_width).max(1.0);
+                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                            Vec2::new(row_width, row_height),
+                            Sense::click_and_drag(),
+                        );
 
                         let line_text_left = row_rect.left() + GUTTER_WIDTH + GUTTER_GAP;
                         let painter = ui.painter();
@@ -647,6 +661,10 @@ fn render_terminal_panel_inner(
                 clicked_cursor,
                 any_drag_stopped,
             ) = scroll_output.inner;
+            let scrolled_text_left_x = visible_galleys.first().map_or(
+                text_left_x - scroll_output.state.clamped_offset().x,
+                |(_, _, _, x)| *x,
+            );
 
             // Selection transitions are initiated strictly by hit-tested row responses (never
             // raw global `primary_pressed` over popups or scrollbars).
@@ -702,7 +720,7 @@ fn render_terminal_panel_inner(
                             let char_len = text.chars().count();
                             let char_col = pointer_x_to_char_col(
                                 pos.x,
-                                text_left_x,
+                                scrolled_text_left_x,
                                 mono_char_width,
                                 char_len,
                             );
@@ -1106,6 +1124,113 @@ mod tests {
                     hint_rect.left() >= screen_rect.left() - 0.5
                         && hint_rect.right() <= screen_rect.right() + 0.5,
                     "{label}: empty-state hint overflowed right edge! hint_rect={hint_rect:?}, screen={screen_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_terminal_panel_hex_mode_filter_syncs_display_mode_and_matches_hex_bytes() {
+        for mode in [
+            crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Dark,
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts_and_theme(&ctx, mode);
+            let palette = ThemePalette::for_mode(mode);
+
+            let mut buffer = TerminalBuffer::new(128, 64 * 1024);
+            // Push binary frame matching "AA 55", non-matching frame, and a long 96-byte frame
+            // to exercise horizontal scrolling inside `ScrollArea::both()`.
+            buffer.push_chunk(&RawChunk {
+                timestamp_ns: 1_000_000,
+                direction: Direction::Rx,
+                data: vec![0xAA, 0x55, 0x01, 0x02, b'\n'],
+            });
+            buffer.push_chunk(&RawChunk {
+                timestamp_ns: 2_000_000,
+                direction: Direction::Rx,
+                data: vec![0xDE, 0xAD, 0xBE, 0xEF, b'\n'],
+            });
+            let mut long_frame = vec![0xAA, 0x55];
+            long_frame.extend((0u8..96u8).map(|b| b.wrapping_mul(3)));
+            long_frame.push(b'\n');
+            buffer.push_chunk(&RawChunk {
+                timestamp_ns: 3_000_000,
+                direction: Direction::Rx,
+                data: long_frame,
+            });
+
+            // Initially in ASCII mode with filter "aa 55" -> 0 matches
+            let mut state = TerminalPanelState {
+                display_mode: DisplayMode::Ascii,
+                filter_input: "aa 55".to_string(),
+                ..TerminalPanelState::default()
+            };
+            let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(430.0, 320.0));
+            let mut probe = TerminalLayoutProbe::default();
+
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_terminal_panel_inner(
+                            ui,
+                            &mut state,
+                            &mut buffer,
+                            &TransportState::Connected,
+                            1,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(buffer.filter_mode(), DisplayMode::Ascii);
+            assert_eq!(buffer.visible_len(), 0);
+
+            // Switch to HEX mode -> render syncs buffer filter mode to Hex and matches both AA 55 frames
+            state.display_mode = DisplayMode::Hex;
+            probe = TerminalLayoutProbe::default();
+            let mut out2 = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_terminal_panel_inner(
+                            ui,
+                            &mut state,
+                            &mut buffer,
+                            &TransportState::Connected,
+                            1,
+                            &palette,
+                            Some(&mut probe),
+                        )
+                    });
+                },
+            );
+            out2.textures_delta.clear();
+
+            assert_eq!(buffer.filter_mode(), DisplayMode::Hex);
+            assert_eq!(
+                buffer.visible_len(),
+                2,
+                "{mode:?}: HEX-mode filter 'aa 55' must match both binary frames containing AA 55"
+            );
+            let first = buffer.visible_line(0).expect("first matched HEX line");
+            assert_eq!(&first.raw_bytes()[..4], &[0xAA, 0x55, 0x01, 0x02]);
+
+            for (name, rect) in &probe.controls {
+                assert!(
+                    rect.left() >= screen_rect.left() - 0.5
+                        && rect.right() <= screen_rect.right() + 0.5,
+                    "{mode:?}: header control '{name}' overflowed screen_rect: {rect:?}"
                 );
             }
         }

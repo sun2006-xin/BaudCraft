@@ -61,6 +61,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub send_history: Vec<String>,
     #[serde(default)]
+    pub send_history_modes: Vec<SendMode>,
+    #[serde(default)]
     pub macro_library: MacroLibrary,
 }
 
@@ -79,6 +81,7 @@ impl Default for AppSettings {
             send_mode: SendMode::default(),
             send_line_ending: LineEnding::default(),
             send_history: Vec::new(),
+            send_history_modes: Vec::new(),
             macro_library: MacroLibrary::default(),
         }
     }
@@ -152,21 +155,27 @@ pub fn default_settings_path() -> PathBuf {
     std::env::temp_dir().join(PORTABLE_SETTINGS_FILENAME)
 }
 
-fn sanitize_send_history(history: &mut Vec<String>) {
-    let mut seen: HashSet<String> = HashSet::with_capacity(history.len().min(MAX_SEND_HISTORY));
-    let mut cleaned: Vec<String> = Vec::with_capacity(history.len().min(MAX_SEND_HISTORY));
-    for entry in history.drain(..) {
+fn sanitize_send_history(history: &mut Vec<String>, modes: &mut Vec<SendMode>) {
+    let cap = history.len().min(MAX_SEND_HISTORY);
+    let mut seen: HashSet<String> = HashSet::with_capacity(cap);
+    let mut cleaned: Vec<String> = Vec::with_capacity(cap);
+    let mut cleaned_modes: Vec<SendMode> = Vec::with_capacity(cap);
+    let old_modes = std::mem::take(modes);
+    for (idx, entry) in history.drain(..).enumerate() {
         if entry.trim().is_empty() {
             continue;
         }
         if seen.insert(entry.clone()) {
+            let mode = old_modes.get(idx).copied().unwrap_or(SendMode::Ascii);
             cleaned.push(entry);
+            cleaned_modes.push(mode);
             if cleaned.len() >= MAX_SEND_HISTORY {
                 break;
             }
         }
     }
     *history = cleaned;
+    *modes = cleaned_modes;
 }
 
 /// Loads and validates workspace settings from `path`, enforcing [`MAX_SETTINGS_FILE_BYTES`].
@@ -277,7 +286,7 @@ pub fn load_settings(path: &Path) -> SettingsLoadOutcome {
         warnings.push(format!("快捷指令库无效（{err}），已恢复默认指令库"));
     }
 
-    sanitize_send_history(&mut settings.send_history);
+    sanitize_send_history(&mut settings.send_history, &mut settings.send_history_modes);
 
     if warnings.is_empty() {
         SettingsLoadOutcome::Loaded(settings)
@@ -416,7 +425,10 @@ pub fn save_settings_atomic(path: &Path, settings: &AppSettings) -> Result<(), S
 
     let mut sanitized = settings.clone();
     sanitized.schema_version = SETTINGS_SCHEMA_VERSION;
-    sanitize_send_history(&mut sanitized.send_history);
+    sanitize_send_history(
+        &mut sanitized.send_history,
+        &mut sanitized.send_history_modes,
+    );
 
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|err| format!("failed to serialize workspace settings to JSON: {err}"))?;
@@ -553,6 +565,7 @@ mod tests {
             send_mode: SendMode::Hex,
             send_line_ending: LineEnding::Lf,
             send_history: history,
+            send_history_modes: vec![SendMode::Hex, SendMode::Ascii],
             macro_library: macros.clone(),
         };
 
@@ -601,6 +614,9 @@ mod tests {
         assert_eq!(loaded.send_line_ending, LineEnding::Lf);
         assert_eq!(loaded.send_history.len(), MAX_SEND_HISTORY);
         assert_eq!(loaded.send_history[0], "CMD_0");
+        assert_eq!(loaded.send_history_modes.len(), MAX_SEND_HISTORY);
+        assert_eq!(loaded.send_history_modes[0], SendMode::Hex);
+        assert_eq!(loaded.send_history_modes[1], SendMode::Ascii);
         assert_eq!(loaded.macro_library, macros);
 
         remove_dir_if_exists(&dir);
@@ -755,6 +771,36 @@ mod tests {
             SettingsLoadOutcome::Loaded(reloaded) => assert_eq!(reloaded, expected),
             other => panic!("expected Loaded after collision retry, got {other:?}"),
         }
+
+        remove_dir_if_exists(&dir);
+    }
+
+    #[test]
+    fn test_settings_v050_json_without_send_history_modes_loads_cleanly() {
+        let dir = unique_test_dir("v050_compat");
+        std::fs::create_dir_all(&dir).expect("create compat dir");
+        let path = dir.join("settings.json");
+
+        // v0.5.0 JSON had `send_history` without `send_history_modes`
+        let v050_json = r#"{
+            "schema_version": 1,
+            "send_mode": "Ascii",
+            "send_line_ending": "CrLf",
+            "send_history": ["AT+VER", "AT+RST"]
+        }"#;
+        std::fs::write(&path, v050_json).expect("write v0.5.0 settings");
+
+        let loaded = match load_settings(&path) {
+            SettingsLoadOutcome::Loaded(s) => s,
+            other => panic!(
+                "v0.5.0 settings without send_history_modes must load cleanly, got {other:?}"
+            ),
+        };
+        assert_eq!(loaded.send_history, vec!["AT+VER", "AT+RST"]);
+        assert_eq!(
+            loaded.send_history_modes,
+            vec![SendMode::Ascii, SendMode::Ascii]
+        );
 
         remove_dir_if_exists(&dir);
     }

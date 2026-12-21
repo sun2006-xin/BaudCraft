@@ -1710,34 +1710,42 @@ fn render_badge_pill(
     response.on_hover_text(hover_text)
 }
 
-struct ResolvedHighlight {
-    frame_id: u64,
-    seq: Option<u64>,
-    time_s: f64,
-    marker: Option<(Color32, [PlotPoint; 1])>,
+pub(crate) struct ResolvedHighlight {
+    pub(crate) frame_id: u64,
+    pub(crate) seq: Option<u64>,
+    pub(crate) time_s: f64,
+    pub(crate) marker: Option<(Color32, [PlotPoint; 1])>,
+    #[cfg(test)]
+    pub(crate) marker_channel: Option<usize>,
 }
 
-fn resolve_highlight_target(
+pub(crate) fn resolve_highlight_target(
     state: &OscilloscopeState,
     store: &WaveformStore,
     channel_count: usize,
     hl: HighlightedFrame,
     palette: &ThemePalette,
 ) -> ResolvedHighlight {
+    let build_resolved = |ch: usize, sample: baudcraft_core::SnappedSample| {
+        let color = palette.channel_colors[ch % palette.channel_colors.len()];
+        let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
+        let dy = cursor_snap_display_y(sample.value, norm_range);
+        ResolvedHighlight {
+            frame_id: hl.frame_id,
+            seq: sample.seq.or(hl.seq),
+            time_s: sample.time_s,
+            marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
+            #[cfg(test)]
+            marker_channel: Some(ch),
+        }
+    };
+
     if let Some((ch, sample)) = state.selected_sample
         && sample.frame_id == Some(hl.frame_id)
         && ch < channel_count
         && state.visible_channels.get(ch).copied().unwrap_or(false)
     {
-        let color = palette.channel_colors[ch % palette.channel_colors.len()];
-        let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
-        let dy = cursor_snap_display_y(sample.value, norm_range);
-        return ResolvedHighlight {
-            frame_id: hl.frame_id,
-            seq: sample.seq.or(hl.seq),
-            time_s: sample.time_s,
-            marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
-        };
+        return build_resolved(ch, sample);
     }
 
     let preferred_ch = if state.primary_channel < channel_count
@@ -1756,15 +1764,32 @@ fn resolve_highlight_target(
         && let Some(sample) = store.snap_nearest_with_meta(ch, hl.time_s)
         && sample.frame_id == Some(hl.frame_id)
     {
-        let color = palette.channel_colors[ch % palette.channel_colors.len()];
-        let norm_range = state.channel_norm_ranges.get(ch).copied().flatten();
-        let dy = cursor_snap_display_y(sample.value, norm_range);
-        return ResolvedHighlight {
-            frame_id: hl.frame_id,
-            seq: sample.seq.or(hl.seq),
-            time_s: sample.time_s,
-            marker: Some((color, [PlotPoint::new(sample.time_s, dy)])),
-        };
+        return build_resolved(ch, sample);
+    }
+
+    // Sparse conditional multi-message frames (e.g. Frame B `[NaN, NaN, Batt]`) may have NaN on
+    // `preferred_ch`; scan all visible channels first, then any remaining channel, so clicking
+    // such a frame always renders the exact target marker on its populated curve.
+    for ch in 0..channel_count {
+        if Some(ch) == preferred_ch || !state.visible_channels.get(ch).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(sample) = store.snap_nearest_with_meta(ch, hl.time_s)
+            && sample.frame_id == Some(hl.frame_id)
+        {
+            return build_resolved(ch, sample);
+        }
+    }
+
+    for ch in 0..channel_count {
+        if Some(ch) == preferred_ch || state.visible_channels.get(ch).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(sample) = store.snap_nearest_with_meta(ch, hl.time_s)
+            && sample.frame_id == Some(hl.frame_id)
+        {
+            return build_resolved(ch, sample);
+        }
     }
 
     ResolvedHighlight {
@@ -1772,6 +1797,8 @@ fn resolve_highlight_target(
         seq: hl.seq,
         time_s: hl.time_s,
         marker: None,
+        #[cfg(test)]
+        marker_channel: None,
     }
 }
 

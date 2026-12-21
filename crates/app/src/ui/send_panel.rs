@@ -170,11 +170,13 @@ pub enum SendAction {
     SendOnce {
         payload: Vec<u8>,
         raw_input: String,
+        mode: SendMode,
     },
     StartPeriodic {
         interval_ms: u64,
         payload: Vec<u8>,
         raw_input: String,
+        mode: SendMode,
     },
     StopPeriodic,
     ImportMacros(PathBuf),
@@ -190,7 +192,13 @@ pub struct SendPanelState {
     pub input: String,
     pub mode: SendMode,
     pub line_ending: LineEnding,
+    /// Last line ending selected while in [`SendMode::Ascii`], restored automatically when
+    /// switching back from [`SendMode::Hex`].
+    pub last_ascii_line_ending: LineEnding,
     pub history: Vec<String>,
+    /// Recorded [`SendMode`] for each entry in [`Self::history`] (index-aligned; missing entries
+    /// default to [`SendMode::Ascii`] for v0.5.0 settings compatibility).
+    pub history_modes: Vec<SendMode>,
     pub periodic_interval_input: String,
     pub macro_library: MacroLibrary,
     pub active_view: SendPanelView,
@@ -210,7 +218,9 @@ impl Default for SendPanelState {
             input: String::new(),
             mode: SendMode::Ascii,
             line_ending: LineEnding::CrLf,
+            last_ascii_line_ending: LineEnding::CrLf,
             history: Vec::new(),
+            history_modes: Vec::new(),
             periodic_interval_input: "1000".to_string(),
             macro_library: MacroLibrary::default(),
             active_view: SendPanelView::Compose,
@@ -227,6 +237,45 @@ impl Default for SendPanelState {
 }
 
 impl SendPanelState {
+    /// Switches transmit encoding mode while keeping line endings ergonomic:
+    /// - `Ascii -> Hex` remembers the current ASCII ending in `last_ascii_line_ending` and sets
+    ///   `line_ending = LineEnding::None` so binary Hex sends never accidentally append `0D 0A`.
+    /// - `Hex -> Ascii` restores `last_ascii_line_ending`.
+    pub fn set_mode(&mut self, next: SendMode) {
+        if self.mode == next {
+            return;
+        }
+        match (self.mode, next) {
+            (SendMode::Ascii, SendMode::Hex) => {
+                self.last_ascii_line_ending = self.line_ending;
+                self.line_ending = LineEnding::None;
+            }
+            (SendMode::Hex, SendMode::Ascii) => {
+                self.line_ending = self.last_ascii_line_ending;
+            }
+            _ => {}
+        }
+        self.mode = next;
+        self.checksum_error = None;
+        self.macro_error = None;
+    }
+
+    /// Selects a send-history item by index, restoring both its text and its originally recorded
+    /// [`SendMode`] (along with the matching default line ending).
+    pub fn select_history_entry(&mut self, index: usize) -> bool {
+        let Some(selected) = self.history.get(index).cloned() else {
+            return false;
+        };
+        let recorded_mode = self
+            .history_modes
+            .get(index)
+            .copied()
+            .unwrap_or(SendMode::Ascii);
+        self.set_mode(recorded_mode);
+        self.input = selected;
+        self.checksum_error = None;
+        true
+    }
     /// Total number of quick-send commands across all macro groups.
     #[must_use]
     pub fn total_macro_count(&self) -> usize {
@@ -400,6 +449,9 @@ impl SendPanelState {
         self.input = cmd.payload.clone();
         self.mode = SendMode::from_macro_mode(cmd.mode);
         self.line_ending = LineEnding::from_macro_ending(cmd.line_ending);
+        if self.mode == SendMode::Ascii {
+            self.last_ascii_line_ending = self.line_ending;
+        }
         self.checksum_error = None;
         self.macro_error = None;
         self.active_view = SendPanelView::Compose;
@@ -432,6 +484,7 @@ pub fn build_macro_send_action(cmd: &MacroCommand) -> Result<SendAction, String>
     Ok(SendAction::SendOnce {
         payload,
         raw_input: cmd.payload.clone(),
+        mode: SendMode::from_macro_mode(cmd.mode),
     })
 }
 
@@ -500,6 +553,7 @@ pub fn parse_periodic_interval_ms(raw: &str) -> Result<u64, String> {
 
 /// Inserts `entry` at the front of `history`, deduplicating any identical older entry and
 /// truncating to `max_entries`. Empty entries are ignored.
+#[cfg(test)]
 pub fn record_history(history: &mut Vec<String>, entry: &str, max_entries: usize) {
     if entry.is_empty() || max_entries == 0 {
         return;
@@ -508,6 +562,40 @@ pub fn record_history(history: &mut Vec<String>, entry: &str, max_entries: usize
     history.insert(0, entry.to_string());
     if history.len() > max_entries {
         history.truncate(max_entries);
+    }
+}
+
+/// Inserts `(entry, mode)` at the front of `(history, modes)`, deduplicating any identical older
+/// entry while keeping both vectors index-aligned and bounded by `max_entries`.
+pub fn record_history_with_mode(
+    history: &mut Vec<String>,
+    modes: &mut Vec<SendMode>,
+    entry: &str,
+    mode: SendMode,
+    max_entries: usize,
+) {
+    if entry.is_empty() || max_entries == 0 {
+        return;
+    }
+    if modes.len() < history.len() {
+        modes.resize(history.len(), SendMode::Ascii);
+    } else if modes.len() > history.len() {
+        modes.truncate(history.len());
+    }
+    let mut idx = 0;
+    while idx < history.len() {
+        if history[idx] == entry {
+            history.remove(idx);
+            modes.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+    history.insert(0, entry.to_string());
+    modes.insert(0, mode);
+    if history.len() > max_entries {
+        history.truncate(max_entries);
+        modes.truncate(max_entries);
     }
 }
 
@@ -521,6 +609,7 @@ struct SendPanelLayoutProbe {
     macro_form_controls: Vec<(&'static str, egui::Rect)>,
     macro_first_card_controls: Vec<(&'static str, egui::Rect)>,
     input_frame_rect: Option<egui::Rect>,
+    input_edit_rect: Option<egui::Rect>,
     byte_count_right_aligned: bool,
 }
 
@@ -669,20 +758,25 @@ fn render_send_panel_inner(
             .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.add_enabled_ui(editor_editable, |ui| {
+            let mut chosen_mode = state.mode;
             let ascii_resp = ui
-                .selectable_value(&mut state.mode, SendMode::Ascii, "ASCII")
+                .selectable_value(&mut chosen_mode, SendMode::Ascii, "ASCII")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
             let hex_resp = ui
-                .selectable_value(&mut state.mode, SendMode::Hex, "HEX")
+                .selectable_value(&mut chosen_mode, SendMode::Hex, "HEX")
                 .on_disabled_hover_text(PERIODIC_LOCK_HINT);
-            if ascii_resp.changed() || hex_resp.changed() {
-                state.checksum_error = None;
-                state.macro_error = None;
+            if chosen_mode != state.mode {
+                state.set_mode(chosen_mode);
             }
             #[cfg(test)]
             if let Some(p) = probe.as_deref_mut() {
                 p.row1_controls.push(("ascii", ascii_resp.rect));
                 p.row1_controls.push(("hex", hex_resp.rect));
+            }
+            #[cfg(not(test))]
+            {
+                drop(ascii_resp);
+                drop(hex_resp);
             }
         });
 
@@ -695,6 +789,7 @@ fn render_send_panel_inner(
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
         let ending_width = if compact_row1 { 88.0 } else { 98.0 };
+        let prev_ending = state.line_ending;
         let ending_resp = ui
             .allocate_ui_with_layout(
                 Vec2::new(ending_width, ui.spacing().interact_size.y),
@@ -727,6 +822,9 @@ fn render_send_panel_inner(
                 },
             )
             .inner;
+        if state.line_ending != prev_ending && state.mode == SendMode::Ascii {
+            state.last_ascii_line_ending = state.line_ending;
+        }
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.row1_controls.push(("line_ending", ending_resp.rect));
@@ -756,16 +854,25 @@ fn render_send_panel_inner(
                                         RichText::new("暂无发送历史").color(palette.text_muted),
                                     );
                                 } else {
-                                    let mut picked: Option<String> = None;
-                                    for item in &state.history {
-                                        let preview = truncate_preview(item, 42);
+                                    let mut picked_idx: Option<usize> = None;
+                                    for (idx, item) in state.history.iter().enumerate() {
+                                        let mode_tag = match state
+                                            .history_modes
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or(SendMode::Ascii)
+                                        {
+                                            SendMode::Ascii => "[ASC]",
+                                            SendMode::Hex => "[HEX]",
+                                        };
+                                        let preview =
+                                            format!("{mode_tag} {}", truncate_preview(item, 36));
                                         if ui.selectable_label(false, preview).clicked() {
-                                            picked = Some(item.clone());
+                                            picked_idx = Some(idx);
                                         }
                                     }
-                                    if let Some(selected) = picked {
-                                        state.input = selected;
-                                        state.checksum_error = None;
+                                    if let Some(idx) = picked_idx {
+                                        state.select_history_entry(idx);
                                     }
                                 }
                             })
@@ -783,7 +890,8 @@ fn render_send_panel_inner(
         #[cfg(not(test))]
         drop(history_resp);
 
-        if let Ok(ref payload) = payload_res {
+        let row1_payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
+        if let Ok(ref payload) = row1_payload_res {
             let byte_text = format!("{} 字节", payload.len());
             let digits = payload.len().to_string().len() as f32;
             let required_right_width = BYTE_COUNT_RIGHT_ALIGN_MIN_WIDTH.max(digits * 8.0 + 36.0);
@@ -861,6 +969,9 @@ fn render_send_panel_inner(
     let max_height = (ui.available_height() - footer_reserve).clamp(20.0, 200.0);
 
     let mut input_changed = false;
+    let mut edit_has_focus = false;
+    #[cfg(test)]
+    let mut edit_rect: Option<egui::Rect> = None;
     let input_frame_resp = egui::Frame::new()
         .fill(palette.input_bg())
         .stroke(input_stroke)
@@ -876,6 +987,7 @@ fn render_send_panel_inner(
                         .add_enabled(
                             editor_editable,
                             egui::TextEdit::multiline(&mut state.input)
+                                .id_salt("send_compose_input")
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(1)
@@ -884,6 +996,11 @@ fn render_send_panel_inner(
                         )
                         .on_disabled_hover_text(PERIODIC_LOCK_HINT);
                     input_changed = edit_resp.changed();
+                    edit_has_focus = edit_resp.has_focus();
+                    #[cfg(test)]
+                    {
+                        edit_rect = Some(edit_resp.rect);
+                    }
                 });
         });
     if input_changed {
@@ -893,9 +1010,20 @@ fn render_send_panel_inner(
     #[cfg(test)]
     if let Some(p) = probe.as_deref_mut() {
         p.input_frame_rect = Some(input_frame_resp.response.rect);
+        p.input_edit_rect = edit_rect;
     }
     #[cfg(not(test))]
     drop(input_frame_resp);
+
+    // Recompute payload from POST-edit `state.input`, `state.mode`, and `state.line_ending` so
+    // Ctrl+Enter and Send buttons always transmit the latest edited bytes on the exact same frame.
+    let payload_res = build_tx_payload(&state.input, state.mode, state.line_ending);
+    let hex_error = if state.mode == SendMode::Hex {
+        payload_res.as_ref().err().cloned()
+    } else {
+        state.checksum_error = None;
+        None
+    };
 
     if is_periodic_running {
         ui.label(
@@ -918,13 +1046,29 @@ fn render_send_panel_inner(
     let payload_ready = payload_res.as_ref().ok().filter(|p| !p.is_empty());
     let can_send_once = !is_read_only && is_connected && payload_ready.is_some();
 
-    // Support Ctrl+Enter quick send only when connected and writable (strictly blocked in read-only replay)
-    let ctrl_enter_send =
-        can_send_once && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+    // Support Ctrl+Enter quick send strictly when the send input box owns keyboard focus
+    // (never firing when typing Ctrl+Enter in Template Editor, Simulator, or other panels).
+    let ctrl_enter_send = edit_has_focus
+        && can_send_once
+        && ui.input(|i| {
+            (i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command
+                    )
+                })
+        });
     if ctrl_enter_send && let Some(payload) = payload_ready {
         actions.push(SendAction::SendOnce {
             payload: payload.clone(),
             raw_input: state.input.clone(),
+            mode: state.mode,
         });
     }
 
@@ -973,6 +1117,7 @@ fn render_send_panel_inner(
             actions.push(SendAction::SendOnce {
                 payload: payload.clone(),
                 raw_input: state.input.clone(),
+                mode: state.mode,
             });
         }
 
@@ -1111,6 +1256,7 @@ fn render_send_panel_inner(
                     interval_ms: *interval_ms,
                     payload: payload.clone(),
                     raw_input: state.input.clone(),
+                    mode: state.mode,
                 });
             }
         }
@@ -1297,10 +1443,17 @@ fn render_macros_view(
                     state.macro_error = None;
                 }
 
+                let prev_macro_mode = state.new_macro_mode;
                 let ascii_resp =
                     ui.selectable_value(&mut state.new_macro_mode, MacroSendMode::Ascii, "ASCII");
                 let hex_resp =
                     ui.selectable_value(&mut state.new_macro_mode, MacroSendMode::Hex, "HEX");
+                if state.new_macro_mode != prev_macro_mode {
+                    state.new_macro_line_ending = match state.new_macro_mode {
+                        MacroSendMode::Hex => MacroLineEnding::None,
+                        MacroSendMode::Ascii => MacroLineEnding::CrLf,
+                    };
+                }
 
                 let ending_w = 78.0;
                 let ending_resp = ui
@@ -1786,6 +1939,7 @@ mod tests {
             SendAction::SendOnce {
                 payload: b"MOTOR EN=1\r\n".to_vec(),
                 raw_input: "MOTOR EN=1".to_string(),
+                mode: SendMode::Ascii,
             }
         );
 
@@ -1801,6 +1955,7 @@ mod tests {
             SendAction::SendOnce {
                 payload: vec![0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xC4, 0x0B],
                 raw_input: "01 03 00 00 00 02 C4 0B".to_string(),
+                mode: SendMode::Hex,
             }
         );
 
@@ -2399,5 +2554,333 @@ mod tests {
             emitted_read_only.is_empty(),
             "read-only replay mode must block Ctrl+Enter transmit shortcut, got {emitted_read_only:?}"
         );
+    }
+
+    #[test]
+    fn test_hex_mode_auto_switches_line_ending_to_none_and_restores_ascii_ending() {
+        let mut state = SendPanelState {
+            mode: SendMode::Ascii,
+            line_ending: LineEnding::Lf,
+            last_ascii_line_ending: LineEnding::Lf,
+            ..SendPanelState::default()
+        };
+
+        // Switching Ascii -> Hex remembers Lf and auto-switches line ending to None
+        state.set_mode(SendMode::Hex);
+        assert_eq!(state.mode, SendMode::Hex);
+        assert_eq!(state.line_ending, LineEnding::None);
+        assert_eq!(state.last_ascii_line_ending, LineEnding::Lf);
+
+        // Binary Modbus RTU payload in Hex mode must NOT append 0D 0A
+        let payload = build_tx_payload("01 03 00 00 00 02 C4 0B", state.mode, state.line_ending)
+            .expect("valid hex");
+        assert_eq!(
+            payload,
+            vec![0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xC4, 0x0B]
+        );
+
+        // Switching Hex -> Ascii restores remembered Lf
+        state.set_mode(SendMode::Ascii);
+        assert_eq!(state.mode, SendMode::Ascii);
+        assert_eq!(state.line_ending, LineEnding::Lf);
+
+        // Also verify clicking HEX & ASCII in the headless UI triggers the same auto-switch
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(640.0, 240.0));
+        let mut probe = SendPanelLayoutProbe::default();
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_send_panel_inner(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                        Some(&mut probe),
+                    );
+                });
+            },
+        );
+        out0.textures_delta.clear();
+
+        let hex_center = probe
+            .row1_controls
+            .iter()
+            .find(|(name, _)| *name == "hex")
+            .expect("hex control")
+            .1
+            .center();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![egui::Event::PointerButton {
+                        pos: hex_center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_send_panel(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            false,
+                            false,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.mode, SendMode::Hex);
+        assert_eq!(state.line_ending, LineEnding::None);
+
+        // Verify New Macro form also defaults Hex -> None and Ascii -> CrLf
+        state.active_view = SendPanelView::Macros;
+        state.new_macro_mode = MacroSendMode::Ascii;
+        state.new_macro_line_ending = MacroLineEnding::CrLf;
+        let mut macro_probe = SendPanelLayoutProbe::default();
+        let mut out_m = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_send_panel_inner(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                        Some(&mut macro_probe),
+                    );
+                });
+            },
+        );
+        out_m.textures_delta.clear();
+        let macro_hex_center = macro_probe
+            .macro_form_controls
+            .iter()
+            .find(|(name, _)| *name == "new_hex")
+            .expect("new_hex control")
+            .1
+            .center();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![egui::Event::PointerButton {
+                        pos: macro_hex_center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_send_panel(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            false,
+                            false,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.new_macro_mode, MacroSendMode::Hex);
+        assert_eq!(state.new_macro_line_ending, MacroLineEnding::None);
+    }
+
+    #[test]
+    fn test_ctrl_enter_does_not_fire_without_send_input_focus() {
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let mut state = SendPanelState {
+            input: "AT".to_string(),
+            mode: SendMode::Ascii,
+            line_ending: LineEnding::CrLf,
+            ..SendPanelState::default()
+        };
+        let screen_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(640.0, 240.0));
+
+        // 1. Ctrl+Enter WITHOUT send input focus (e.g., focus is elsewhere) MUST NOT fire SendOnce
+        let mut probe = SendPanelLayoutProbe::default();
+        let mut emitted_unfocused = Vec::new();
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    emitted_unfocused = render_send_panel_inner(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                        Some(&mut probe),
+                    );
+                });
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(
+            emitted_unfocused.is_empty(),
+            "Ctrl+Enter without send_compose_input focus must NEVER fire serial TX, got {emitted_unfocused:?}"
+        );
+
+        // 2. Click inside the send TextEdit widget to focus it
+        let input_center = probe.input_edit_rect.expect("input_edit_rect").center();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![egui::Event::PointerButton {
+                        pos: input_center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = render_send_panel(
+                            ui,
+                            &mut state,
+                            &TransportState::Connected,
+                            false,
+                            false,
+                            &palette,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        // 3. Type "+VER" and press Ctrl+Enter on the same frame -> fires SendOnce with POST-edit payload!
+        let mut emitted_focused = Vec::new();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::Text("+VER".to_string()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    emitted_focused = render_send_panel(
+                        ui,
+                        &mut state,
+                        &TransportState::Connected,
+                        false,
+                        false,
+                        &palette,
+                    );
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(state.input, "AT+VER");
+        assert_eq!(
+            emitted_focused,
+            vec![SendAction::SendOnce {
+                payload: b"AT+VER\r\n".to_vec(),
+                raw_input: "AT+VER".to_string(),
+                mode: SendMode::Ascii,
+            }],
+            "focused Ctrl+Enter must transmit POST-edit payload"
+        );
+    }
+
+    #[test]
+    fn test_send_history_restores_original_send_mode() {
+        let mut state = SendPanelState {
+            mode: SendMode::Ascii,
+            line_ending: LineEnding::Lf,
+            last_ascii_line_ending: LineEnding::Lf,
+            ..SendPanelState::default()
+        };
+
+        record_history_with_mode(
+            &mut state.history,
+            &mut state.history_modes,
+            "AT+VER",
+            SendMode::Ascii,
+            MAX_SEND_HISTORY,
+        );
+        record_history_with_mode(
+            &mut state.history,
+            &mut state.history_modes,
+            "01 03 00 00 00 02 C4 0B",
+            SendMode::Hex,
+            MAX_SEND_HISTORY,
+        );
+        assert_eq!(state.history, vec!["01 03 00 00 00 02 C4 0B", "AT+VER"]);
+        assert_eq!(state.history_modes, vec![SendMode::Hex, SendMode::Ascii]);
+
+        // Selecting index 0 (HEX entry) switches mode to Hex & line ending to None
+        assert!(state.select_history_entry(0));
+        assert_eq!(state.mode, SendMode::Hex);
+        assert_eq!(state.line_ending, LineEnding::None);
+        assert_eq!(state.input, "01 03 00 00 00 02 C4 0B");
+
+        // Selecting index 1 (ASCII entry) restores Ascii mode & remembered Lf line ending
+        assert!(state.select_history_entry(1));
+        assert_eq!(state.mode, SendMode::Ascii);
+        assert_eq!(state.line_ending, LineEnding::Lf);
+        assert_eq!(state.input, "AT+VER");
+
+        // Re-recording an existing entry moves it to front and updates its recorded mode
+        record_history_with_mode(
+            &mut state.history,
+            &mut state.history_modes,
+            "AT+VER",
+            SendMode::Ascii,
+            MAX_SEND_HISTORY,
+        );
+        assert_eq!(state.history, vec!["AT+VER", "01 03 00 00 00 02 C4 0B"]);
+        assert_eq!(state.history_modes, vec![SendMode::Ascii, SendMode::Hex]);
     }
 }

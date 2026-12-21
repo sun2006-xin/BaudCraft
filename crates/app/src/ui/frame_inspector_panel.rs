@@ -138,7 +138,7 @@ pub struct DraftTemplateField {
     pub data_type: FieldDataType,
     pub endian: ByteEndian,
     pub scale_input: String,
-    pub bias: f64,
+    pub bias_input: String,
     pub unit: String,
     pub role: FieldRole,
     pub cond_input: String,
@@ -154,7 +154,7 @@ impl DraftTemplateField {
             data_type: field.data_type,
             endian: field.endian,
             scale_input: format!("{}", field.scale),
-            bias: field.bias,
+            bias_input: format!("{}", field.bias),
             unit: field.unit.clone(),
             role: field.role,
             cond_input: format_when_byte_eq(field.when_byte_eq),
@@ -170,7 +170,7 @@ impl DraftTemplateField {
             data_type: FieldDataType::U16,
             endian: ByteEndian::Big,
             scale_input: "1".to_string(),
-            bias: 0.0,
+            bias_input: "0".to_string(),
             unit: String::new(),
             role: FieldRole::Field,
             cond_input: String::new(),
@@ -188,6 +188,30 @@ impl DraftTemplateField {
                 self.scale_input
             )
         })?;
+        if !scale.is_finite() {
+            return Err(format!(
+                "字段 #{} ({}) 缩放系数 \"{}\" 必须是有限数字",
+                row_index + 1,
+                self.name,
+                self.scale_input
+            ));
+        }
+        let bias: f64 = self.bias_input.trim().parse().map_err(|_| {
+            format!(
+                "字段 #{} ({}) 偏置 \"{}\" 不是有效数字",
+                row_index + 1,
+                self.name,
+                self.bias_input
+            )
+        })?;
+        if !bias.is_finite() {
+            return Err(format!(
+                "字段 #{} ({}) 偏置 \"{}\" 必须是有限数字",
+                row_index + 1,
+                self.name,
+                self.bias_input
+            ));
+        }
         let when_byte_eq = parse_when_byte_eq(&self.cond_input)
             .map_err(|err| format!("字段 #{} ({}) {err}", row_index + 1, self.name))?;
         Ok(TemplateField {
@@ -196,7 +220,7 @@ impl DraftTemplateField {
             data_type: self.data_type,
             endian: self.endian,
             scale,
-            bias: self.bias,
+            bias,
             unit: self.unit.clone(),
             role: self.role,
             when_byte_eq,
@@ -548,6 +572,7 @@ struct InspectorLayoutProbe {
     top_controls: Vec<(&'static str, Rect)>,
     byte_chips: Vec<Rect>,
     rendered_row_range: Option<std::ops::Range<usize>>,
+    err_filter_label: String,
 }
 
 #[cfg(test)]
@@ -592,6 +617,7 @@ fn render_frame_inspector_panel_inner(
         p.top_controls.clear();
         p.byte_chips.clear();
         p.rendered_row_range = None;
+        p.err_filter_label.clear();
     }
     let mut actions = Vec::new();
     let control_radius = CornerRadius::same(theme::CORNER_RADIUS);
@@ -599,7 +625,8 @@ fn render_frame_inspector_panel_inner(
 
     // 1. Top compact control strip (zero nested `ui.horizontal` inside `horizontal_wrapped`)
     let total_count = store.len();
-    let err_count = store.checksum_error_count();
+    let in_buf_err_count = store.in_buffer_checksum_error_count();
+    let total_err_count = store.checksum_error_count();
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -668,7 +695,7 @@ fn render_frame_inspector_panel_inner(
 
         // Filter: Checksum Errors Only (M)
         let err_active = state.only_checksum_errors;
-        let has_err = err_count > 0;
+        let has_err = in_buf_err_count > 0;
         let err_fg = if err_active {
             if has_err {
                 palette.alert_red
@@ -700,14 +727,18 @@ fn render_frame_inspector_panel_inner(
         } else {
             palette.border
         };
-        let err_btn =
-            egui::Button::new(RichText::new(format!("仅校验错 ({err_count})")).color(err_fg))
-                .fill(err_fill)
-                .stroke(Stroke::new(1.0, err_border))
-                .corner_radius(control_radius);
-        let err_resp = ui
-            .add(err_btn)
-            .on_hover_text("仅筛选校验失败的异常帧（如 CRC16 / Sum8 不匹配）");
+        let err_btn_label = format!("仅校验错 ({in_buf_err_count})");
+        #[cfg(test)]
+        if let Some(p) = probe.as_deref_mut() {
+            p.err_filter_label = err_btn_label.clone();
+        }
+        let err_btn = egui::Button::new(RichText::new(err_btn_label).color(err_fg))
+            .fill(err_fill)
+            .stroke(Stroke::new(1.0, err_border))
+            .corner_radius(control_radius);
+        let err_resp = ui.add(err_btn).on_hover_text(format!(
+            "仅筛选校验失败的异常帧（当前缓冲 {in_buf_err_count} 条 / 历史累计 {total_err_count} 条）"
+        ));
         #[cfg(test)]
         if let Some(p) = probe.as_deref_mut() {
             p.record_top("filter_err", err_resp.rect);
@@ -1678,6 +1709,18 @@ fn render_template_editor(
                                             .desired_width(44.0)
                                             .hint_text("缩放"),
                                     );
+                                    nowrap_label(
+                                        ui,
+                                        RichText::new("+").small().color(palette.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut field.bias_input)
+                                            .desired_width(44.0)
+                                            .hint_text("偏置"),
+                                    )
+                                    .on_hover_text(
+                                        "物理量线性偏置 (+bias)，物理值 = 原始值 × 缩放 + 偏置",
+                                    );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut field.unit)
                                             .desired_width(40.0)
@@ -2189,6 +2232,138 @@ mod tests {
         assert!(
             range.contains(&799),
             "selecting frame_id=800 (row 799) in 1,200-frame store must scroll row 799 into view without stride drift, got visible row_range={range:?}"
+        );
+    }
+
+    #[test]
+    fn test_template_editor_bias_roundtrip_and_invalid_bias_validation() {
+        let mut tpl = ProtocolTemplate::generic_binary_example();
+        let plot_idx = tpl
+            .fields
+            .iter()
+            .position(|f| f.role == FieldRole::PlotChannel)
+            .expect("generic binary template must have a plot channel");
+        tpl.fields[plot_idx].bias = -40.5;
+
+        let mut state = FrameInspectorState::from_template(&tpl);
+        assert_eq!(state.draft_fields[plot_idx].bias_input, "-40.5");
+
+        // Update bias in draft -> validates and round-trips cleanly
+        state.draft_fields[plot_idx].bias_input = "-273.15".to_string();
+        let built = state
+            .build_validated_template()
+            .expect("valid finite bias must roundtrip");
+        assert!((built.fields[plot_idx].bias - (-273.15)).abs() < 1e-12);
+        assert!(state.draft_error.is_none());
+
+        // Invalid / non-finite bias inputs must be rejected with clear Chinese errors without mutating user input
+        for bad_bias in ["abc", "NaN", "inf", "-inf", ""] {
+            state.draft_fields[plot_idx].bias_input = bad_bias.to_string();
+            let err = state
+                .build_validated_template()
+                .expect_err(&format!("bias '{bad_bias}' must be rejected"));
+            assert!(
+                err.contains("偏置"),
+                "expected Chinese bias validation error for '{bad_bias}', got: {err}"
+            );
+            assert_eq!(
+                state.draft_fields[plot_idx].bias_input, bad_bias,
+                "invalid bias input must not be mutated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_checksum_errors_button_tracks_in_buffer_count_after_eviction() {
+        let mut store = FrameHistoryStore::new(3);
+        let make_rec = |fid: u64, ok: bool| DecodedFrameRecord {
+            frame_id: fid,
+            host_rx_ns: fid * 10_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(fid),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("SAMPLE".to_string()),
+            checksum_ok: Some(ok),
+            checksum_detail: if ok {
+                "OK".to_string()
+            } else {
+                "CRC mismatch".to_string()
+            },
+            raw_bytes: vec![0xAA, 0x55, fid as u8],
+            header_len: 2,
+            checksum_len: 1,
+            fields: Vec::new(),
+            plot_channel_names: Vec::new(),
+            plot_values: Vec::new(),
+        };
+
+        // Buffer capacity 3: push 1 bad-CRC frame (#1) + 2 good frames (#2, #3)
+        store.push(make_rec(1, false));
+        store.push(make_rec(2, true));
+        store.push(make_rec(3, true));
+        assert_eq!(store.checksum_error_count(), 1);
+        assert_eq!(store.in_buffer_checksum_error_count(), 1);
+
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let mut state = FrameInspectorState::from_template(&tpl);
+        let ctx = egui::Context::default();
+        theme::install_fonts_and_theme(&ctx, ThemeMode::Light);
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
+
+        let mut probe = InspectorLayoutProbe::default();
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_frame_inspector_panel_inner(
+                        ui,
+                        &mut state,
+                        &store,
+                        &tpl,
+                        None,
+                        &palette,
+                        Some(&mut probe),
+                    );
+                });
+            },
+        );
+        out1.textures_delta.clear();
+        assert_eq!(probe.err_filter_label, "仅校验错 (1)");
+
+        // Push 1 more good frame (#4) -> evicts bad-CRC frame #1 from the 3-slot ring
+        store.push(make_rec(4, true));
+        assert_eq!(store.checksum_error_count(), 1);
+        assert_eq!(store.in_buffer_checksum_error_count(), 0);
+
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_frame_inspector_panel_inner(
+                        ui,
+                        &mut state,
+                        &store,
+                        &tpl,
+                        None,
+                        &palette,
+                        Some(&mut probe),
+                    );
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(
+            probe.err_filter_label, "仅校验错 (0)",
+            "button label must show live in-buffer checksum error count after ring eviction"
         );
     }
 }

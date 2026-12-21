@@ -40,7 +40,8 @@ use crate::ui::oscilloscope_panel::{
     render_oscilloscope_panel,
 };
 use crate::ui::send_panel::{
-    MAX_SEND_HISTORY, SendAction, SendPanelState, record_history, render_send_panel,
+    LineEnding, MAX_SEND_HISTORY, SendAction, SendMode, SendPanelState, record_history_with_mode,
+    render_send_panel,
 };
 use crate::ui::simulator_panel::{
     MAX_SIM_SCENARIO_BYTES, SimOneShotFault, SimStreamConfig, SimulatorAction, SimulatorPanelState,
@@ -192,6 +193,10 @@ pub struct BaudCraftApp {
     waveform_origin_ns: Option<u64>,
     waveform_origin_time_source: Option<TimeSource>,
     waveform_host_origin_ns: Option<u64>,
+    waveform_device_last_raw_ns: Option<u64>,
+    waveform_device_offset_ns: u64,
+    waveform_last_synced_anchor: Option<(u64, u64)>,
+    next_app_frame_id: u64,
     workspace_preset: WorkspacePreset,
     transport_state: TransportState,
     session: Option<SessionEngine>,
@@ -314,10 +319,19 @@ impl BaudCraftApp {
 
         let mut history = settings.send_history;
         history.truncate(MAX_SEND_HISTORY);
+        let mut history_modes = settings.send_history_modes;
+        history_modes.resize(history.len(), SendMode::Ascii);
+        let last_ascii_line_ending = if settings.send_mode == SendMode::Ascii {
+            settings.send_line_ending
+        } else {
+            LineEnding::CrLf
+        };
         let send_state = SendPanelState {
             mode: settings.send_mode,
             line_ending: settings.send_line_ending,
+            last_ascii_line_ending,
             history,
+            history_modes,
             macro_library: settings.macro_library,
             ..SendPanelState::default()
         };
@@ -331,6 +345,10 @@ impl BaudCraftApp {
             waveform_origin_ns: None,
             waveform_origin_time_source: None,
             waveform_host_origin_ns: None,
+            waveform_device_last_raw_ns: None,
+            waveform_device_offset_ns: 0,
+            waveform_last_synced_anchor: None,
+            next_app_frame_id: 1,
             workspace_preset,
             transport_state: TransportState::Disconnected,
             session: None,
@@ -385,6 +403,8 @@ impl BaudCraftApp {
     pub fn capture_settings(&self) -> AppSettings {
         let mut send_history = self.send_state.history.clone();
         send_history.truncate(MAX_SEND_HISTORY);
+        let mut send_history_modes = self.send_state.history_modes.clone();
+        send_history_modes.resize(send_history.len(), SendMode::Ascii);
         AppSettings {
             schema_version: crate::settings::SETTINGS_SCHEMA_VERSION,
             theme_mode: self.theme_mode,
@@ -398,6 +418,7 @@ impl BaudCraftApp {
             send_mode: self.send_state.mode,
             send_line_ending: self.send_state.line_ending,
             send_history,
+            send_history_modes,
             macro_library: self.send_state.macro_library.clone(),
         }
     }
@@ -1901,6 +1922,10 @@ impl BaudCraftApp {
                             &mut self.waveform_origin_ns,
                             &mut self.waveform_origin_time_source,
                             &mut self.waveform_host_origin_ns,
+                            &mut self.waveform_device_last_raw_ns,
+                            &mut self.waveform_device_offset_ns,
+                            &mut self.waveform_last_synced_anchor,
+                            &mut self.next_app_frame_id,
                             &mut self.last_waveform_protocol,
                             &mut self.waveform_store,
                             &mut self.frame_history,
@@ -2011,6 +2036,10 @@ impl BaudCraftApp {
                         &mut self.waveform_origin_ns,
                         &mut self.waveform_origin_time_source,
                         &mut self.waveform_host_origin_ns,
+                        &mut self.waveform_device_last_raw_ns,
+                        &mut self.waveform_device_offset_ns,
+                        &mut self.waveform_last_synced_anchor,
+                        &mut self.next_app_frame_id,
                         &mut self.last_waveform_protocol,
                         &mut self.waveform_store,
                         &mut self.frame_history,
@@ -2369,9 +2398,13 @@ impl BaudCraftApp {
         self.waveform_store.clear();
         self.frame_history.clear();
         self.selected_frame_id = None;
+        self.next_app_frame_id = 1;
         self.waveform_origin_ns = None;
         self.waveform_origin_time_source = None;
         self.waveform_host_origin_ns = None;
+        self.waveform_device_last_raw_ns = None;
+        self.waveform_device_offset_ns = 0;
+        self.waveform_last_synced_anchor = None;
         self.last_waveform_protocol = None;
         self.oscilloscope_state.on_waveform_cleared();
         self.frame_inspector_state.on_frames_cleared();
@@ -2380,6 +2413,13 @@ impl BaudCraftApp {
     fn highlighted_frame(&self) -> Option<HighlightedFrame> {
         let fid = self.selected_frame_id?;
         if let Some(rec) = self.frame_history.find_by_frame_id(fid) {
+            if let Some(plotted_time_s) = self.waveform_store.time_for_frame_id(rec.frame_id) {
+                return Some(HighlightedFrame {
+                    frame_id: fid,
+                    seq: rec.seq,
+                    time_s: plotted_time_s,
+                });
+            }
             let origin_src = self.waveform_origin_time_source.unwrap_or(rec.time_source);
             #[allow(clippy::cast_precision_loss)]
             let rel_s = if rec.time_source == origin_src {
@@ -2388,11 +2428,23 @@ impl BaudCraftApp {
                     TimeSource::HostRx => rec.host_rx_ns,
                 };
                 let origin_ns = self.waveform_origin_ns.unwrap_or(rec_ts);
-                (i128::from(rec_ts) - i128::from(origin_ns)) as f64 / 1_000_000_000.0
+                let base_offset_ns = if origin_src == TimeSource::DeviceSample {
+                    self.waveform_device_offset_ns
+                } else {
+                    0
+                };
+                (i128::from(base_offset_ns) + (i128::from(rec_ts) - i128::from(origin_ns))) as f64
+                    / 1_000_000_000.0
+            } else if let Some((anchor_host_ns, anchor_plot_ns)) = self.waveform_last_synced_anchor
+            {
+                // Mixed-epoch fallback (e.g. HostRx-only bad-CRC or control frame on a DeviceSample
+                // stream): anchor relative to the latest synced (host_rx_ns, plotted_rel_ns) pair
+                // so the highlight stays accurate even after MCU timestamp resets.
+                (i128::from(anchor_plot_ns)
+                    + (i128::from(rec.host_rx_ns) - i128::from(anchor_host_ns)))
+                    as f64
+                    / 1_000_000_000.0
             } else {
-                // Mixed-epoch fallback: e.g., waveform anchored on DeviceSample while selected
-                // frame is a HostRx-only bad-CRC or READ_INFO packet without a device timestamp.
-                // Map via `waveform_host_origin_ns` so the target guide aligns with arrival time.
                 let host_origin_ns = self.waveform_host_origin_ns.unwrap_or(rec.host_rx_ns);
                 (i128::from(rec.host_rx_ns) - i128::from(host_origin_ns)) as f64 / 1_000_000_000.0
             };
@@ -2691,7 +2743,11 @@ impl BaudCraftApp {
                     self.settings_dirty = true;
                     self.persist_settings_if_configured();
                 }
-                SendAction::SendOnce { payload, raw_input } => {
+                SendAction::SendOnce {
+                    payload,
+                    raw_input,
+                    mode,
+                } => {
                     if read_only {
                         self.status_state.notice = Some(StatusNotice::warning(
                             "离线回放模式为只读，无法发送串口数据",
@@ -2700,9 +2756,11 @@ impl BaudCraftApp {
                     }
                     if let Some(ref session) = self.session {
                         if session.send_bytes(payload) {
-                            record_history(
+                            record_history_with_mode(
                                 &mut self.send_state.history,
+                                &mut self.send_state.history_modes,
                                 &raw_input,
+                                mode,
                                 MAX_SEND_HISTORY,
                             );
                             self.settings_dirty = true;
@@ -2721,6 +2779,7 @@ impl BaudCraftApp {
                     interval_ms,
                     payload,
                     raw_input,
+                    mode,
                 } => {
                     if read_only {
                         self.status_state.notice = Some(StatusNotice::warning(
@@ -2732,9 +2791,11 @@ impl BaudCraftApp {
                         match session.start_periodic_tx(Duration::from_millis(interval_ms), payload)
                         {
                             Ok(_gen) => {
-                                record_history(
+                                record_history_with_mode(
                                     &mut self.send_state.history,
+                                    &mut self.send_state.history_modes,
                                     &raw_input,
+                                    mode,
                                     MAX_SEND_HISTORY,
                                 );
                                 self.cached_periodic_running = true;
@@ -3375,6 +3436,10 @@ fn apply_decoded_event(
     waveform_origin_ns: &mut Option<u64>,
     waveform_origin_time_source: &mut Option<TimeSource>,
     waveform_host_origin_ns: &mut Option<u64>,
+    waveform_device_last_raw_ns: &mut Option<u64>,
+    waveform_device_offset_ns: &mut u64,
+    waveform_last_synced_anchor: &mut Option<(u64, u64)>,
+    next_app_frame_id: &mut u64,
     last_waveform_protocol: &mut Option<ProtocolKind>,
     waveform_store: &mut WaveformStore,
     frame_history: &mut FrameHistoryStore,
@@ -3391,12 +3456,16 @@ fn apply_decoded_event(
                 *waveform_origin_ns = None;
                 *waveform_origin_time_source = None;
                 *waveform_host_origin_ns = None;
+                *waveform_device_last_raw_ns = None;
+                *waveform_device_offset_ns = 0;
+                *waveform_last_synced_anchor = None;
                 oscilloscope_state.on_waveform_cleared();
             }
             let origin_ns = *waveform_origin_ns.get_or_insert(timestamp_ns);
             waveform_origin_time_source.get_or_insert(TimeSource::HostRx);
             waveform_host_origin_ns.get_or_insert(timestamp_ns);
             let rel_ts_ns = timestamp_ns.saturating_sub(origin_ns);
+            *waveform_last_synced_anchor = Some((timestamp_ns, rel_ts_ns));
             waveform_store.push_sample(rel_ts_ns, &channels);
             oscilloscope_state.ensure_channels(waveform_store.channel_count());
             if active_protocol != ProtocolKind::Raw {
@@ -3413,12 +3482,16 @@ fn apply_decoded_event(
                 *waveform_origin_ns = None;
                 *waveform_origin_time_source = None;
                 *waveform_host_origin_ns = None;
+                *waveform_device_last_raw_ns = None;
+                *waveform_device_offset_ns = 0;
+                *waveform_last_synced_anchor = None;
                 oscilloscope_state.on_waveform_cleared();
             }
             let origin_ns = *waveform_origin_ns.get_or_insert(timestamp_ns);
             waveform_origin_time_source.get_or_insert(TimeSource::HostRx);
             waveform_host_origin_ns.get_or_insert(timestamp_ns);
             let rel_ts_ns = timestamp_ns.saturating_sub(origin_ns);
+            *waveform_last_synced_anchor = Some((timestamp_ns, rel_ts_ns));
             waveform_store.push_sample(rel_ts_ns, &channels);
             oscilloscope_state.ensure_channels(waveform_store.channel_count());
             if !channel_names.is_empty() {
@@ -3437,38 +3510,101 @@ fn apply_decoded_event(
         DecodedEvent::CodecWarning(msg) => {
             status_state.notice = Some(StatusNotice::warning(format!("协议解码警告: {msg}")));
         }
-        DecodedEvent::StructuredFrame(frame) => {
-            if frame.checksum_ok != Some(false) && !frame.plot_values.is_empty() {
-                if waveform_origin_time_source.is_some_and(|src| src != frame.time_source) {
-                    // Prevent cross-epoch aliasing if stream switches between HostRx and DeviceSample.
-                    waveform_store.clear();
-                    *waveform_origin_ns = None;
-                    *waveform_origin_time_source = None;
-                    *waveform_host_origin_ns = None;
-                    oscilloscope_state.on_waveform_cleared();
-                }
-                let ts_ns = match frame.time_source {
-                    TimeSource::DeviceSample => frame.device_ts_ns.unwrap_or(frame.host_rx_ns),
-                    TimeSource::HostRx => frame.host_rx_ns,
-                };
-                let origin_ns = *waveform_origin_ns.get_or_insert(ts_ns);
-                waveform_origin_time_source.get_or_insert(frame.time_source);
-                waveform_host_origin_ns.get_or_insert(frame.host_rx_ns);
-                let rel_ts_ns = ts_ns.saturating_sub(origin_ns);
-                waveform_store.push_sample_with_meta(
-                    rel_ts_ns,
-                    &frame.plot_values,
-                    frame.time_source,
-                    frame.seq,
-                    frame.seq_modulus,
-                    Some(frame.frame_id),
-                );
-                oscilloscope_state.ensure_channels(waveform_store.channel_count());
-                if !frame.plot_channel_names.is_empty() {
-                    oscilloscope_state.set_channel_names(&frame.plot_channel_names);
-                }
-                if active_protocol != ProtocolKind::Raw {
-                    *last_waveform_protocol = Some(active_protocol);
+        DecodedEvent::StructuredFrame(mut frame) => {
+            // Stamp an app-level monotonic frame_id so reconnects or CustomTemplate -> Raw ->
+            // CustomTemplate round-trips never collide with existing FrameHistoryStore entries.
+            frame.frame_id = *next_app_frame_id;
+            *next_app_frame_id = next_app_frame_id.saturating_add(1);
+
+            if frame.checksum_ok != Some(false) {
+                if !frame.plot_values.is_empty() {
+                    let (rel_ts_ns, effective_time_source) = match frame.time_source {
+                        TimeSource::DeviceSample => {
+                            let raw_dev_ns = frame.device_ts_ns.unwrap_or(frame.host_rx_ns);
+                            if waveform_origin_time_source
+                                .is_some_and(|src| src != TimeSource::DeviceSample)
+                            {
+                                // Clean transition from a pure HostRx stream into DeviceSample epoch.
+                                waveform_store.clear();
+                                *waveform_origin_ns = None;
+                                *waveform_origin_time_source = None;
+                                *waveform_host_origin_ns = None;
+                                *waveform_device_last_raw_ns = None;
+                                *waveform_device_offset_ns = 0;
+                                *waveform_last_synced_anchor = None;
+                                oscilloscope_state.on_waveform_cleared();
+                            }
+                            waveform_origin_time_source.get_or_insert(TimeSource::DeviceSample);
+                            waveform_host_origin_ns.get_or_insert(frame.host_rx_ns);
+
+                            let rel = if let Some(prev_raw) = *waveform_device_last_raw_ns
+                                && raw_dev_ns < prev_raw
+                            {
+                                // MCU reset or 32-bit tick wraparound: advance offset by elapsed
+                                // host wall time (>= 1 ms) and re-anchor origin at `raw_dev_ns`
+                                // so post-reset samples continue monotonically without collapsing
+                                // into a vertical wall.
+                                let host_delta = waveform_last_synced_anchor.map_or(
+                                    1_000_000,
+                                    |(prev_host, _)| {
+                                        frame.host_rx_ns.saturating_sub(prev_host).max(1_000_000)
+                                    },
+                                );
+                                let prev_plot_ns = waveform_last_synced_anchor
+                                    .map_or(0, |(_, prev_plot)| prev_plot);
+                                *waveform_device_offset_ns =
+                                    prev_plot_ns.saturating_add(host_delta);
+                                *waveform_origin_ns = Some(raw_dev_ns);
+                                *waveform_device_offset_ns
+                            } else {
+                                let origin = *waveform_origin_ns.get_or_insert(raw_dev_ns);
+                                waveform_device_offset_ns
+                                    .saturating_add(raw_dev_ns.saturating_sub(origin))
+                            };
+                            *waveform_device_last_raw_ns = Some(raw_dev_ns);
+                            *waveform_last_synced_anchor = Some((frame.host_rx_ns, rel));
+                            (rel, TimeSource::DeviceSample)
+                        }
+                        TimeSource::HostRx => {
+                            if *waveform_origin_time_source == Some(TimeSource::DeviceSample)
+                                && let Some((last_host, last_plot)) = *waveform_last_synced_anchor
+                            {
+                                // Conditional multi-message frame without DeviceTimestampMs inside
+                                // an active DeviceSample stream: interpolate onto the active device
+                                // timeline without wiping WaveformStore.
+                                let rel = last_plot
+                                    .saturating_add(frame.host_rx_ns.saturating_sub(last_host));
+                                (rel, TimeSource::DeviceSample)
+                            } else {
+                                let origin = *waveform_origin_ns.get_or_insert(frame.host_rx_ns);
+                                waveform_origin_time_source.get_or_insert(TimeSource::HostRx);
+                                waveform_host_origin_ns.get_or_insert(frame.host_rx_ns);
+                                let rel = frame.host_rx_ns.saturating_sub(origin);
+                                *waveform_last_synced_anchor = Some((frame.host_rx_ns, rel));
+                                (rel, TimeSource::HostRx)
+                            }
+                        }
+                    };
+
+                    waveform_store.push_sample_with_meta(
+                        rel_ts_ns,
+                        &frame.plot_values,
+                        effective_time_source,
+                        frame.seq,
+                        frame.seq_modulus,
+                        Some(frame.frame_id),
+                    );
+                    oscilloscope_state.ensure_channels(waveform_store.channel_count());
+                    if !frame.plot_channel_names.is_empty() {
+                        oscilloscope_state.set_channel_names(&frame.plot_channel_names);
+                    }
+                    if active_protocol != ProtocolKind::Raw {
+                        *last_waveform_protocol = Some(active_protocol);
+                    }
+                } else if let Some(seq) = frame.seq {
+                    // Valid non-plotted control frame (e.g. ACK / READ_INFO): advance sequence
+                    // tracker without plotting so no phantom missing-frame gap is emitted.
+                    waveform_store.observe_sequence_only(seq, frame.seq_modulus);
                 }
             }
             frame_history.push(*frame);
@@ -3630,6 +3766,10 @@ mod tests {
             waveform_origin_ns: None,
             waveform_origin_time_source: None,
             waveform_host_origin_ns: None,
+            waveform_device_last_raw_ns: None,
+            waveform_device_offset_ns: 0,
+            waveform_last_synced_anchor: None,
+            next_app_frame_id: 1,
             workspace_preset: WorkspacePreset::Workbench,
             transport_state: TransportState::Connected,
             session: Some(session),
@@ -4308,6 +4448,10 @@ mod tests {
                 &mut app.waveform_origin_ns,
                 &mut app.waveform_origin_time_source,
                 &mut app.waveform_host_origin_ns,
+                &mut app.waveform_device_last_raw_ns,
+                &mut app.waveform_device_offset_ns,
+                &mut app.waveform_last_synced_anchor,
+                &mut app.next_app_frame_id,
                 &mut app.last_waveform_protocol,
                 &mut app.waveform_store,
                 &mut app.frame_history,
@@ -4345,6 +4489,10 @@ mod tests {
             &mut app.waveform_origin_ns,
             &mut app.waveform_origin_time_source,
             &mut app.waveform_host_origin_ns,
+            &mut app.waveform_device_last_raw_ns,
+            &mut app.waveform_device_offset_ns,
+            &mut app.waveform_last_synced_anchor,
+            &mut app.next_app_frame_id,
             &mut app.last_waveform_protocol,
             &mut app.waveform_store,
             &mut app.frame_history,
@@ -4664,6 +4812,10 @@ mod tests {
                     &mut app.waveform_origin_ns,
                     &mut app.waveform_origin_time_source,
                     &mut app.waveform_host_origin_ns,
+                    &mut app.waveform_device_last_raw_ns,
+                    &mut app.waveform_device_offset_ns,
+                    &mut app.waveform_last_synced_anchor,
+                    &mut app.next_app_frame_id,
                     &mut app.last_waveform_protocol,
                     &mut app.waveform_store,
                     &mut app.frame_history,
@@ -5023,6 +5175,10 @@ mod tests {
                 &mut app.waveform_origin_ns,
                 &mut app.waveform_origin_time_source,
                 &mut app.waveform_host_origin_ns,
+                &mut app.waveform_device_last_raw_ns,
+                &mut app.waveform_device_offset_ns,
+                &mut app.waveform_last_synced_anchor,
+                &mut app.next_app_frame_id,
                 &mut app.last_waveform_protocol,
                 &mut app.waveform_store,
                 &mut app.frame_history,
@@ -5093,13 +5249,14 @@ mod tests {
             hl_dev_neg.time_s
         );
 
-        // Switching valid stream from DeviceSample to HostRx resets waveform & origins cleanly
-        let switched_host_frame = DecodedFrameRecord {
+        // Conditional HostRx StructuredFrame inside an active DeviceSample stream interpolates
+        // onto the active device timeline (+5.0s) WITHOUT wiping WaveformStore.
+        let mixed_host_frame = DecodedFrameRecord {
             frame_id: 5,
             host_rx_ns: host_t0 + 5_000_000_000,
             device_ts_ns: None,
             time_source: TimeSource::HostRx,
-            seq: Some(1),
+            seq: Some(3),
             seq_modulus: Some(256),
             node_id: Some("0x01".to_string()),
             msg_type: Some("READ_SAMPLE".to_string()),
@@ -5113,11 +5270,42 @@ mod tests {
             plot_values: vec![26.5],
         };
         apply_decoded_event(
-            DecodedEvent::StructuredFrame(Box::new(switched_host_frame)),
+            DecodedEvent::StructuredFrame(Box::new(mixed_host_frame)),
             app.protocol_kind,
             &mut app.waveform_origin_ns,
             &mut app.waveform_origin_time_source,
             &mut app.waveform_host_origin_ns,
+            &mut app.waveform_device_last_raw_ns,
+            &mut app.waveform_device_offset_ns,
+            &mut app.waveform_last_synced_anchor,
+            &mut app.next_app_frame_id,
+            &mut app.last_waveform_protocol,
+            &mut app.waveform_store,
+            &mut app.frame_history,
+            &mut app.oscilloscope_state,
+            &mut app.status_state,
+        );
+        assert_eq!(
+            app.waveform_origin_time_source,
+            Some(TimeSource::DeviceSample)
+        );
+        assert_eq!(app.waveform_store.len(), 2);
+        assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 5.0)));
+
+        // Switching to a pure HostRx WaveformBatch stream resets waveform & origins cleanly
+        apply_decoded_event(
+            DecodedEvent::WaveformBatch {
+                timestamp_ns: host_t0 + 6_000_000_000,
+                channels: vec![27.0],
+            },
+            ProtocolKind::FireWater,
+            &mut app.waveform_origin_ns,
+            &mut app.waveform_origin_time_source,
+            &mut app.waveform_host_origin_ns,
+            &mut app.waveform_device_last_raw_ns,
+            &mut app.waveform_device_offset_ns,
+            &mut app.waveform_last_synced_anchor,
+            &mut app.next_app_frame_id,
             &mut app.last_waveform_protocol,
             &mut app.waveform_store,
             &mut app.frame_history,
@@ -5125,7 +5313,7 @@ mod tests {
             &mut app.status_state,
         );
         assert_eq!(app.waveform_origin_time_source, Some(TimeSource::HostRx));
-        assert_eq!(app.waveform_origin_ns, Some(host_t0 + 5_000_000_000));
+        assert_eq!(app.waveform_origin_ns, Some(host_t0 + 6_000_000_000));
         assert_eq!(app.waveform_store.len(), 1);
         assert_eq!(app.waveform_store.time_bounds(), Some((0.0, 0.0)));
     }
@@ -5384,11 +5572,13 @@ mod tests {
             SendAction::SendOnce {
                 payload: b"AT\r\n".to_vec(),
                 raw_input: "AT".to_string(),
+                mode: SendMode::Ascii,
             },
             SendAction::StartPeriodic {
                 interval_ms: 100,
                 payload: b"HB\r\n".to_vec(),
                 raw_input: "HB".to_string(),
+                mode: SendMode::Ascii,
             },
         ]);
         thread::sleep(Duration::from_millis(30));
@@ -5935,6 +6125,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: b"PING_LOOPBACK\r\n".to_vec(),
             raw_input: "PING_LOOPBACK".to_string(),
+            mode: SendMode::Ascii,
         }]);
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -6560,6 +6751,7 @@ mod tests {
             send_mode: SendMode::Hex,
             send_line_ending: LineEnding::None,
             send_history: vec!["AA 55".to_string(), "01 03".to_string()],
+            send_history_modes: vec![SendMode::Hex, SendMode::Hex],
             macro_library: macros.clone(),
         };
         save_settings_atomic(&settings_path, &initial).expect("write initial temp settings");
@@ -6870,6 +7062,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: b"PING\r\n".to_vec(),
             raw_input: "PING".to_string(),
+            mode: SendMode::Ascii,
         }]);
         let d1 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < d1 {
@@ -6892,6 +7085,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: vec![0x01, 0x03, 0x00, 0x00],
             raw_input: "01 03 00 00".to_string(),
+            mode: SendMode::Hex,
         }]);
         let d2 = Instant::now() + Duration::from_secs(2);
         while (app.waveform_store.is_empty() || app.frame_history.is_empty()) && Instant::now() < d2
@@ -7202,6 +7396,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: vec![0x01, 0x03, 0x00, 0x01],
             raw_input: "01 03 00 01".to_string(),
+            mode: SendMode::Hex,
         }]);
         let d2 = Instant::now() + Duration::from_secs(2);
         while app.frame_history.len() < 2 && Instant::now() < d2 {
@@ -7258,6 +7453,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: b"PING\r\n".to_vec(),
             raw_input: "PING".to_string(),
+            mode: SendMode::Ascii,
         }]);
         // Give writer thread time to process PING and enqueue the delayed reply
         thread::sleep(Duration::from_millis(25));
@@ -7312,6 +7508,7 @@ mod tests {
         app.handle_send_actions(vec![SendAction::SendOnce {
             payload: vec![0x01, 0x03, 0x00, 0x00],
             raw_input: "01 03 00 00".to_string(),
+            mode: SendMode::Hex,
         }]);
         thread::sleep(Duration::from_millis(25));
 
@@ -7339,5 +7536,367 @@ mod tests {
         assert_eq!(app.simulator_panel_view().responder_hits, 0);
 
         app.stop_simulator_session();
+    }
+
+    #[test]
+    fn test_mcu_reset_device_timestamp_rollback_continues_monotonically_without_vertical_wall() {
+        use crate::ui::oscilloscope_panel::resolve_highlight_target;
+
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::CustomTemplate;
+
+        let host_base_ns: u64 = 1_750_000_000_000_000_000;
+        let make_dev_frame = |raw_id: u64, dev_ms: u64, host_offset_ms: u64, seq: u64, val: f64| {
+            DecodedFrameRecord {
+                frame_id: raw_id,
+                host_rx_ns: host_base_ns + host_offset_ms * 1_000_000,
+                device_ts_ns: Some(dev_ms * 1_000_000),
+                time_source: TimeSource::DeviceSample,
+                seq: Some(seq),
+                seq_modulus: Some(256),
+                node_id: Some("0x01".to_string()),
+                msg_type: Some("SAMPLE".to_string()),
+                checksum_ok: Some(true),
+                checksum_detail: "CRC OK".to_string(),
+                raw_bytes: vec![0xAA, 0x55, seq as u8],
+                header_len: 2,
+                checksum_len: 1,
+                fields: Vec::new(),
+                plot_channel_names: vec!["温度 (°C)".to_string()],
+                plot_values: vec![val],
+            }
+        };
+
+        // Pre-reset frames: 0 ms -> 30_000 ms (30.0 s), then MCU resets -> 100 ms, 200 ms, 300 ms
+        let frames = [
+            make_dev_frame(1, 0, 0, 1, 25.0),
+            make_dev_frame(2, 30_000, 30_000, 2, 26.0),
+            make_dev_frame(1, 100, 30_250, 0, 24.0), // MCU reset rollback!
+            make_dev_frame(2, 200, 30_350, 1, 24.5),
+            make_dev_frame(3, 300, 30_450, 2, 25.2),
+        ];
+
+        for rec in frames {
+            apply_decoded_event(
+                DecodedEvent::StructuredFrame(Box::new(rec)),
+                app.protocol_kind,
+                &mut app.waveform_origin_ns,
+                &mut app.waveform_origin_time_source,
+                &mut app.waveform_host_origin_ns,
+                &mut app.waveform_device_last_raw_ns,
+                &mut app.waveform_device_offset_ns,
+                &mut app.waveform_last_synced_anchor,
+                &mut app.next_app_frame_id,
+                &mut app.last_waveform_protocol,
+                &mut app.waveform_store,
+                &mut app.frame_history,
+                &mut app.oscilloscope_state,
+                &mut app.status_state,
+            );
+        }
+
+        // Extract all finite plotted points on channel 0 across [0.0, 40.0]
+        let mut pts = Vec::new();
+        app.waveform_store
+            .downsample_minmax(0, 0.0, 40.0, 64, &mut pts);
+        let finite_pts: Vec<[f64; 2]> = pts
+            .into_iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .collect();
+        assert_eq!(finite_pts.len(), 5, "all 5 samples must be plotted");
+
+        // Pre-reset samples at 0.0s and 30.0s
+        assert!((finite_pts[0][0] - 0.0).abs() < 1e-9);
+        assert!((finite_pts[1][0] - 30.0).abs() < 1e-9);
+
+        // Post-reset samples MUST advance strictly monotonically past 30.0s (no 30.0s vertical wall!)
+        assert!(
+            finite_pts[2][0] > 30.0 && (finite_pts[2][0] - 30.25).abs() < 1e-9,
+            "first post-reset sample must advance to 30.25s, got {:?}",
+            finite_pts[2]
+        );
+        assert!(
+            finite_pts[3][0] > finite_pts[2][0] && (finite_pts[3][0] - 30.35).abs() < 1e-9,
+            "second post-reset sample must advance to 30.35s, got {:?}",
+            finite_pts[3]
+        );
+        assert!(
+            finite_pts[4][0] > finite_pts[3][0] && (finite_pts[4][0] - 30.45).abs() < 1e-9,
+            "third post-reset sample must advance to 30.45s, got {:?}",
+            finite_pts[4]
+        );
+
+        // Clicking post-reset frame #5 in Frame Inspector highlights its exact > 30.0s X coordinate!
+        let last_frame = app.frame_history.iter().last().expect("5th frame");
+        assert_eq!(last_frame.frame_id, 5);
+        app.selected_frame_id = Some(last_frame.frame_id);
+        let hl = app
+            .highlighted_frame()
+            .expect("post-reset frame must produce HighlightedFrame");
+        assert_eq!(hl.frame_id, 5);
+        assert!(
+            hl.time_s > 30.0 && (hl.time_s - 30.45).abs() < 1e-9,
+            "highlighted_frame must use exact plotted time 30.45s, got {}",
+            hl.time_s
+        );
+
+        let palette = ThemePalette::for_mode(ThemeMode::Light);
+        let resolved = resolve_highlight_target(
+            &app.oscilloscope_state,
+            &app.waveform_store,
+            app.waveform_store.channel_count(),
+            hl,
+            &palette,
+        );
+        assert_eq!(resolved.marker_channel, Some(0));
+        let (_, [pt]) = resolved.marker.expect("marker dot must resolve on ch 0");
+        assert!((pt.x - 30.45).abs() < 1e-9);
+        assert!((pt.y - 25.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_conditional_mixed_time_source_and_non_plotted_ack_do_not_wipe_or_false_gap() {
+        use crate::ui::oscilloscope_panel::resolve_highlight_target;
+
+        let (parts, _harness) = MockTransport::new_pair();
+        let session = SessionEngine::spawn_default(parts);
+        let mut app = new_headless_app_with_session(session);
+        app.protocol_kind = ProtocolKind::CustomTemplate;
+
+        let host_base_ns: u64 = 1_750_000_000_000_000_000;
+        let ch_names = vec![
+            "温度 (°C)".to_string(),
+            "湿度 (%RH)".to_string(),
+            "电池电压 (V)".to_string(),
+        ];
+
+        // Frame #1: DeviceSample [Temp, Humi, NaN] (seq = 10)
+        let frame_a = DecodedFrameRecord {
+            frame_id: 1,
+            host_rx_ns: host_base_ns,
+            device_ts_ns: Some(5_000_000_000),
+            time_source: TimeSource::DeviceSample,
+            seq: Some(10),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("ENV".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: "CRC OK".to_string(),
+            raw_bytes: vec![0xAA, 0x55, 0x01],
+            header_len: 2,
+            checksum_len: 1,
+            fields: Vec::new(),
+            plot_channel_names: ch_names.clone(),
+            plot_values: vec![24.5, 60.0, f64::NAN],
+        };
+
+        // Frame #2: Valid ACK control frame with empty plot_values (seq = 11)
+        let frame_ack = DecodedFrameRecord {
+            frame_id: 2,
+            host_rx_ns: host_base_ns + 100_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(11),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("ACK".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: "CRC OK".to_string(),
+            raw_bytes: vec![0xAA, 0x55, 0x02],
+            header_len: 2,
+            checksum_len: 1,
+            fields: Vec::new(),
+            plot_channel_names: Vec::new(),
+            plot_values: Vec::new(),
+        };
+
+        // Frame #3: Conditional Frame B (HostRx, no device_ts) [NaN, NaN, Batt] (seq = 12)
+        let frame_b = DecodedFrameRecord {
+            frame_id: 3,
+            host_rx_ns: host_base_ns + 250_000_000,
+            device_ts_ns: None,
+            time_source: TimeSource::HostRx,
+            seq: Some(12),
+            seq_modulus: Some(256),
+            node_id: Some("0x01".to_string()),
+            msg_type: Some("BATT".to_string()),
+            checksum_ok: Some(true),
+            checksum_detail: "CRC OK".to_string(),
+            raw_bytes: vec![0xAA, 0x55, 0x03],
+            header_len: 2,
+            checksum_len: 1,
+            fields: Vec::new(),
+            plot_channel_names: ch_names,
+            plot_values: vec![f64::NAN, f64::NAN, 3.72],
+        };
+
+        for rec in [frame_a, frame_ack, frame_b] {
+            apply_decoded_event(
+                DecodedEvent::StructuredFrame(Box::new(rec)),
+                app.protocol_kind,
+                &mut app.waveform_origin_ns,
+                &mut app.waveform_origin_time_source,
+                &mut app.waveform_host_origin_ns,
+                &mut app.waveform_device_last_raw_ns,
+                &mut app.waveform_device_offset_ns,
+                &mut app.waveform_last_synced_anchor,
+                &mut app.next_app_frame_id,
+                &mut app.last_waveform_protocol,
+                &mut app.waveform_store,
+                &mut app.frame_history,
+                &mut app.oscilloscope_state,
+                &mut app.status_state,
+            );
+        }
+
+        // ZERO phantom gaps from ACK control frame, and WaveformStore NOT wiped by HostRx Frame B
+        assert!(
+            app.waveform_store.gaps().is_empty(),
+            "valid non-plotted ACK must not cause phantom frame-loss gaps: {:?}",
+            app.waveform_store.gaps()
+        );
+        assert_eq!(app.waveform_store.total_missing_frames(), 0);
+        assert_eq!(app.waveform_store.len(), 2);
+        assert_eq!(app.waveform_store.channel_count(), 3);
+        assert_eq!(
+            app.waveform_origin_time_source,
+            Some(TimeSource::DeviceSample)
+        );
+
+        // All 3 sparse slots retain their latest finite values
+        assert_eq!(app.waveform_store.latest_value(0), Some(24.5));
+        assert_eq!(app.waveform_store.latest_value(1), Some(60.0));
+        assert_eq!(app.waveform_store.latest_value(2), Some(3.72));
+
+        // Clicking Frame #3 (sparse [NaN, NaN, 3.72]) while primary_channel == 0 MUST resolve target dot on ch 2!
+        app.oscilloscope_state.primary_channel = 0;
+        let frame_b_id = app.frame_history.iter().nth(2).expect("Frame #3").frame_id;
+        assert_eq!(frame_b_id, 3);
+        app.selected_frame_id = Some(frame_b_id);
+
+        let hl = app
+            .highlighted_frame()
+            .expect("Frame #3 highlight must resolve");
+        assert_eq!(hl.frame_id, frame_b_id);
+        assert!(
+            (hl.time_s - 0.25).abs() < 1e-9,
+            "Frame #3 must interpolate onto active DeviceSample timeline at 0.25s, got {}",
+            hl.time_s
+        );
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let resolved = resolve_highlight_target(
+            &app.oscilloscope_state,
+            &app.waveform_store,
+            app.waveform_store.channel_count(),
+            hl,
+            &palette,
+        );
+        assert_eq!(
+            resolved.marker_channel,
+            Some(2),
+            "sparse Frame #3 must resolve highlight target dot onto channel 2 (Batt)"
+        );
+        let (_, [pt]) = resolved
+            .marker
+            .expect("marker dot must be present on channel 2");
+        assert!((pt.x - 0.25).abs() < 1e-9);
+        assert!((pt.y - 3.72).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_reconnect_and_raw_roundtrip_maintain_monotonic_frame_ids_without_collision() {
+        let tpl = ProtocolTemplate::generic_binary_example();
+        let make_wire = |seq: u64, ch1: f64| -> Vec<u8> {
+            encode_template_frame(
+                &tpl,
+                &TemplateEncodeInput {
+                    field_values: vec![
+                        ("节点地址".to_string(), 1.0),
+                        ("通道 1".to_string(), ch1),
+                        ("通道 2".to_string(), 55.0),
+                    ],
+                    seq: Some(seq),
+                    device_ts_ms: Some(seq * 100),
+                    ..TemplateEncodeInput::default()
+                },
+            )
+            .expect("encode wire frame")
+            .wire_bytes
+        };
+
+        let (parts1, harness1) = MockTransport::new_pair();
+        let session1 = SessionEngine::spawn_default(parts1);
+        let mut app = new_headless_app_with_session(session1);
+        app.apply_protocol_selection(ProtocolKind::CustomTemplate);
+
+        // 1. Feed 2 frames on initial CustomTemplate codec (codec internal IDs 1, 2)
+        harness1.inject_rx(&make_wire(1, 21.0));
+        harness1.inject_rx(&make_wire(2, 22.0));
+        let d1 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 2 && Instant::now() < d1 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.frame_history.len(), 2);
+
+        // 2. Roundtrip CustomTemplate -> Raw -> CustomTemplate (spawns a brand-new TemplateCodec
+        //    starting at internal frame_id = 1, while preserving WaveformStore & FrameHistoryStore!)
+        app.apply_protocol_selection(ProtocolKind::Raw);
+        app.apply_protocol_selection(ProtocolKind::CustomTemplate);
+        assert_eq!(
+            app.frame_history.len(),
+            2,
+            "CustomTemplate -> Raw -> CustomTemplate must preserve prior frame history"
+        );
+
+        harness1.inject_rx(&make_wire(3, 23.0));
+        harness1.inject_rx(&make_wire(4, 24.0));
+        let d2 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 4 && Instant::now() < d2 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.frame_history.len(), 4);
+
+        // 3. Simulate serial reconnect: replace session with a brand-new SessionEngine + fresh
+        //    TemplateCodec (internal counter back at 1!) without clearing frame_history
+        app.shutdown_active_session();
+        let (parts2, harness2) = MockTransport::new_pair();
+        let session2 = SessionEngine::spawn_default(parts2);
+        let fresh_codec = app
+            .build_codec_for(ProtocolKind::CustomTemplate)
+            .expect("build fresh template codec");
+        session2
+            .set_codec(ProtocolKind::CustomTemplate, fresh_codec)
+            .expect("install fresh codec on reconnected session");
+        app.session = Some(session2);
+        app.transport_state = TransportState::Connected;
+
+        harness2.inject_rx(&make_wire(5, 25.0));
+        let d3 = Instant::now() + Duration::from_secs(2);
+        while app.frame_history.len() < 5 && Instant::now() < d3 {
+            app.poll_active_session_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.frame_history.len(), 5);
+
+        // All 5 frames MUST have strictly monotonic app-level IDs [1, 2, 3, 4, 5] with zero collision
+        let ids: Vec<u64> = app.frame_history.iter().map(|f| f.frame_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            app.frame_history.find_by_frame_id(3).and_then(|f| f.seq),
+            Some(3)
+        );
+        assert_eq!(
+            app.frame_history.find_by_frame_id(4).and_then(|f| f.seq),
+            Some(4)
+        );
+        assert_eq!(
+            app.frame_history.find_by_frame_id(5).and_then(|f| f.seq),
+            Some(5)
+        );
     }
 }

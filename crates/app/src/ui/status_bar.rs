@@ -741,10 +741,10 @@ fn render_capture_section(
         state.set_log_format(selected_fmt);
     }
 
-    // Reserve guaranteed horizontal budget for the action button (+ recording indicator)
-    // so `开始落盘` / `停止落盘` / `● 录盘中` never gets pushed onto an orphan line.
-    let btn_reserve = if snapshot.is_logging { 144.0 } else { 86.0 };
-    let path_min_width = if snapshot.is_logging { 80.0 } else { 108.0 };
+    // Reserve guaranteed horizontal budget for the "..." browse button + action button
+    // (+ recording indicator) so `开始落盘` / `停止落盘` / `● 录盘中` never orphans onto a new line.
+    let btn_reserve = if snapshot.is_logging { 164.0 } else { 112.0 };
+    let path_min_width = if snapshot.is_logging { 56.0 } else { 80.0 };
     let remaining = ui.available_size_before_wrap().x;
     let path_width = (remaining - btn_reserve).clamp(path_min_width, path_max_width);
 
@@ -761,6 +761,46 @@ fn render_capture_section(
     }
     #[cfg(not(test))]
     drop(path_resp);
+
+    let prev_btn_pad_x = ui.spacing().button_padding.x;
+    ui.spacing_mut().button_padding.x = 6.0;
+    let browse_resp = ui
+        .add_enabled(
+            !snapshot.is_logging,
+            egui::Button::new(RichText::new("...").color(palette.text_primary))
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(control_radius),
+        )
+        .on_hover_text("选择抓包文件保存路径")
+        .on_disabled_hover_text("录盘进行中，请先停止落盘再更改保存路径");
+    ui.spacing_mut().button_padding.x = prev_btn_pad_x;
+    #[cfg(test)]
+    if let Some(p) = probe.as_deref_mut() {
+        p.record("log_browse_btn", browse_resp.rect);
+    }
+    if browse_resp.clicked() {
+        let current_path = PathBuf::from(state.log_path_input.trim());
+        let default_name = current_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("baudcraft_capture.{}", state.log_format.extension()));
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("选择抓包保存路径")
+            .set_file_name(&default_name)
+            .add_filter(state.log_format.label(), &[state.log_format.extension()]);
+        if let Some(parent) = current_path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(picked) = dialog.save_file() {
+            state.log_path_input = picked.to_string_lossy().into_owned();
+        }
+    }
 
     if snapshot.is_logging {
         let stop_btn =
@@ -905,8 +945,8 @@ fn render_status_bar_inner(
             // leave less horizontal room than the full atomic capture group needs, wrap the entire
             // capture group cleanly onto Row 2 via `end_row()` so `开始落盘`/`停止落盘` never orphans.
             let capture_prefix_width = 190.0; // separator + `落盘抓包` + 114px format combo + spacings
-            let btn_reserve = if snapshot.is_logging { 144.0 } else { 86.0 };
-            let path_min_width = if snapshot.is_logging { 80.0 } else { 108.0 };
+            let btn_reserve = if snapshot.is_logging { 164.0 } else { 112.0 };
+            let path_min_width = if snapshot.is_logging { 56.0 } else { 80.0 };
             let min_capture_width = capture_prefix_width + path_min_width + btn_reserve;
             let path_max_width = if ui.available_size_before_wrap().x >= min_capture_width {
                 ui.separator();
@@ -1144,106 +1184,120 @@ mod tests {
             ),
         ];
 
-        for (label, width, transport_state, port_count, is_logging, expected_rows) in scenarios {
-            let ctx = egui::Context::default();
-            theme::install_fonts_and_theme(&ctx, crate::theme::ThemeMode::Light);
-            let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Light);
-            let mut state = StatusBarState::default();
-            let config = SerialConfig {
-                port_name: "COM5".to_string(),
-                ..SerialConfig::default()
-            };
-            let snapshot = StatusSnapshot {
-                app_mode: AppTransportMode::Serial,
-                transport_state: &transport_state,
-                config: &config,
-                available_port_count: port_count,
-                stats: SessionStatsSnapshot {
-                    rx_bytes: 12_345,
-                    tx_bytes: 678,
-                    rx_bps: 4096.0,
-                    tx_bps: 128.0,
-                    rx_dropped: 0,
-                    tx_dropped: 0,
-                    waveform_dropped: 3,
-                    decode_errors: 7,
-                },
-                log_dropped: 0,
-                log_errors: 0,
-                is_logging,
-                has_session: matches!(transport_state, TransportState::Connected),
-                sim_view: SimulatorToolbarView::default(),
-                replay_loading: false,
-                replay_progress: None,
-                replay_data_source: None,
-            };
-            let screen_rect =
-                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
-            let raw_input = egui::RawInput {
-                screen_rect: Some(screen_rect),
-                ..Default::default()
-            };
-            let mut probe = StatusBarLayoutProbe::default();
-            let mut out = ctx.run_ui(raw_input, |ui| {
-                egui::Panel::bottom("test_status_responsive")
-                    .frame(
-                        egui::Frame::side_top_panel(ui.style())
-                            .fill(palette.bg_panel)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .inner_margin(egui::Margin::symmetric(12, 7)),
-                    )
-                    .show(ui, |ui| {
-                        render_status_bar_inner(
-                            ui,
-                            &mut state,
-                            &snapshot,
-                            &palette,
-                            Some(&mut probe),
+        for mode in [
+            crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Dark,
+        ] {
+            for (label, width, transport_state, port_count, is_logging, expected_rows) in
+                scenarios.iter().cloned()
+            {
+                let ctx = egui::Context::default();
+                theme::install_fonts_and_theme(&ctx, mode);
+                let palette = ThemePalette::for_mode(mode);
+                let mut state = StatusBarState::default();
+                let config = SerialConfig {
+                    port_name: "COM5".to_string(),
+                    ..SerialConfig::default()
+                };
+                let snapshot = StatusSnapshot {
+                    app_mode: AppTransportMode::Serial,
+                    transport_state: &transport_state,
+                    config: &config,
+                    available_port_count: port_count,
+                    stats: SessionStatsSnapshot {
+                        rx_bytes: 12_345,
+                        tx_bytes: 678,
+                        rx_bps: 4096.0,
+                        tx_bps: 128.0,
+                        rx_dropped: 0,
+                        tx_dropped: 0,
+                        waveform_dropped: 3,
+                        decode_errors: 7,
+                    },
+                    log_dropped: 0,
+                    log_errors: 0,
+                    is_logging,
+                    has_session: matches!(transport_state, TransportState::Connected),
+                    sim_view: SimulatorToolbarView::default(),
+                    replay_loading: false,
+                    replay_progress: None,
+                    replay_data_source: None,
+                };
+                let screen_rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, 200.0));
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                };
+                let mut probe = StatusBarLayoutProbe::default();
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    egui::Panel::bottom("test_status_responsive")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .inner_margin(egui::Margin::symmetric(12, 7)),
                         )
-                    });
-            });
-            out.textures_delta.clear();
+                        .show(ui, |ui| {
+                            render_status_bar_inner(
+                                ui,
+                                &mut state,
+                                &snapshot,
+                                &palette,
+                                Some(&mut probe),
+                            )
+                        });
+                });
+                out.textures_delta.clear();
 
-            // Strict bounds against fixed `screen_rect` and zero overlap checks
-            for (name, rect) in &probe.controls {
-                assert!(
-                    rect.left() >= screen_rect.left() - 0.5
-                        && rect.right() <= screen_rect.right() + 0.5,
-                    "{label}: control '{name}' out of horizontal screen_rect: rect={rect:?}, screen={screen_rect:?}"
-                );
-            }
-            for i in 0..probe.controls.len() {
-                for j in (i + 1)..probe.controls.len() {
-                    let (na, ra) = probe.controls[i];
-                    let (nb, rb) = probe.controls[j];
+                // Strict bounds against fixed `screen_rect` and zero overlap checks
+                for (name, rect) in &probe.controls {
                     assert!(
-                        !ra.intersects(rb),
-                        "{label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        rect.left() >= screen_rect.left() - 0.5
+                            && rect.right() <= screen_rect.right() + 0.5,
+                        "{mode:?} {label}: control '{name}' out of horizontal screen_rect: rect={rect:?}, screen={screen_rect:?}"
                     );
                 }
+                for i in 0..probe.controls.len() {
+                    for j in (i + 1)..probe.controls.len() {
+                        let (na, ra) = probe.controls[i];
+                        let (nb, rb) = probe.controls[j];
+                        assert!(
+                            !ra.intersects(rb),
+                            "{mode:?} {label}: '{na}' ({ra:?}) overlaps '{nb}' ({rb:?})"
+                        );
+                    }
+                }
+
+                // Capture atomic group invariant: format, path, "..." browse, and action button stay on one row
+                let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
+                let path_y = probe.rect_of("log_path").expect("log_path").center().y;
+                let browse_y = probe
+                    .rect_of("log_browse_btn")
+                    .expect("log_browse_btn")
+                    .center()
+                    .y;
+                let btn_y = probe
+                    .rect_of("log_action_btn")
+                    .expect("log_action_btn")
+                    .center()
+                    .y;
+                assert!(
+                    (btn_y - path_y).abs() < 6.0
+                        && (browse_y - path_y).abs() < 6.0
+                        && (path_y - fmt_y).abs() < 6.0,
+                    "{mode:?} {label}: disk capture controls split across rows! fmt_y={fmt_y}, path_y={path_y}, browse_y={browse_y}, btn_y={btn_y}"
+                );
+
+                assert_eq!(
+                    probe.row_count(),
+                    expected_rows,
+                    "{mode:?} {label}: expected {expected_rows} status bar row(s), got {} (used_single_row={}, controls={:?})",
+                    probe.row_count(),
+                    probe.used_single_row,
+                    probe.controls
+                );
             }
-
-            // Capture atomic group invariant: `开始落盘`/`停止落盘` must NEVER orphan onto another line
-            let fmt_y = probe.rect_of("log_format").expect("log_format").center().y;
-            let path_y = probe.rect_of("log_path").expect("log_path").center().y;
-            let btn_y = probe
-                .rect_of("log_action_btn")
-                .expect("log_action_btn")
-                .center()
-                .y;
-            assert!(
-                (btn_y - path_y).abs() < 6.0 && (path_y - fmt_y).abs() < 6.0,
-                "{label}: disk capture controls split across rows! fmt_y={fmt_y}, path_y={path_y}, btn_y={btn_y}"
-            );
-
-            assert_eq!(
-                probe.row_count(),
-                expected_rows,
-                "{label}: expected {expected_rows} status bar row(s), got {} (used_single_row={}, controls={:?})",
-                probe.row_count(),
-                probe.used_single_row,
-                probe.controls
-            );
         }
     }
 
