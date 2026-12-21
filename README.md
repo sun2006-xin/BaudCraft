@@ -133,7 +133,7 @@ BaudCraft/
 │   ├── transports/  # Win32 OVERLAPPED 异步串口、硬件指纹枚举、多线程会话引擎、.bcrec 录制、高精度 ReplayTransport 与虚拟模拟串口
 │   └── app/         # eframe 0.38 + egui_dock 0.23 + egui_plot 0.39 双主题工作台、波形显示器、协议帧检视器与模拟串口面板
 ├── examples/        # 外部协议模板示例（按需导入，不编译进程序）
-└── docs/            # 架构文档与界面预览资源
+└── docs/assets/     # 界面预览与品牌图标资源
 ```
 
 ## 开源许可
