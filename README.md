@@ -12,8 +12,8 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)
-![Release](https://img.shields.io/badge/Release-v0.5.0-00B4D8)
-![Tests](https://img.shields.io/badge/Tests-326%20Passed-38B000)
+![Release](https://img.shields.io/badge/Release-v0.5.1-00B4D8)
+![Tests](https://img.shields.io/badge/Tests-343%20Passed-38B000)
 ![Clippy](https://img.shields.io/badge/Clippy-0%20Warnings-38B000)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 
@@ -68,23 +68,23 @@
 - **真实链路、零捷径**：模拟数据经 `VirtualSimTransport` 进入与真实串口**完全相同**的会话引擎 → 解码器 → 终端 / 波形显示器 / 帧检视器 / `.bcrec` 录制器，支持 `TX→RX 环回` 自测。
 
 ### 4. 自定义二进制协议模板与流式解码
-- **内置主流文本/二进制波形协议**：支持 `Raw 透传`（零拷贝零开销）、`FireWater CSV`（文本逗号分隔）与 `JustFloat`（小端 IEEE-754 `f32` + `00 00 80 7F` 帧尾），运行期随时热切换无需断开串口，底层代际过滤杜绝旧帧回灌。
-- **通用自定义二进制协议模板**：内置界面模板编辑器与 JSON 导入/导出，可灵活配置帧头、固定/动态长度字段、大小端、8 种数据类型（`u8/i8/u16/i16/u32/i32/f32/f64`）、缩放/偏移/单位、条件匹配、语义角色（节点地址 / 消息类型 / 帧序号 / 设备时间戳 / 绑定波形通道）与校验算法（`Sum8` / `Xor8` / `CRC16-Modbus LE & BE` / `CRC16-CCITT`）。
+- **内置主流文本/二进制波形协议**：支持 `Raw 透传`（零拷贝零开销）、`FireWater CSV`（支持纯逗号数值、`temp=25.6, humi=68.2` 键值对自动命名通道，且对混发普通 `printf` 文本日志友好过滤不误报解码错）与 `JustFloat`（小端 IEEE-754 `f32` + `00 00 80 7F` 帧尾），运行期随时热切换无需断开串口，底层代际过滤杜绝旧帧回灌。
+- **通用自定义二进制协议模板**：内置界面模板编辑器（含缩放 `×`、偏置 `+`、单位、条件匹配）与 JSON 导入/导出，支持帧头、定长/可变长字段（含 `LEN = 总帧长` 与 `LEN = 负载 + CRC`）、大小端、8 种数据类型、固定通道槽位映射（多消息条件帧绝不串通道、图例自带单位）、非绘图控制帧序号续接及设备复位时间基准续接（复位归零绝不卡成竖墙）。
 - **外部示例库（按需导入，不编译进程序）**：仓库 [`examples/`](examples/) 提供多个即用外部模板与仿真场景——含真实项目线格式模板 [`autolink-v2.2-grainsilo.template.json`](examples/autolink-v2.2-grainsilo.template.json)、三通道 PID 文本场景 [`firewater-pid.bcsim.json`](examples/firewater-pid.bcsim.json) 以及带双向应答与故障配置的 [`generic-sensor-faults.bcsim.json`](examples/generic-sensor-faults.bcsim.json)；软件本体仅内置一个中性的通用二进制示例模板。校验失败帧自动留痕进帧检视器且绝不污染波形曲线。
 
 ### 5. Windows 原生 `FILE_FLAG_OVERLAPPED` 零锁串口、快捷指令库与配置持久化
 - **真正全双工并发读写**：Windows 底层基于 `windows-sys` 封装 `FILE_FLAG_OVERLAPPED` + `WaitForMultipleObjects` + `CancelIoEx`，彻底规避同步句柄读写互斥死锁；覆盖 `COM10`~`COM256`（`\\.\COMx`）、清晰中文参数标签（`8位 / 无校验·奇校验·偶校验 / 1停 / 流控`）、拔线错误识别、假死句柄探测及 `VID:PID + 序列号` 安全重连。
 - **硬件防误复位**：打开串口时一次性将初始 `DTR / RTS` 写入 `DCB`，开启 `RTS/CTS` 硬件流控时自动锁定互斥手动 RTS。
-- **50,000 行虚拟列表终端、快捷指令库与校验追加**：接收区采用固定行高虚拟滚动、跨块 UTF-8/CRLF 无损拼接、增量关键字过滤与跨行拖选复制；发送区采用 IME 安全的只读 Hex 校验，内置**分组快捷指令库（支持一键发送、从当前输入框保存、JSON/YAML 导入导出）**、**Hex 发送一键追加校验码（`CRC16-Modbus LE/BE` / `CCITT` / `Sum8` / `Xor8`）**与代际防残余定时发送（`1 ms ~ 24h`）。
+- **50,000 行虚拟列表终端、快捷指令库与校验追加**：接收区采用固定行高虚拟滚动与横向滚动（长 HEX 帧不裁切）、本地时区墙钟时间戳、**无损保留 `0x0D/0x0A` 的二进制 HEX 视图**、ASCII/HEX 双模式过滤（支持 `AA55` 与 `AA 55`）与跨行拖选复制；发送区采用 IME 安全只读 Hex 校验，切换 HEX 自动关闭 `\r\n` 尾缀防破坏 Modbus/二进制帧，内置**分组快捷指令库**、**Hex 一键追加校验码（`CRC16-Modbus LE/BE` / `CCITT` / `Sum8` / `Xor8`）**、带模式记忆的发送历史与代际防残余定时发送（`1 ms ~ 24h`）。
 - **原子级配置持久化 & 「左边看、右边写」双主题工作台**：自动原子保存与恢复波特率、串口参数、主题、布局预设、当前协议与自定义模板、发送历史及快捷指令库（支持便携同级 `baudcraft-settings.json` 与 `%APPDATA%\BaudCraft\settings.json`，损坏文件优雅回退绝不崩溃）；默认左看右写分栏配合 Light Minimalist / Dark Studio 双主题与 Win32 `DwmSetWindowAttribute` 原生标题栏同步。
 
 ---
 
-## 工程验证指标（v0.5.0 实测）
+## 工程验证指标（v0.5.1 实测）
 
 | 验证项 | 实测结果 |
 | :--- | :--- |
-| **自动化测试套件（`cargo test --workspace`）** | **326 passed, 0 failed** |
+| **自动化测试套件（`cargo test --workspace`）** | **343 passed, 0 failed** |
 | **静态质量门禁（`cargo clippy --workspace --all-targets -- -D warnings`）** | **0 warnings, 0 errors** |
 | **`.bcrec` 离线回放节奏精度（Release）** | `1.0×` / `2.0×` 倍速误差均远优于 `< 2%`，支持 `Serial` / `Simulator` 数据来源留痕与旧版兼容 |
 | **100k 点含 50 处丢帧断线 Min-Max 渲染（Release）** | 1200px 视口连续 120 帧**零堆重分配**，**P50 = `0.80 ms` / P99 = `0.98 ms`** |
@@ -98,7 +98,7 @@
 ## 快速开始
 
 ### 方式一：直接下载预编译版本
-前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.5.0-windows-x86_64.exe`，双击即可运行，无需安装任何运行库。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新版 `BaudCraft-v0.5.1-windows-x86_64.exe`，双击即可运行，无需安装任何运行库。
 
 > 手边暂无串口硬件？点击顶部 **「仿真模拟」**（或波形显示器空白处的 **「打开模拟串口」**），选择「自定义协议模板」后点 **「启动连续仿真」**，即可体验波形断线标记、异常点溯源与坏帧校验流程。
 
